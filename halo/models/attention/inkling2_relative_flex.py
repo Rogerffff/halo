@@ -18,6 +18,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_gpu
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,9 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Hopper's (SM90): on an H200 the backward takes 19 to 26% less time on them, in the same values. Measured on Hopper
+# alone, they leave SM100 and every other architecture on the tiles above.
+_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -97,6 +101,14 @@ def _rows_per_call(length: int, heads: int, head_dim: int, extent: int) -> int:
     indexed = _INDEXABLE_ELEMENTS // max(length * heads * max(extent, head_dim), tiled * tiled)
     budgeted = _RELATIVE_GRADIENT_BUDGET // (length * heads * extent * torch.float32.itemsize)
     return max(1, min(indexed, budgeted))
+
+
+def _resolve_kernel_options(dtype: torch.dtype) -> dict[str, int] | None:
+    """The backward tiles of a call on ``dtype`` inputs on this process's GPU: ``None`` for FlexAttention's defaults on
+    fp32, Hopper's tiles on SM90, the narrower ones on every other architecture."""
+    if dtype == torch.float32:
+        return None
+    return _HOPPER_KERNEL_OPTIONS if is_hopper_gpu() else _KERNEL_OPTIONS
 
 
 def _block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -206,6 +218,7 @@ def _attention_in_calls(
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
         if not position_bias.requires_grad:
             position_bias = position_bias.transpose(1, 2).detach().requires_grad_().transpose(1, 2)
+    kernel_options = _resolve_kernel_options(query.dtype)
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         inputs = (query, key, value, position_bias)
@@ -228,7 +241,7 @@ def _attention_in_calls(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options,
             )
             outputs.append(out)
             normalizers.append(aux.lse)

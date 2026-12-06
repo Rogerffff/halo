@@ -82,14 +82,16 @@ def _packed_positions(documents=DOCUMENTS) -> torch.Tensor:
 
 
 @contextlib.contextmanager
-def kernel_on_cpu(calls: list | None = None, backend: str = "aot_eager"):
+def kernel_on_cpu(calls: list | None = None, backend: str = "aot_eager", options: list | None = None):
     """The kernel on a Dynamo ``backend`` a CPU runs, with FlexAttention's refusal of a CPU backward lifted. ``calls``
-    receives the ``(rows, queries, keys)`` of each compiled call."""
+    receives the ``(rows, queries, keys)`` of each compiled call, ``options`` its ``kernel_options``."""
     compiled = torch.compile(flex_attention, dynamic=True, backend=backend)
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
             calls.append((query.shape[0], query.shape[2], key.shape[2]))
+        if options is not None:
+            options.append(kwargs["kernel_options"])
         return compiled(query, key, value, **kwargs)
 
     with (
@@ -805,6 +807,45 @@ def test_a_one_row_warmup_leaves_one_call_over_several_rows_to_compile(monkeypat
             pytest.raises(torch._dynamo.exc.RecompileError),
         ):
             model(input_ids=_ids(model, 3, 200), use_cache=False)
+
+
+@pytest.mark.parametrize(
+    ("capability", "hopper"),
+    [((9, 0), True), ((10, 0), False), ((10, 3), False), ((8, 0), False), ((12, 0), False), (None, False)],
+    ids=["sm90", "sm100", "sm103", "sm80", "sm120", "no-cuda"],
+)
+def test_the_backward_tiles_follow_the_architecture(monkeypatch, capability, hopper):
+    """Hopper takes its wider tiles; SM100, SM103, an architecture with no tiles of its own and a host without CUDA
+    keep the narrower ones; fp32 keeps FlexAttention's defaults everywhere."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: capability is not None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    assert kernel._HOPPER_KERNEL_OPTIONS != kernel._KERNEL_OPTIONS, "premise: two sets of tiles"
+    expected = kernel._HOPPER_KERNEL_OPTIONS if hopper else kernel._KERNEL_OPTIONS
+    assert kernel._resolve_kernel_options(torch.bfloat16) is expected
+    assert kernel._resolve_kernel_options(torch.float16) is expected
+    assert kernel._resolve_kernel_options(torch.float32) is None
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("hopper", [True, False], ids=["sm90", "other"])
+def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper):
+    """The warm-up and a training and a scoring step pass every call this GPU's tiles. On CUDA a step on other tiles
+    than the warm-up's compiles anew, the GPU test's control; the eager backend of a CPU run leaves them unguarded."""
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    expected = kernel._HOPPER_KERNEL_OPTIONS if hopper else kernel._KERNEL_OPTIONS
+    model = _model(torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    options: list = []
+    with kernel_on_cpu(options=options):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        warmed = len(options)
+        for train in (True, False):
+            with torch.set_grad_enabled(train):
+                logits = model(input_ids=_ids(model, 3, 200), use_cache=False).logits
+            if train:
+                logits.float().square().mean().backward()
+    assert warmed == 4 and len(options) == warmed + 2 * _layer_calls(model), options
+    assert all(option is expected for option in options), options
 
 
 def test_the_warmup_skips_a_model_on_another_attention():

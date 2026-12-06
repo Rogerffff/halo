@@ -8,8 +8,9 @@ at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention'
 split rows give sliced rows' output and gradients in equal values, without their per-row backward, faster; one call
 over the batch gives per-row calls' output and gradients in equal values with nothing compiled past the warm-up, faster,
 its extra backward peak within the batch's fp32 relative-logit gradient, and within the relative-gradient budget when
-calls keep to it; and calls capped to the 32-bit index range or the budget give one call's and per-row calls' values on
-the warmed graphs, where the same batches uncapped compile."""
+calls keep to it; calls capped to the 32-bit index range or the budget give one call's and per-row calls' values on
+the warmed graphs, where the same batches uncapped compile; and on Hopper the wider backward tiles give the narrower
+tiles' values on the warmed graphs."""
 
 import contextlib
 import os
@@ -221,7 +222,7 @@ def check_speed_and_memory() -> None:
 
 def check_bf16_against_fp64() -> None:
     """One full-attention call at Inkling-2-Small's head shape (48 query and 8 KV heads of 128, relative extent 1024),
-    2,048 tokens. The bf16 kernel call takes ``_KERNEL_OPTIONS``, which the fp32 tiny model does not reach."""
+    2,048 tokens. The bf16 kernel call takes this GPU's tiles, which the fp32 tiny model does not reach."""
     heads, kv_heads, head_dim, extent, length = 48, 8, 128, 1024, 2048
     generator = torch.Generator(device=DEV).manual_seed(4)
     shapes = {
@@ -894,6 +895,98 @@ def check_capped_calls_stay_on_the_warmed_graphs(metrics: dict) -> None:
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
+# One-row and several-row calls of Inkling-2-Mini's and Inkling-2-Small's attention at the budget: 16 rows of 1,024
+# tokens run as calls of five rows and a last of one.
+_TILE_CASES = (
+    _Case(MINI, 16, 1024),
+    _Case(MINI, 1, 8192, None),
+    _Case(MINI, 1, 2051, None),
+    _Case(MINI, 4, 100),
+    _Case(MINI, 3, 1500, None, padding="left"),
+    _Case(MINI, 2, 1500, documents=(500, 1000)),
+    _Case(MINI, 3, 1024, frozen="b"),
+    _Case(SMALL, 2, 1024),
+    _Case(SMALL, 1, 4096, None),
+)
+
+
+def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
+    """On Hopper, after a fresh warm-up, every case runs on Hopper's tiles under ``error_on_recompile``, compiling
+    nothing, then on the narrower tiles: the output and the five input gradients hold equal values, and the calls
+    include one-row and several-row calls; elements that differ only in the sign of zero go to ``metrics``. The
+    controls: the first case on the narrower tiles compiles graphs of its own, so the tiles are a guard and the two runs
+    ran different kernels, and the comparison fails one ulp. On any other GPU the tiles are the narrower ones and
+    nothing is compared."""
+    tiles = kernel._resolve_kernel_options(torch.bfloat16)
+    metrics["hopper_tiles"] = int(tiles is kernel._HOPPER_KERNEL_OPTIONS)
+    if tiles is not kernel._HOPPER_KERNEL_OPTIONS:
+        assert tiles is kernel._KERNEL_OPTIONS, f"this GPU takes tiles of neither set: {tiles}"
+        log("  this GPU takes the narrower tiles; nothing to compare")
+        return
+    failures: list[str] = []
+    zero_signs: Counter = Counter()
+    calls: list[tuple[int, dict]] = []
+    rows_per_call: set[int] = set()
+    compiled_flex = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        calls.append((query.shape[0], kwargs["kernel_options"]))
+        return compiled_flex(query, key, value, **kwargs)
+
+    last, compiled_on_hopper_tiles, compiled_on_narrower_tiles = None, 0, None
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(torch._dynamo.config, "recompile_limit", 64),
+        flag(ROW_SPLIT, "1"),
+        flag(ONE_CALL, "1"),
+        mock.patch.object(kernel, "_compiled_flex", counted),
+    ):
+        _warm(MINI, SMALL)
+        for case in _TILE_CASES:
+            try:
+                calls.clear()
+                before = _graphs_compiled()
+                with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+                    wide = _run_case(case)
+                compiled_on_hopper_tiles += _graphs_compiled() - before
+                rows_per_call.update(call_rows for call_rows, _ in calls)
+                if any(options is not kernel._HOPPER_KERNEL_OPTIONS for _, options in calls):
+                    failures.append(f"{case.label()}: a call passed {[options for _, options in calls]}")
+                before = _graphs_compiled()
+                with mock.patch.object(kernel, "is_hopper_gpu", lambda: False):
+                    narrow = _run_case(case)
+                if compiled_on_narrower_tiles is None:
+                    compiled_on_narrower_tiles = _graphs_compiled() - before
+            except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+                failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+                continue
+            for name in narrow:
+                difference, count = _value_difference(wide[name], narrow[name])
+                zero_signs[name] += count
+                if difference is not None:
+                    failures.append(f"{case.label()}: Hopper's tiles' {name}: {difference}")
+            last = wide
+            del wide, narrow
+            torch.cuda.empty_cache()
+    metrics["tiles_zero_sign_only"] = sum(zero_signs.values())
+    metrics["tiles_compiled_after_warmup"] = compiled_on_hopper_tiles
+    log(
+        f"  {len(_TILE_CASES)} cases, {len(failures)} failure(s); calls of {sorted(rows_per_call)} rows; graphs "
+        f"compiled past the warm-up on Hopper's tiles {compiled_on_hopper_tiles}, on the narrower tiles' first case "
+        f"{compiled_on_narrower_tiles}; zero signs only {dict(zero_signs)}"
+    )
+    for failure in failures:
+        log(f"    {failure}")
+    assert last is not None, "no case ran"
+    assert compiled_on_narrower_tiles, "control: the narrower tiles ran on Hopper's graphs, so the tiles are no guard"
+    assert 1 in rows_per_call and max(rows_per_call) > 1, (
+        f"premise: one-row and several-row calls, got {rows_per_call}"
+    )
+    assert compiled_on_hopper_tiles == 0, f"Hopper's tiles compiled {compiled_on_hopper_tiles} graph(s) after warm-up"
+    _check_the_comparison(last["relative"])
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -915,9 +1008,14 @@ def run(ctx) -> dict:
     )
     record_check(checks, "one_call_matches_per_row_calls", lambda: check_one_call_matches_per_row_calls(metrics))
     record_check(checks, "one_call_speed_and_memory", lambda: check_one_call_speed_and_memory(metrics))
-    # Resets Dynamo, so no graph an earlier check compiled stands in for the warm-up.
+    # These two reset Dynamo, so no graph an earlier check compiled stands in for the warm-up.
     record_check(
         checks, "capped_calls_stay_on_the_warmed_graphs", lambda: check_capped_calls_stay_on_the_warmed_graphs(metrics)
+    )
+    record_check(
+        checks,
+        "this_gpus_tiles_match_the_narrower_tiles",
+        lambda: check_this_gpus_tiles_match_the_narrower_tiles(metrics),
     )
     return {"checks": checks, "metrics": metrics}
 
