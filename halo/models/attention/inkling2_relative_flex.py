@@ -15,6 +15,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -212,12 +214,18 @@ def inkling2_relative_flex_attention(
         )
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
+        if env_flag("HALO_INKLING2_FLEX_ROW_SPLIT", True):
+            # One split per input, whose backward concatenates the row gradients once; a slice per row zero-fills and
+            # adds a whole-batch gradient per row.
+            rows = zip(*(t.split(1) for t in (query, key, value, position_bias)), strict=True)
+        else:
+            rows = (tuple(t[row : row + 1] for t in (query, key, value, position_bias)) for row in range(batch))
+        for block_mask, (query_row, key_row, value_row, bias_row) in zip(block_masks, rows, strict=True):
             out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                query_row,
+                key_row,
+                value_row,
+                score_mod=_relative_score_mod(bias_row),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],

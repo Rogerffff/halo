@@ -1,10 +1,12 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, KV-cache decoding, the warm-up's coverage of the first training and scoring
-rows, the family's short convolutions on packed rows, and the resolver's choice of the kernel."""
+eager path on padded and packed rows, its split rows against sliced rows, KV-cache decoding, the warm-up's coverage of
+the first training and scoring rows, the family's short convolutions on packed rows, and the resolver's choice."""
 
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
+from typing import NamedTuple
 from unittest import mock
 
 import pytest
@@ -35,6 +37,9 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 LENGTH = 48
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
+ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
+# One attention call's query and key-value heads, head width and relative extent.
+HEADS, KV_HEADS, HEAD_DIM, EXTENT = 4, 2, 16, 16
 
 
 @pytest.fixture(autouse=True)
@@ -74,10 +79,10 @@ def _packed_positions(documents=DOCUMENTS) -> torch.Tensor:
 
 
 @contextlib.contextmanager
-def kernel_on_cpu(calls: list | None = None):
-    """The kernel on Dynamo's eager backend, which a CPU runs, with FlexAttention's refusal of a CPU backward lifted.
-    ``calls`` receives the ``(queries, keys)`` of each compiled call."""
-    compiled = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
+def kernel_on_cpu(calls: list | None = None, backend: str = "aot_eager"):
+    """The kernel on a Dynamo ``backend`` a CPU runs, with FlexAttention's refusal of a CPU backward lifted. ``calls``
+    receives the ``(queries, keys)`` of each compiled call."""
+    compiled = torch.compile(flex_attention, dynamic=True, backend=backend)
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
@@ -186,6 +191,191 @@ def test_a_padded_batch_matches_eager():
     assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
+
+
+class _Call(NamedTuple):
+    """One attention call: ``padding`` is ``left``, ``right`` or ``row`` (a whole row of padding), ``documents`` packs
+    one row, ``frozen`` names the inputs among ``qkvb`` that need no gradient."""
+
+    batch: int
+    length: int
+    dtype: torch.dtype = torch.float32
+    window: int | None = None
+    padding: str | None = None
+    documents: tuple[int, ...] | None = None
+    frozen: str = ""
+    zeros: bool = False
+    contiguous: bool = False
+
+
+def _label(call: _Call) -> str:
+    extras = [f"{name}={value}" for name, value in call._asdict().items() if name not in ("batch", "length") and value]
+    return " ".join([f"{call.batch}x{call.length}", *extras])
+
+
+def _run_call(call: _Call) -> dict[str, torch.Tensor]:
+    """The output and every input gradient of one call, its inputs laid out as the attention layers hand them over."""
+    generator = torch.Generator().manual_seed(call.batch * 10_000 + call.length)
+
+    def leaf(*shape: int) -> torch.Tensor:
+        values = torch.zeros(shape) if call.zeros else torch.randn(*shape, generator=generator)
+        return values.to(call.dtype).requires_grad_(True)
+
+    batch, length = call.batch, call.length
+    leaves = {
+        "query": leaf(batch, length, HEADS, HEAD_DIM),
+        "key": leaf(batch, length, KV_HEADS, HEAD_DIM),
+        "value": leaf(batch, length, KV_HEADS, HEAD_DIM),
+        "relative": leaf(batch, length, HEADS, EXTENT),
+        "sinks": leaf(batch, length, HEADS),
+    }
+    for letter, name in zip("qkvb", ("query", "key", "value", "relative"), strict=True):
+        if letter in call.frozen:
+            leaves[name].requires_grad_(False)
+    query, key, value, relative = (
+        (leaves[name] * 1).transpose(1, 2) for name in ("query", "key", "value", "relative")
+    )
+    if call.contiguous:
+        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+    attention_mask = None
+    if call.padding is not None:
+        attention_mask = torch.ones(batch, length, dtype=torch.long)
+        cut = max(1, length // 3)
+        if call.padding == "left":
+            attention_mask[-1, :cut] = 0
+        elif call.padding == "right":
+            attention_mask[0, -cut:] = 0
+        else:
+            attention_mask[-1] = 0
+    position_ids = None
+    if call.documents is not None:
+        position_ids = _packed_positions(call.documents)
+    out, _ = kernel.inkling2_relative_flex_attention(
+        None,
+        query,
+        key,
+        value,
+        attention_mask,
+        HEAD_DIM**-0.5,
+        sliding_window=call.window,
+        position_bias=relative,
+        sinks=(leaves["sinks"] * 1).transpose(1, 2).unsqueeze(-1),
+        position_ids=position_ids,
+    )
+    weights = torch.randn(out.shape, generator=generator)
+    (out.float() * weights).sum().backward()
+    missing = [name for name, t in leaves.items() if t.requires_grad and t.grad is None]
+    assert not missing, f"{_label(call)}: no gradient reached {missing}"
+    return {"output": out.detach(), **{name: t.grad for name, t in leaves.items() if t.requires_grad}}
+
+
+def _value_difference(a: torch.Tensor, b: torch.Tensor) -> tuple[str | None, int]:
+    """None when ``a`` and ``b`` hold equal values, else how many differ and where; and how many elements differ only
+    in the sign of zero, which equal values allow: a kernel may flush a negative subnormal to -0."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return f"{tuple(a.shape)} {a.dtype} against {tuple(b.shape)} {b.dtype}", 0
+    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+    zero_signs = int(((a.contiguous().view(bits) != b.contiguous().view(bits)) & (a == 0) & (b == 0)).sum())
+    if torch.equal(a, b):
+        return None, zero_signs
+    differ = a != b
+    first = [tuple(index) for index in differ.nonzero()[:3].tolist()]
+    return (
+        f"{int(differ.sum())} of {differ.numel()} values, first at {first}: "
+        f"{[a[i].item() for i in first]} against {[b[i].item() for i in first]}"
+    ), zero_signs
+
+
+def _autograd_nodes(root) -> Counter:
+    seen, stack, names = set(), [root], Counter()
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        names[node.name()] += 1
+        stack.extend(function for function, _ in node.next_functions)
+    return names
+
+
+def test_each_input_reaches_the_rows_through_one_split(monkeypatch):
+    """Sliced rows give each input one ``SliceBackward0`` per row, whose backward zero-fills a whole-batch gradient."""
+    batch = 3
+    nodes = {}
+    with kernel_on_cpu():
+        for flag in ("1", "0"):
+            monkeypatch.setenv(ROW_SPLIT, flag)
+            query, key, value, relative = (
+                torch.randn(batch, heads, 150, width, requires_grad=True)
+                for heads, width in ((HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (HEADS, EXTENT))
+            )
+            out, _ = kernel.inkling2_relative_flex_attention(
+                None, query, key, value, None, 0.25, position_bias=relative, sinks=torch.zeros(batch, HEADS, 150, 1)
+            )
+            nodes[flag] = _autograd_nodes(out.grad_fn)
+    assert nodes["1"]["SplitBackward0"] == 4, nodes["1"]
+    assert nodes["0"]["SplitBackward0"] == 0, nodes["0"]
+    assert nodes["0"]["SliceBackward0"] - nodes["1"]["SliceBackward0"] == 4 * batch, (nodes["0"], nodes["1"])
+
+
+_SPLIT_CASES = (
+    # Short of a tile, of the window and of the relative extent, off and on the tile edge, past two tiles.
+    *(
+        _Call(batch, length)
+        for batch, length in zip(
+            (1, 2, 3, 5, 7, 16, 1, 2, 3, 5, 7),
+            (1, 2, 3, 7, 31, 37, 127, 128, 129, 1000, 1025),
+            strict=True,
+        )
+    ),
+    _Call(16, 129),
+    _Call(3, 200, window=16, padding="left"),
+    _Call(5, 77, window=16, padding="right"),
+    _Call(2, 150, padding="row"),
+    _Call(1, 301, window=16, documents=(150, 1, 150)),
+    _Call(1, 60, documents=(60,)),
+    _Call(3, 150, frozen="qb"),
+    _Call(3, 150, frozen="b"),
+    _Call(2, 130, frozen="qkv"),
+    _Call(3, 140, zeros=True),
+    _Call(2, 129, contiguous=True),
+)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_split_rows_give_the_sliced_rows_output_and_gradients(monkeypatch, record_property, dtype):
+    """Equal values; the elements that differ only in the sign of zero are counted, not failed."""
+    differences, zero_signs = {}, Counter()
+    # On aot_eager, FlexAttention's CPU backward sees a captured view as not requiring grad and returns none for each
+    # row's relative logits.
+    with kernel_on_cpu(backend="eager"):
+        for call in _SPLIT_CASES:
+            call = call._replace(dtype=dtype)
+            monkeypatch.setenv(ROW_SPLIT, "0")
+            sliced = _run_call(call)
+            monkeypatch.setenv(ROW_SPLIT, "1")
+            split = _run_call(call)
+            assert split.keys() == sliced.keys(), _label(call)
+            for name in sliced:
+                difference, count = _value_difference(split[name], sliced[name])
+                zero_signs[name] += count
+                if difference is not None:
+                    differences[f"{_label(call)}: {name}"] = difference
+    record_property("zero_sign_only_elements", dict(zero_signs))
+    assert not differences, differences
+
+
+def test_the_comparison_fails_one_ulp_and_counts_one_flipped_sign_of_zero():
+    grad = torch.tensor([[0.0, 1.5], [-2.0, 0.0]], dtype=torch.bfloat16)
+    flipped = grad.clone()
+    flipped[1, 1] = -0.0
+    one_ulp = grad.clone()
+    one_ulp.view(torch.int16)[0, 1] += 1
+    assert _value_difference(grad, grad.clone()) == (None, 0)
+    assert _value_difference(flipped, grad) == (None, 1)
+    difference, zero_signs = _value_difference(one_ulp, grad)
+    assert difference.startswith("1 of 4 values, first at [(0, 1)]") and zero_signs == 0, difference
 
 
 def test_an_uncached_forward_builds_no_dense_relative_distance():
@@ -329,8 +519,10 @@ def _train_only_output_projections(model) -> None:
 @pytest.mark.usefixtures("fresh_dynamo")
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
-def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
+@pytest.mark.parametrize("row_split", ["1", "0"], ids=["split rows", "sliced rows"])
+def test_a_warmed_model_compiles_nothing_on_its_first_rows(monkeypatch, row_split, frozen, family):
     """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
+    monkeypatch.setenv(ROW_SPLIT, row_split)
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     if frozen:
