@@ -282,18 +282,22 @@ def _closed_form_backward(grad_out, blocks, partial, query, eps):
         return torch.autograd.grad(out, leaves, grad_out.double())
 
 
-@pytest.mark.parametrize(("module", "sources"), [(1, 2), (3, 9), ("message", 2)])
-def test_the_patched_forwards_hand_the_kernel_their_inputs(monkeypatch, module, sources):
-    """C3. A call admitted to the kernel path, with the closed form standing in for the kernel, gives the plain path's
-    outputs bit for bit and its input gradients, on blocks sliced from a wider stack as the message read hands them.
-    Red when the call sites or the Function save, pass or return the wrong tensors (a swapped gradient, a lost view
-    offset, a lone query's squeeze)."""
-    module, _, _ = _module_and_queries(module)
+# C3's bound on a gradient's relative error, ||kernel path - plain path|| / ||plain path||: the closed form's fp64
+# gradient rounded once and fp32 autograd's lie 1e-7 to 2e-7 apart, a gradient one part in 10,000 off 1e-4 away.
+_C3_RELATIVE_ERROR = 1e-5
+
+
+def _relative_error(got: torch.Tensor, want: torch.Tensor) -> float:
+    return ((got.double() - want.double()).norm() / want.double().norm()).item()
+
+
+def _plain_and_fused(module: nn.Module, sources: int, backward) -> tuple[tuple, tuple]:
+    """The plain path's and the kernel path's outputs and input gradients for one call, ``backward`` standing in for
+    the kernel, on blocks sliced from a wider stack as the message read hands them."""
     message = isinstance(module, Inkling2LoopMessageAttentionResidual)
     forward = _message_attention_residual_forward if message else _block_attention_residual_forward
     extra = (1,) if message else ()
     stack, partial, _ = _call(sources + 1, 1, cuda=False)
-    monkeypatch.setattr(family, "block_attention_residual_backward", _closed_form_backward)
 
     def scored():
         leaves = [t.detach().clone().requires_grad_() for t in (stack, partial)]
@@ -303,12 +307,63 @@ def test_the_patched_forwards_hand_the_kernel_their_inputs(monkeypatch, module, 
         return outputs.detach(), leaves[0].grad, leaves[1].grad
 
     plain = scored()
-    with mock.patch.object(inkling2, "is_attention_residual_fusable", return_value=True):
-        fused = scored()
+    with (
+        mock.patch.object(family, "block_attention_residual_backward", backward),
+        mock.patch.object(inkling2, "is_attention_residual_fusable", return_value=True),
+    ):
+        return plain, scored()
+
+
+@pytest.mark.parametrize("eps", [None, 1e-3], ids=["default eps", "eps 1e-3"])
+@pytest.mark.parametrize(("module", "sources"), [(1, 2), (3, 9), ("message", 2)])
+def test_the_patched_forwards_hand_the_kernel_their_inputs(module, sources, eps):
+    """C3. A call admitted to the kernel path, with the closed form standing in for the kernel, gives the plain path's
+    outputs bit for bit and its input gradients to ``_C3_RELATIVE_ERROR``, on blocks sliced from a wider stack as the
+    message read hands them, at the norm's default eps and at another. Red when the call sites or the Function save,
+    pass or return the wrong tensors (a swapped gradient, a lost view offset, a lone query's squeeze, an eps not the
+    norm's); the control below is the bound's."""
+    module, _, _ = _module_and_queries(module)
+    if eps is not None:
+        module.norm.eps = eps
+    plain, fused = _plain_and_fused(module, sources, _closed_form_backward)
     assert torch.equal(fused[0], plain[0])
-    for got, want in zip(fused[1:], plain[1:], strict=True):
-        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    for name, got, want in zip(("blocks", "partial"), fused[1:], plain[1:], strict=True):
+        error = _relative_error(got, want)
+        assert error < _C3_RELATIVE_ERROR, f"the {name} gradient is {error:.2e} off the plain path's"
     assert not fused[1][..., 0, :].any(), "the gradient reached the block the slice leaves out"
+
+
+def _scaled_gradient(index: int):
+    """The closed form with gradient ``index`` (0 the blocks', 1 the partial block's) one part in 10,000 too large."""
+
+    def backward(*arguments):
+        gradients = list(_closed_form_backward(*arguments))
+        gradients[index] = gradients[index] * 1.0001
+        return tuple(gradients)
+
+    return backward
+
+
+def _default_eps_backward(grad_out, blocks, partial, query, eps):
+    """The closed form at the norm's default eps, whatever eps the call hands it."""
+    return _closed_form_backward(grad_out, blocks, partial, query, Inkling2UnweightedRMSNorm().eps)
+
+
+@pytest.mark.parametrize(
+    ("backward", "eps"),
+    [(_scaled_gradient(0), None), (_scaled_gradient(1), None), (_default_eps_backward, 1e-3)],
+    ids=["blocks' gradient x 1.0001", "partial block's gradient x 1.0001", "default eps for eps 1e-3"],
+)
+def test_c3_catches_a_gradient_slightly_off(backward, eps):
+    """Control for C3's bound: a gradient one part in 10,000 off, or the kernel handed the default eps where the norm
+    takes another, lands past ``_C3_RELATIVE_ERROR``."""
+    module, _, _ = _module_and_queries(3)
+    if eps is not None:
+        module.norm.eps = eps
+    plain, fused = _plain_and_fused(module, 9, backward)
+    errors = [_relative_error(got, want) for got, want in zip(fused[1:], plain[1:], strict=True)]
+    # C3's check negated, where the builtin max would drop a NaN past the first error.
+    assert not all(error < _C3_RELATIVE_ERROR for error in errors), f"relative errors {errors} within C3's bound"
 
 
 def test_the_kernel_path_refuses_queries_that_take_a_gradient():
@@ -421,6 +476,18 @@ def test_finalizing_warms_every_layout_in_every_dtype_it_can_meet(
     expected = [(CUDA, *dtypes, width, q, eps, sources) for q in (1, 3, 4) for dtypes in dtype_calls]
     assert sorted(warmed, key=str) == sorted(expected, key=str)
     assert any(f"{len(expected)} warm-up calls" in message for message in messages), messages
+
+
+def test_the_warm_up_ignores_whether_the_queries_train(warmed):
+    """A model is warmed as its load finishes, before PEFT freezes its base, so every query still trains then and a
+    query's ``requires_grad`` says nothing of the run's. The warm-up compiles the same variants for trained and frozen
+    queries. Red when it skips trained ones: a LoRA run would compile its residual kernels mid-step."""
+    variants = {}
+    for trained in (True, False):
+        warmed.clear()
+        family.warm_attention_residuals(_tiny("inkling2_loop_text").requires_grad_(trained))
+        variants[trained] = sorted(warmed, key=str)
+    assert variants[True] and variants[True] == variants[False], variants
 
 
 @pytest.mark.parametrize(("knob", "cuda", "status"), [("0", True, f"{KNOB}=0"), ("1", False, "no CUDA device")])

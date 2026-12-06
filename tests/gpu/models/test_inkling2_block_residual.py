@@ -26,7 +26,7 @@ from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORW
 from halo.models.families.inkling2_block_residual import attend_with_kernel_backward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_fused_paths
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import fro_rel_err, worst_relative_l2
 from tests.common.rank_log import log
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
@@ -199,30 +199,52 @@ def _loss_and_grads(model, batch: dict, mode: str, *, fault=None):
     return loss.item(), grads, launches.call_count
 
 
-def _gradient_gap(run, reference) -> float:
-    """Worst relative gradient gap of two ``_loss_and_grads`` runs."""
+def _gradient_gap(run, reference) -> tuple[float, str | None]:
+    """The worst relative gradient gap of two ``_loss_and_grads`` runs and its parameter: NaN when any parameter's gap
+    is, wherever it sits, and ``inf`` where a gradient zero in ``reference`` is not zero in ``run``."""
     grads, ref_grads = run[1], reference[1]
     assert grads.keys() == ref_grads.keys(), sorted(set(grads) ^ set(ref_grads))
-    return max(fro_rel_err(grads[n], g) for n, g in ref_grads.items() if g.norm() > 0)
+    return worst_relative_l2(grads, ref_grads)
 
 
 def _assert_agrees(run, reference, label: str) -> None:
     """The loss bit for bit, as the kernel path's forward is the knob-off one; the gradients within fp32 order."""
     assert run[0] == reference[0], f"{label}: loss {run[0]!r} where the knob off gives {reference[0]!r}"
-    gap = _gradient_gap(run, reference)
-    assert gap <= MODEL_FP32_GRAD_TOL, f"{label}: gradients {gap:.2e}"
+    gap, worst = _gradient_gap(run, reference)
+    assert gap <= MODEL_FP32_GRAD_TOL, f"{label}: gradients {gap:.2e} apart at {worst}"
 
 
 def _assert_fault_is_caught(run, reference, label: str) -> None:
-    gap = _gradient_gap(run, reference)
-    assert gap > MODEL_FP32_GRAD_TOL, f"control {label}: a zero query in the backward agreed ({gap:.2e})"
+    gap, _ = _gradient_gap(run, reference)
+    # The agreement bound negated, so a NaN, which fails that bound, counts as caught.
+    assert not gap <= MODEL_FP32_GRAD_TOL, f"control {label}: a zero query in the backward agreed ({gap:.2e})"
+
+
+def _assert_planted_gradients_fail_the_bound(run, reference) -> None:
+    """Controls for the gradient bound on two runs that agree: a NaN in the last nonzero gradient, behind another
+    nonzero one, where the builtin ``max`` drops it, and that gradient against a reference holding zero there must each
+    fail ``_assert_agrees``."""
+    nonzero = [name for name, grad in reference[1].items() if grad.any()]
+    assert len(nonzero) > 1, f"control: {len(nonzero)} nonzero gradients leave none behind another"
+    last = nonzero[-1]
+    with_nan = {**run[1], last: run[1][last].clone()}
+    with_nan[last][(0,) * with_nan[last].dim()] = float("nan")
+    zeroed = {**reference[1], last: torch.zeros_like(reference[1][last])}
+    cases = {"a NaN": (with_nan, reference[1]), "a gradient the reference holds at zero": (run[1], zeroed)}
+    for fault, (grads, ref_grads) in cases.items():
+        try:
+            _assert_agrees((run[0], grads, run[2]), (reference[0], ref_grads, reference[2]), "control")
+        except AssertionError:
+            continue
+        raise AssertionError(f"control: {fault} at {last} passed the gradient bound")
 
 
 def check_the_lora_row_runs_on_the_kernels():
     """M1/M2. Every residual call of the LoRA row's step runs its backward on the kernel, as many as the config
     implies, the loss is the knob-off loss bit for bit and the adapter gradients match it. Red when dispatch is lost
     (count), a call runs under autocast or with a trained query (count), the forward moves (loss) or the kernel reads
-    wrongly (gradients; the planted zero query)."""
+    wrongly (gradients; the planted zero query). The gradient bound's own controls plant a NaN past the first gradient
+    and move a gradient the reference holds at zero."""
     model = _row_lora_model()
     batch = _batch(model.config.text_config)
     expected = expected_kernel_backwards(model.config.text_config)
@@ -231,6 +253,7 @@ def check_the_lora_row_runs_on_the_kernels():
     assert fused[2] == expected, f"{fused[2]} of {expected} residual calls ran their backward on the kernel"
     assert any("lora_B" in name and g.abs().sum() > 0 for name, g in fused[1].items()), "no adapter gradient"
     _assert_agrees(fused, stock, "lora row")
+    _assert_planted_gradients_fail_the_bound(fused, stock)
     _assert_fault_is_caught(_loss_and_grads(model, batch, "1", fault=_zero_query_backward), stock, "lora row")
 
 
