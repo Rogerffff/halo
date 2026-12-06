@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, the block and message attention residuals as plain matmuls (their backward
-on the block attention residual kernel where a call allows), and the softcapped SwiGLU on Halo's kernel."""
+gates at the run dtype (the gates on the tanh-gated mix kernels where a call allows), the compact relative logits
+``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document, the block
+and message attention residuals as plain matmuls (their backward on the block attention residual kernel where a call
+allows), and the softcapped SwiGLU on Halo's kernel."""
 
 from __future__ import annotations
 
@@ -21,6 +22,11 @@ from halo.models.families.inkling2_block_residual import (
     attention_residual_queries,
     is_attention_residual_fusable,
     warm_attention_residuals,
+)
+from halo.models.families.inkling2_message_gate import (
+    fused_message_gate_forward,
+    is_message_gate_fusable,
+    warm_message_gate,
 )
 from halo.models.families.inkling2_softcapped_glu import build_softcapped_swiglu_forward, warm_softcapped_swiglu
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -78,9 +84,12 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``: on the tanh-gated mix kernels where
+    ``is_message_gate_fusable`` admits the call, else in eager ops. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
+    if is_message_gate_fusable(self, hidden_states, message):
+        return fused_message_gate_forward(self, hidden_states, message)
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
@@ -341,8 +350,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of the attention
-    residual and softcapped SwiGLU kernels registered."""
+    residual, message gate and softcapped SwiGLU kernels registered."""
     register_kernel_warmup(warm_attention_residuals)
+    register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_softcapped_swiglu)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
