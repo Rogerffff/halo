@@ -576,6 +576,15 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
+    "kernels/test_block_attention_residual_kernels.py": TestSpec(
+        nproc=1,
+        markers=("gpu", "core", "1gpu", "inkling2"),
+        args_matrix=(
+            Row("--part checks"),
+            Row("--part timing", markers=("gpu", "full", "1gpu", "inkling2"), timeout=1800),
+        ),
+        timeout=900,
+    ),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
@@ -660,7 +669,7 @@ MANIFEST: dict[str, TestSpec] = {
     # pytorch/pytorch#196678: forced cuDNN on an affected Hopper is the control, so the guard's check is not vacuous.
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
-    "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),

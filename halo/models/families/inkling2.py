@@ -1,7 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
-softcapped SwiGLU on Halo's kernel."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls (their backward
+on the block attention residual kernel where a call allows), and the softcapped SwiGLU on Halo's kernel."""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_block_residual import (
+    attend_with_kernel_backward,
+    attention_residual_matmul_form,
+    attention_residual_queries,
+    is_attention_residual_fusable,
+    warm_attention_residuals,
+)
 from halo.models.families.inkling2_softcapped_glu import build_softcapped_swiglu_forward, warm_softcapped_swiglu
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -51,17 +58,16 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query.float().view(-1, hidden_size)
-    # [..., blocks, queries], normalized over the blocks
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+    """Each position's queries attend over its block states as two matmuls and a softmax over the blocks, whose
+    backward runs on the block attention residual kernel where ``is_attention_residual_fusable`` admits the call. Under
+    SDPA the memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times
+    this peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the
+    same two matmuls."""
+    if is_attention_residual_fusable(self, block_states, partial_block_states, attention_residual_queries(self)):
+        attended = attend_with_kernel_backward(self, block_states, partial_block_states)
+        # A lone query's squeeze hands its gradient back as a view, where unbind's backward would stack a copy.
+        return (attended.squeeze(-2),) if attended.shape[-2] == 1 else attended.unbind(-2)
+    return attention_residual_matmul_form(self, block_states, partial_block_states).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -84,15 +90,13 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
-    # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    pass's block states, ``[..., 4, hidden]``, as :func:`_block_attention_residual_forward` does, the backward on the
+    kernel where a call allows. Upstream hands them to the attention interface, which under ``inkling2_relative_flex``
+    would run the toolkit kernel on a call that has no heads."""
+    queries = attention_residual_queries(self, loop_layer_idx)
+    if is_attention_residual_fusable(self, block_states, partial_block_states, queries):
+        return attend_with_kernel_backward(self, block_states, partial_block_states, loop_layer_idx)
+    return attention_residual_matmul_form(self, block_states, partial_block_states, loop_layer_idx)
 
 
 def _relative_distance_forward(upstream):
@@ -336,7 +340,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the softcapped SwiGLU's load-time warm-up."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of the attention
+    residual and softcapped SwiGLU kernels registered."""
+    register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_softcapped_swiglu)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
