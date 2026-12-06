@@ -80,6 +80,26 @@ def excite_messages(model) -> None:
                 param.normal_(std=0.2)
 
 
+def excite_fused_paths(model, *, seed: int = 0) -> None:
+    """Values for the parameters upstream starts where a wrongly fused path still gives the right answer: every
+    attention residual and message query (zero makes each softmax uniform), Mini's message-gate projections, the short
+    convolutions' static taps (zero) and the q/k and relative-bias norm scales (one). Seeded, so two calls match."""
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(".query"):
+                values = torch.randn(param.shape, generator=generator)
+            elif "_message_gate." in name and "_proj." in name:
+                values = torch.randn(param.shape, generator=generator) * 0.2
+            elif name.endswith(".static_weight"):
+                values = torch.randn(param.shape, generator=generator) * 0.1
+            elif name.endswith(".norm.scale"):
+                values = 1 + 0.3 * torch.randn(param.shape, generator=generator)
+            else:
+                continue
+            param.copy_(values)
+
+
 def tiny_inkling2_config() -> Inkling2Config:
     return Inkling2Config(text_config=dict(TINY_INKLING2_TEXT), vision_config=dict(TINY_INKLING2_VISION))
 
