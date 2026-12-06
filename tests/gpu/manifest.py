@@ -612,6 +612,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_softcapped_glu.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "inkling2"), timeout=900
     ),
+    "kernels/test_causal_depthwise_conv.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
+    ),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
@@ -671,6 +674,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "models/test_inkling2_short_convolution.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),

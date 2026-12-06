@@ -14,7 +14,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn
-from halo.kernels.rounded_arithmetic import add_rn, div_rn, fma_rn, sub_rn, tanh_keeping_subnormals
+from halo.kernels.rounded_arithmetic import add_rn, div_rn, fma_rn, fp32_reciprocal, sub_rn, tanh_keeping_subnormals
 
 # One program's tile: columns, a power of two as ``tl.arange`` takes, and rows.
 _BLOCK_M = 128
@@ -142,8 +142,7 @@ def _softcapped_glu_bwd_kernel(
 def _fp32_scalars(cap: float) -> tuple[float, float]:
     """``cap`` and ``1 / cap`` as torch's CUDA kernels take a Python scalar: rounded to fp32, the reciprocal computed
     in fp32 on the host."""
-    cap32 = torch.tensor(cap, dtype=torch.float32)
-    return cap32.item(), (torch.tensor(1.0, dtype=torch.float32) / cap32).item()
+    return torch.tensor(cap, dtype=torch.float32).item(), fp32_reciprocal(cap)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:

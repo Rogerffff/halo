@@ -1,13 +1,12 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype (the gates on the tanh-gated mix kernels where a call allows), the compact relative logits
-``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document, the block
-and message attention residuals as plain matmuls (their backward on the block attention residual kernel where a call
-allows), and the softcapped SwiGLU on Halo's kernel."""
+``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document (a static
+one's other rows on Halo's kernel), the block and message attention residuals as plain matmuls (their backward on the
+block attention residual kernel where a call allows), and the softcapped SwiGLU on Halo's kernel."""
 
 from __future__ import annotations
 
 import functools
-import math
 
 import torch
 import torch.nn as nn
@@ -28,11 +27,15 @@ from halo.models.families.inkling2_message_gate import (
     is_message_gate_fusable,
     warm_message_gate,
 )
+from halo.models.families.inkling2_short_convolution import (
+    build_dynamic_short_convolution_forward,
+    build_short_convolution_forward,
+    warm_short_convolutions,
+)
 from halo.models.families.inkling2_softcapped_glu import build_softcapped_swiglu_forward, warm_softcapped_swiglu
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # ``Inkling2TopKRouter``'s renormalization floor.
@@ -44,11 +47,8 @@ UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distan
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
 UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
-
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
-_CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
-_RESTARTS_ATTR = "_inkling2_restarts"
+UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
+UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopShortConvolution.forward
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -174,124 +174,6 @@ def _decoder_layer_forward(upstream):
     return forward
 
 
-def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
-    """Per lag, the tokens of a one-row ``position_ids`` whose tap at that lag reaches into the previous document:
-    ``position < lag <= token index``. Empty on a row holding one document."""
-    cache = getattr(position_ids, _CROSSING_TAPS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
-    if kernel_size not in cache:
-        positions = position_ids[0]
-        index = torch.arange(positions.shape[0], device=positions.device)
-        taps = []
-        for lag in range(1, kernel_size):
-            tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
-            if tokens.numel():
-                taps.append((lag, tokens))
-        cache[kernel_size] = tuple(taps)
-    return cache[kernel_size]
-
-
-def _has_restart(position_ids: torch.Tensor) -> bool:
-    restarts = getattr(position_ids, _RESTARTS_ATTR, None)
-    if restarts is None:
-        restarts = positions_restart(position_ids)
-        setattr(position_ids, _RESTARTS_ATTR, restarts)
-    return restarts
-
-
-def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
-    positions = getattr(convolution, "document_positions", None)
-    if positions is None or positions.dim() != 2:
-        return ()
-    if positions.shape[0] != 1:
-        if _has_restart(positions):
-            raise ValueError(
-                f"position_ids of shape {tuple(positions.shape)} restart inside a row: the short convolutions stop "
-                "their taps at document starts on one [1, N] row only; packed documents run as one [1, N] row."
-            )
-        return ()
-    taps = crossing_taps(positions, convolution.conv_kernel_size)
-    if taps and hidden_states.shape[0] != 1:
-        raise ValueError(
-            f"A batch of {hidden_states.shape[0]} rows shares one position_ids row that restarts; packed documents "
-            "run as one [1, N] row."
-        )
-    return taps
-
-
-def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
-
-    @takes_legacy_cache_names
-    def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        if not taps:
-            return upstream(
-                self,
-                hidden_states,
-                dynamic_input,
-                cache=cache,
-                conv_mask=conv_mask,
-                cache_offset=cache_offset,
-                **kwargs,
-            )
-        input_dtype = hidden_states.dtype
-        residual = hidden_states.float()
-        context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
-        weight = self.conv1d.weight.squeeze(1)
-        out = inkling2_modeling.causal_conv1d_fn(context, weight, self.conv1d.bias)
-        # Output t sums weight[:, K - 1 - lag] * x[t - lag]; remove the terms whose source token is another document's.
-        for lag, tokens in taps:
-            leaked = weight[:, self.conv_kernel_size - 1 - lag, None] * context[0][:, tokens - lag]
-            out = out.index_add(-1, tokens, -leaked.to(out.dtype).unsqueeze(0))
-        out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
-        return out.to(input_dtype)
-
-    return forward
-
-
-def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
-
-    @takes_legacy_cache_names
-    def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        if not taps:
-            return upstream(
-                self,
-                hidden_states,
-                dynamic_input,
-                cache=cache,
-                conv_mask=conv_mask,
-                cache_offset=cache_offset,
-                **kwargs,
-            )
-        kernel_size = self.conv_kernel_size
-        input_dtype = hidden_states.dtype
-        batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
-        weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
-        # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
-        positions = self.document_positions[0]
-        reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
-        weights = weights * reach[None, :, None, None, :]
-
-        residual = hidden_states.float()
-        context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
-        context = F.pad(context, (kernel_size - 1, 0))
-        windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
-        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
-        out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
-        return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
-
-    return forward
-
-
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -320,9 +202,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "hidden_states", "relative_distance", "position_ids"),
         "_relative_position_bias_forward",
     )
-    verify_upstream_parameters(upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "_short_convolution_forward")
     verify_upstream_parameters(
-        upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
+        upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "build_short_convolution_forward"
+    )
+    verify_upstream_parameters(
+        upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "build_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
@@ -338,9 +222,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
-    patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
+    patch_layer_forward(cls("ShortConvolution"), build_short_convolution_forward(upstream["short_convolution"]))
     patch_layer_forward(
-        cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+        cls("DynamicShortConvolution"), build_dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
     patch_layer_forward(cls("SoftcappedSwiGLU"), build_softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
     for name in decoder_layers:
@@ -350,10 +234,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of the attention
-    residual, message gate and softcapped SwiGLU kernels registered."""
+    residual, message gate, softcapped SwiGLU and short convolution kernels registered."""
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_softcapped_swiglu)
+    register_kernel_warmup(warm_short_convolutions)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
