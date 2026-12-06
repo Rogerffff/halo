@@ -64,6 +64,9 @@ TINY_INKLING2_LOOP_TEXT = {
     "loop_gate_rank": 8,
 }
 TINY_INKLING2_LOOP_MXFP8_LAYERS = frozenset({6, 7})
+# Clip thresholds near the tiny models' head-vector norms, so some vectors clip and some do not, and a log-scaling
+# floor below a short row's positions, so the log scale is not one: the overrides under which a wrong clip shows.
+TINY_INKLING2_CLIPPING = {"qk_l2_clip_threshold": 1.2, "rel_l2_clip_threshold": 0.4, "log_scaling_n_floor": 4}
 NVFP4_OUTER_SCALE_DENOMINATOR = 448.0 * 6.0
 
 _EXPERT_KEY = "model.llm.layers.{layer}.mlp.experts.{proj}"

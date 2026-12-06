@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype (the gates on the tanh-gated mix kernels where a call allows), the compact relative logits
 ``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document (a static
-one's other rows on Halo's kernel), the block and message attention residuals as plain matmuls (their backward on the
-block attention residual kernel where a call allows), and the softcapped SwiGLU on Halo's kernel."""
+one's other rows on Halo's kernel), the block and message attention residuals as plain matmuls (their backward on
+Halo's kernel where a call allows), and the softcapped SwiGLU and head-vector norms on Halo's kernels."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from halo.models.families.inkling2_block_residual import (
     is_attention_residual_fusable,
     warm_attention_residuals,
 )
+from halo.models.families.inkling2_head_norm import HEAD_NORM_FORWARDS, HEAD_VECTOR_NORM_ATTR, warm_head_norms
 from halo.models.families.inkling2_message_gate import (
     fused_message_gate_forward,
     is_message_gate_fusable,
@@ -49,6 +50,11 @@ UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.
 UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
 UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
 UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopShortConvolution.forward
+UPSTREAM_HEAD_NORM_FORWARDS = {
+    f"{prefix}{name}": getattr(modeling, f"{prefix}{name}").forward
+    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+    for name, _, _ in HEAD_NORM_FORWARDS
+}
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -147,7 +153,8 @@ def _relative_position_bias_forward(upstream):
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer.
+    Also marks the value projection's RMS norm as one over head vectors, which it always is."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -156,6 +163,7 @@ def _decoder_layer_forward(upstream):
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
+        setattr(attention.v_proj.norm, HEAD_VECTOR_NORM_ATTR, True)
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = (
             attention.k_proj.sconv,
@@ -216,6 +224,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         upstream["softcapped_swiglu"], ("self", "gate", "up"), "build_softcapped_swiglu_forward"
     )
+    for name, parameters, build in HEAD_NORM_FORWARDS:
+        verify_upstream_parameters(cls(name).forward, parameters, build.__name__)
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -227,6 +237,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         cls("DynamicShortConvolution"), build_dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
     patch_layer_forward(cls("SoftcappedSwiGLU"), build_softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
+    for name, _, build in HEAD_NORM_FORWARDS:
+        patch_layer_forward(cls(name), build(cls(name).forward))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -234,11 +246,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of the attention
-    residual, message gate, softcapped SwiGLU and short convolution kernels registered."""
+    residual, message gate, softcapped SwiGLU, short convolution and head-vector norm kernels registered."""
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_softcapped_swiglu)
     register_kernel_warmup(warm_short_convolutions)
+    register_kernel_warmup(warm_head_norms)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
