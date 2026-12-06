@@ -1,6 +1,7 @@
-"""``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, its split rows against sliced rows, KV-cache decoding, the warm-up's coverage of
-the first training and scoring rows, the family's short convolutions on packed rows, and the resolver's choice."""
+"""``inkling2_relative_flex`` off CUDA: its block masks against the dense mask they stand for, its logits against the
+eager path on padded and packed rows, one call over the batch against per-row calls and split rows against sliced rows,
+the rows a call takes under the 32-bit index range, KV-cache decoding, the warm-up's coverage of the first training and
+scoring rows, the family's short convolutions on packed rows, and the resolver's choice."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from unittest import mock
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from torch._dynamo.utils import counters as dynamo_counters
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
@@ -38,6 +40,7 @@ LENGTH = 48
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
+ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 # One attention call's query and key-value heads, head width and relative extent.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 4, 2, 16, 16
 
@@ -81,12 +84,12 @@ def _packed_positions(documents=DOCUMENTS) -> torch.Tensor:
 @contextlib.contextmanager
 def kernel_on_cpu(calls: list | None = None, backend: str = "aot_eager"):
     """The kernel on a Dynamo ``backend`` a CPU runs, with FlexAttention's refusal of a CPU backward lifted. ``calls``
-    receives the ``(queries, keys)`` of each compiled call."""
+    receives the ``(rows, queries, keys)`` of each compiled call."""
     compiled = torch.compile(flex_attention, dynamic=True, backend=backend)
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
-            calls.append((query.shape[2], key.shape[2]))
+            calls.append((query.shape[0], query.shape[2], key.shape[2]))
         return compiled(query, key, value, **kwargs)
 
     with (
@@ -139,11 +142,19 @@ _MASK_CASES = {
     "packed row, window": (_packed_positions((260, 219, 41)), None, 300, 1),
     "left padding": (torch.arange(_MASK_LENGTH).unsqueeze(0), _left_padded(2, _MASK_LENGTH), None, 2),
     "right padding, window": (torch.arange(_MASK_LENGTH).unsqueeze(0), _right_padded(2, _MASK_LENGTH), 300, 2),
+    "three rows, padding": (
+        torch.arange(_MASK_LENGTH).unsqueeze(0),
+        _left_padded(3, _MASK_LENGTH) * _right_padded(3, _MASK_LENGTH),
+        None,
+        3,
+    ),
 }
 
 
+@pytest.mark.parametrize("rows_per_call", [3, 2, 1], ids=["one call", "two rows a call", "per row"])
 @pytest.mark.parametrize("case", list(_MASK_CASES))
-def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(case):
+def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(case, rows_per_call):
+    """A call's mask holds each of its batch rows' own documents and padding at the row's index in the call."""
     position_ids, padding_mask, window, batch = _MASK_CASES[case]
     reference = _dense_reference(position_ids, padding_mask, window, batch, _MASK_LENGTH)
 
@@ -151,35 +162,45 @@ def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(ca
         return reference[b, q_idx, kv_idx]
 
     expected = create_block_mask(reference_mod, B=batch, H=None, Q_LEN=_MASK_LENGTH, KV_LEN=_MASK_LENGTH, device="cpu")
-    block_masks = kernel._row_block_masks(position_ids, padding_mask, window, batch, _MASK_LENGTH)
-    assert len(block_masks) == batch
-    for row, block_mask in enumerate(block_masks):
-        per_score = create_mask(block_mask.mask_mod, 1, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
-        assert torch.equal(per_score[0, 0], reference[row])
-        assert torch.equal(block_mask.to_dense()[0], expected.to_dense()[row])
-        assert torch.equal(block_mask.kv_num_blocks[0], expected.kv_num_blocks[row])
-        assert torch.equal(block_mask.full_kv_num_blocks[0], expected.full_kv_num_blocks[row])
+    block_masks = kernel._block_masks(position_ids, padding_mask, window, batch, _MASK_LENGTH, rows_per_call)
+    groups = [list(range(start, min(start + rows_per_call, batch))) for start in range(0, batch, rows_per_call)]
+    assert len(block_masks) == len(groups)
+    for rows, block_mask in zip(groups, block_masks, strict=True):
+        per_score = create_mask(block_mask.mask_mod, len(rows), 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
+        assert torch.equal(per_score[:, 0], reference[rows])
+        assert torch.equal(block_mask.to_dense(), expected.to_dense()[rows])
+        assert torch.equal(block_mask.kv_num_blocks, expected.kv_num_blocks[rows])
+        assert torch.equal(block_mask.full_kv_num_blocks, expected.full_kv_num_blocks[rows])
     assert expected.full_kv_num_blocks.sum() > 0, "premise: the case has full blocks"
+    if batch > 1 and padding_mask is not None:
+        assert not torch.equal(reference[0], reference[-1]), "premise: the rows' masks differ"
 
 
-def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alone():
+def test_rows_shorter_than_two_tiles_pad_with_tokens_that_reach_themselves_alone():
+    """Two rows in one call, padded alike, each its own documents and window."""
     length, padded = 40, kernel._MIN_ROW_LENGTH
-    (block_mask,) = kernel._row_block_masks(_packed_positions((25, 15)), None, 10, 1, length)
-    per_score = create_mask(block_mask.mask_mod, 1, 1, padded, padded, device="cpu")[0, 0]
-    reference = _dense_reference(_packed_positions((25, 15)), None, 10, 1, length)[0]
-    assert torch.equal(per_score[:length, :length], reference)
-    assert not per_score[:length, length:].any() and not per_score[length:, :length].any()
-    assert torch.equal(per_score[length:, length:], torch.eye(padded - length, dtype=torch.bool))
+    position_ids = torch.stack([_packed_positions((25, 15))[0], torch.arange(length)])
+    (block_mask,) = kernel._block_masks(position_ids, None, 10, 2, length, 2)
+    per_score = create_mask(block_mask.mask_mod, 2, 1, padded, padded, device="cpu")[:, 0]
+    reference = _dense_reference(position_ids, None, 10, 2, length)
+    assert not torch.equal(reference[0], reference[1]), "premise: the rows' documents differ"
+    for row in range(2):
+        assert torch.equal(per_score[row, :length, :length], reference[row])
+        assert not per_score[row, :length, length:].any() and not per_score[row, length:, :length].any()
+        assert torch.equal(per_score[row, length:, length:], torch.eye(padded - length, dtype=torch.bool))
 
 
 def test_one_forward_builds_each_block_mask_once():
     position_ids = _packed_positions()
-    first = kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS))
-    assert kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
-    assert kernel._row_block_masks(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+    first = kernel._block_masks(position_ids, None, 16, 1, sum(DOCUMENTS), 1)
+    assert kernel._block_masks(position_ids, None, 16, 1, sum(DOCUMENTS), 1) is first
+    assert kernel._block_masks(position_ids, None, None, 1, sum(DOCUMENTS), 1) is not first
+    assert kernel._block_masks(position_ids, None, 16, 1, sum(DOCUMENTS), 2) is not first
 
 
-def test_a_padded_batch_matches_eager():
+@pytest.mark.parametrize("one_call", ["1", "0"], ids=["one call", "per row"])
+def test_a_padded_batch_matches_eager(monkeypatch, one_call):
+    monkeypatch.setenv(ONE_CALL, one_call)
     model = _model()
     input_ids = _ids(model, 2, LENGTH)
     attention_mask = torch.ones_like(input_ids)
@@ -188,7 +209,9 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
+    padded = kernel._MIN_ROW_LENGTH
+    per_layer = [(2, padded, padded)] if one_call == "1" else [(1, padded, padded)] * 2
+    assert calls == per_layer * model.config.num_hidden_layers
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
@@ -298,28 +321,50 @@ def _autograd_nodes(root) -> Counter:
     return names
 
 
+def _call_nodes(batch: int) -> Counter:
+    """The autograd nodes behind one call's output, the kernel's on aot_eager named ``CompiledFunctionBackward``."""
+    query, key, value, relative = (
+        torch.randn(batch, heads, 150, width, requires_grad=True)
+        for heads, width in ((HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (HEADS, EXTENT))
+    )
+    out, _ = kernel.inkling2_relative_flex_attention(
+        None, query, key, value, None, 0.25, position_bias=relative, sinks=torch.zeros(batch, HEADS, 150, 1)
+    )
+    return _autograd_nodes(out.grad_fn)
+
+
 def test_each_input_reaches_the_rows_through_one_split(monkeypatch):
     """Sliced rows give each input one ``SliceBackward0`` per row, whose backward zero-fills a whole-batch gradient."""
+    monkeypatch.setenv(ONE_CALL, "0")
     batch = 3
     nodes = {}
     with kernel_on_cpu():
         for flag in ("1", "0"):
             monkeypatch.setenv(ROW_SPLIT, flag)
-            query, key, value, relative = (
-                torch.randn(batch, heads, 150, width, requires_grad=True)
-                for heads, width in ((HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (KV_HEADS, HEAD_DIM), (HEADS, EXTENT))
-            )
-            out, _ = kernel.inkling2_relative_flex_attention(
-                None, query, key, value, None, 0.25, position_bias=relative, sinks=torch.zeros(batch, HEADS, 150, 1)
-            )
-            nodes[flag] = _autograd_nodes(out.grad_fn)
+            nodes[flag] = _call_nodes(batch)
     assert nodes["1"]["SplitBackward0"] == 4, nodes["1"]
     assert nodes["0"]["SplitBackward0"] == 0, nodes["0"]
     assert nodes["0"]["SliceBackward0"] - nodes["1"]["SliceBackward0"] == 4 * batch, (nodes["0"], nodes["1"])
 
 
-_SPLIT_CASES = (
-    # Short of a tile, of the window and of the relative extent, off and on the tile edge, past two tiles.
+def test_one_call_runs_one_kernel_backward_and_neither_splits_nor_concatenates(monkeypatch):
+    """Per-row calls run a kernel backward per row, split each input and concatenate the output and the normalizer;
+    one call does neither. Reverted to per-row calls, the one-call side counts the batch size in kernel backwards."""
+    batch = 3
+    nodes = {}
+    with kernel_on_cpu():
+        for flag in ("1", "0"):
+            monkeypatch.setenv(ONE_CALL, flag)
+            nodes[flag] = _call_nodes(batch)
+    assert nodes["0"]["CompiledFunctionBackward"] == batch, nodes["0"]
+    assert (nodes["0"]["SplitBackward0"], nodes["0"]["CatBackward0"]) == (4, 2), "premise: the per-row graph"
+    assert nodes["1"]["CompiledFunctionBackward"] == 1, nodes["1"]
+    assert nodes["1"]["SplitBackward0"] == nodes["1"]["CatBackward0"] == nodes["1"]["SliceBackward0"] == 0, nodes["1"]
+
+
+# Short of a tile, of the window and of the relative extent, off and on the tile edge, past two tiles; batches from one
+# row to sixteen; padded, packed, partly frozen and all-zero calls.
+_CALLS = (
     *(
         _Call(batch, length)
         for batch, length in zip(
@@ -346,11 +391,12 @@ _SPLIT_CASES = (
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_split_rows_give_the_sliced_rows_output_and_gradients(monkeypatch, record_property, dtype):
     """Equal values; the elements that differ only in the sign of zero are counted, not failed."""
+    monkeypatch.setenv(ONE_CALL, "0")
     differences, zero_signs = {}, Counter()
     # On aot_eager, FlexAttention's CPU backward sees a captured view as not requiring grad and returns none for each
     # row's relative logits.
     with kernel_on_cpu(backend="eager"):
-        for call in _SPLIT_CASES:
+        for call in _CALLS:
             call = call._replace(dtype=dtype)
             monkeypatch.setenv(ROW_SPLIT, "0")
             sliced = _run_call(call)
@@ -362,6 +408,147 @@ def test_split_rows_give_the_sliced_rows_output_and_gradients(monkeypatch, recor
                 zero_signs[name] += count
                 if difference is not None:
                     differences[f"{_label(call)}: {name}"] = difference
+    record_property("zero_sign_only_elements", dict(zero_signs))
+    assert not differences, differences
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_one_call_gives_the_per_row_output_and_gradients(monkeypatch, record_property, dtype):
+    """Equal values from one kernel call per forward; the elements that differ only in the sign of zero are counted,
+    not failed. Reverted to per-row calls, the one-call side makes a call per row."""
+    monkeypatch.setenv(ROW_SPLIT, "1")
+    differences, zero_signs, calls = {}, Counter(), []
+    with kernel_on_cpu(calls, backend="eager"):
+        for call in _CALLS:
+            call = call._replace(dtype=dtype)
+            monkeypatch.setenv(ONE_CALL, "0")
+            per_row = _run_call(call)
+            calls.clear()
+            monkeypatch.setenv(ONE_CALL, "1")
+            one_call = _run_call(call)
+            assert [call_rows for call_rows, _, _ in calls] == [call.batch], f"{_label(call)}: calls {calls}"
+            assert one_call.keys() == per_row.keys(), _label(call)
+            for name in per_row:
+                difference, count = _value_difference(one_call[name], per_row[name])
+                zero_signs[name] += count
+                if difference is not None:
+                    differences[f"{_label(call)}: {name}"] = difference
+    record_property("zero_sign_only_elements", dict(zero_signs))
+    assert not differences, differences
+
+
+# Inkling-2-Mini's and Inkling-2-Small's query heads, head width and relative extent.
+_MINI_CALL, _SMALL_CALL = (24, 128, 1024), (48, 128, 1024)
+
+
+def test_a_call_takes_the_most_rows_whose_tensors_and_mask_reduction_fit_32bit_offsets():
+    """Per row, the widest tensor holds length x heads x the wider of the relative extent and the head, and the
+    block-mask reduction runs over the tile-rounded length squared; a call takes the most rows both fit in, at least
+    one. The relative-gradient budget is lifted here."""
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", 2**62):
+        # Inkling-2-Mini's tensors bind below a 24,576-token row, the mask reduction past it, so two 32,768-token rows
+        # run apart.
+        assert kernel._rows_per_call(1024, *_MINI_CALL) == 85
+        assert kernel._rows_per_call(16384, *_MINI_CALL) == 5
+        assert kernel._rows_per_call(32768, *_MINI_CALL) == 1
+        assert kernel._rows_per_call(65536, *_MINI_CALL) == 1
+        assert kernel._rows_per_call(1024, *_SMALL_CALL) == 42
+        # A head wider than the relative extent binds the tensors; a narrow call binds the mask reduction.
+        tensor_row, mask_row = 129 * 8 * 128, 256 * 256
+        for call, row in (((8, 128, 16), tensor_row), ((1, 16, 16), mask_row)):
+            with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 3 * row):
+                assert kernel._rows_per_call(129, *call) == 3
+            with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 3 * row - 1):
+                assert kernel._rows_per_call(129, *call) == 2
+            with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", row - 1):
+                assert kernel._rows_per_call(129, *call) == 1
+        with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 2 * mask_row):
+            assert kernel._rows_per_call(256, 1, 16, 16) == 2
+            assert kernel._rows_per_call(257, 1, 16, 16) == 1, "a row one past the tile reduces over the next tile"
+
+
+def test_a_call_keeps_its_fp32_relative_gradient_within_the_budget():
+    """Per row, the fp32 relative-logit gradient takes length x heads x relative extent x 4 bytes; a call takes the
+    fewer of the rows within the budget and within the 32-bit index range, and one row whatever the budget."""
+    # At 512 MiB, 96 MiB a row of 1,024 tokens on Inkling-2-Mini; a row short of a tile counts its padding.
+    assert kernel._rows_per_call(1024, *_MINI_CALL) == 5
+    assert kernel._rows_per_call(2048, *_MINI_CALL) == 2
+    assert kernel._rows_per_call(4096, *_MINI_CALL) == 1
+    assert kernel._rows_per_call(16384, *_MINI_CALL) == 1
+    assert kernel._rows_per_call(kernel._MIN_ROW_LENGTH, *_MINI_CALL) == 42
+    assert kernel._rows_per_call(1024, *_SMALL_CALL) == 2
+    call, gradient_row, index_row = (8, 16, 128), 129 * 8 * 128 * 4, 129 * 8 * 128
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", 2 * gradient_row):
+        assert kernel._rows_per_call(129, *call) == 2
+        with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 3 * index_row):
+            assert kernel._rows_per_call(129, *call) == 2, "the budget binds below the index range"
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", 2 * gradient_row - 1):
+        assert kernel._rows_per_call(129, *call) == 1
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", gradient_row - 1):
+        assert kernel._rows_per_call(129, *call) == 1, "a row past the budget still runs"
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", 4 * gradient_row):
+        with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 3 * index_row):
+            assert kernel._rows_per_call(129, *call) == 3, "the index range binds below the budget"
+
+
+# Batches that split into two-row calls and a last call of one row or two: short of a tile, past two tiles, padded,
+# packed and partly frozen.
+_CAPPED_CALLS = (
+    _Call(5, 150),
+    _Call(4, 1000),
+    _Call(3, 40),
+    _Call(3, 200, window=16, padding="left"),
+    _Call(5, 77, window=16, padding="right"),
+    _Call(3, 150, padding="row"),
+    _Call(3, 301, window=16, documents=(150, 1, 150)),
+    _Call(3, 150, frozen="qb"),
+)
+
+
+def _index_range_of_two_rows(length: int) -> int:
+    """The index range at which a call over rows of ``length`` takes two: past both a row's widest tensor and its mask
+    reduction twice over."""
+    padded = max(length, kernel._MIN_ROW_LENGTH)
+    tiled = -(-padded // kernel._TILE) * kernel._TILE
+    return 2 * max(padded * HEADS * max(EXTENT, HEAD_DIM), tiled * tiled)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("row_split", ["1", "0"], ids=["split rows", "sliced rows"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_capped_calls_give_the_whole_batch_and_per_row_values_on_the_warmed_graphs(
+    monkeypatch, record_property, dtype, row_split
+):
+    """With the index range cut to two rows a call, the batch runs as two-row calls and a last call of one row or two,
+    on the one-row and two-row graphs a warm-up compiles, to the values of one call over the batch and of per-row calls;
+    the elements that differ only in the sign of zero are counted, not failed. Uncapped, the capped side makes one call;
+    with frozen relative logits joining as a leaf of another layout than the warm-up's, it compiles."""
+    monkeypatch.setenv(ROW_SPLIT, row_split)
+    monkeypatch.setenv(ONE_CALL, "1")
+    differences, zero_signs, calls = {}, Counter(), []
+    with kernel_on_cpu(calls, backend="eager"):
+        for batch in (1, 2):
+            _run_call(_Call(batch, 150, dtype=dtype))
+        with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+            for call in _CAPPED_CALLS:
+                call = call._replace(dtype=dtype)
+                monkeypatch.setenv(ONE_CALL, "0")
+                per_row = _run_call(call)
+                monkeypatch.setenv(ONE_CALL, "1")
+                whole = _run_call(call)
+                calls.clear()
+                with mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", _index_range_of_two_rows(call.length)):
+                    capped = _run_call(call)
+                groups = [2] * (call.batch // 2) + [1] * (call.batch % 2)
+                assert [call_rows for call_rows, _, _ in calls] == groups, f"{_label(call)}: calls {calls}"
+                for reference_name, reference in (("whole batch", whole), ("per row", per_row)):
+                    assert capped.keys() == reference.keys(), _label(call)
+                    for name in reference:
+                        difference, count = _value_difference(capped[name], reference[name])
+                        zero_signs[name] += count
+                        if difference is not None:
+                            differences[f"{_label(call)}: {name} against {reference_name}"] = difference
     record_property("zero_sign_only_elements", dict(zero_signs))
     assert not differences, differences
 
@@ -506,41 +693,63 @@ def test_generation_decodes_on_the_eager_attention():
         flex = generate(INKLING2_RELATIVE_FLEX)
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
-    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
-    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+    prefill = [(2, kernel._MIN_ROW_LENGTH, kernel._MIN_ROW_LENGTH)] * model.config.num_hidden_layers
+    assert calls == prefill, "the prefill alone runs the compiled kernel, one call over both rows padded past one tile"
 
 
-def _train_only_output_projections(model) -> None:
-    """The first layer's attention inputs then require no gradient while grad mode is on."""
-    for name, parameter in model.named_parameters():
-        parameter.requires_grad_(name.endswith("o_proj.linear.weight"))
+# The weights a partly frozen model trains. Training the output projections alone, the first layer's attention inputs
+# require no gradient while grad mode is on; training the query projections alone, its relative logits require none
+# while its query does, as under adapters on the attention projections.
+_TRAINED = {
+    "full": None,
+    "output projections only": "o_proj.linear.weight",
+    "query projections only": "q_proj.linear.weight",
+}
+
+
+# The kernel flags of each way a forward's rows reach the kernel: (one call, row split).
+_MODES = {"one call": ("1", "1"), "split rows": ("0", "1"), "sliced rows": ("0", "0")}
+
+
+def _graphs_compiled() -> int:
+    return dynamo_counters["stats"]["unique_graphs"]
 
 
 @pytest.mark.usefixtures("fresh_dynamo")
 @pytest.mark.parametrize("family", FAMILIES)
-@pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
-@pytest.mark.parametrize("row_split", ["1", "0"], ids=["split rows", "sliced rows"])
-def test_a_warmed_model_compiles_nothing_on_its_first_rows(monkeypatch, row_split, frozen, family):
-    """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
+@pytest.mark.parametrize("trained", list(_TRAINED))
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_a_warmed_model_compiles_nothing_on_its_first_rows(monkeypatch, mode, trained, family):
+    """Training and scoring, on a packed ``[1, N]`` row, a padded ``[B, L]`` batch and a batch of rows shorter than a
+    tile. Each warmed call shape compiles a block-mask, a training and a forward-only graph: one call warms a one-row
+    and a two-row call, per-row calls one row. Reverted to per-row calls, one call makes a call per row; with frozen
+    relative logits joining as a leaf of another layout than the warm-up's, training the query projections alone
+    compiles at the first layer."""
+    one_call, row_split = _MODES[mode]
+    monkeypatch.setenv(ONE_CALL, one_call)
     monkeypatch.setenv(ROW_SPLIT, row_split)
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
-    if frozen:
-        _train_only_output_projections(model)
+    if _TRAINED[trained] is not None:
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad_(name.endswith(_TRAINED[trained]))
     padded_ids = _ids(model, 3, 200)
     attention_mask = torch.ones_like(padded_ids)
     attention_mask[1, :9] = 0
     rows = (
         {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
         {"input_ids": padded_ids, "attention_mask": attention_mask},
+        {"input_ids": _ids(model, 5, 40, seed=4)},
         {"input_ids": _ids(model, 1, 77, seed=3)},
     )
     calls: list = []
     with kernel_on_cpu(calls):
+        before = _graphs_compiled()
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only.
-        assert len(calls) == 2
+        # Sliding and full layers share the tiny config's heads and relative extent: one signature.
+        warmed_rows = [1, 2] if one_call == "1" else [1]
+        assert sorted(call_rows for call_rows, _, _ in calls) == sorted(warmed_rows * 2), calls
+        assert _graphs_compiled() - before == 3 * len(warmed_rows)
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for row in rows:
                 for train in (True, False):
@@ -549,13 +758,59 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(monkeypatch, row_spli
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    batch = row["input_ids"].shape[0]
+                    per_layer = [batch] if one_call == "1" else [1] * batch
+                    assert [call_rows for call_rows, _, _ in calls] == per_layer * _layer_calls(model)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+def test_the_warmup_compiles_a_several_row_call_where_the_budget_takes_its_rows_one_at_a_time(monkeypatch):
+    """With the budget at two rows a call short of a tile and one at the warm-up's length, as Inkling-2-Small's at
+    1,024 and 2,051 tokens, short rows train and score in two-row calls on the warmed graphs. Warmed through the
+    budget, the warm-up runs its two rows apart and the first two-row call compiles."""
+    model = _model(torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    (call,) = kernel._warmup_calls(model)
+    monkeypatch.setattr(kernel, "_RELATIVE_GRADIENT_BUDGET", 2 * kernel._MIN_ROW_LENGTH * call.heads * call.extent * 4)
+    warmup_length = 2 * max(call.extent, kernel._TILE) + 3
+    assert kernel._rows_per_call(warmup_length, call.heads, call.head_dim, call.extent) == 1, "premise"
+    calls: list = []
+    with kernel_on_cpu(calls):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        assert sorted(call_rows for call_rows, _, _ in calls) == [1, 1, 2, 2], calls
+        with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+            for batch in (2, 3):
+                for train in (True, False):
+                    calls.clear()
+                    with torch.set_grad_enabled(train):
+                        logits = model(input_ids=_ids(model, batch, 100), use_cache=False).logits
+                    if train:
+                        logits.float().square().mean().backward()
+                    per_layer = [2] * (batch // 2) + [1] * (batch % 2)
+                    assert [call_rows for call_rows, _, _ in calls] == per_layer * _layer_calls(model)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+def test_a_one_row_warmup_leaves_one_call_over_several_rows_to_compile(monkeypatch):
+    """The control of the warm-up check: warmed for per-row calls alone, one call over three rows compiles at first
+    use, and ``error_on_recompile`` raises there."""
+    model = _model(torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    with kernel_on_cpu():
+        monkeypatch.setenv(ONE_CALL, "0")
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        monkeypatch.setenv(ONE_CALL, "1")
+        with (
+            mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
+            pytest.raises(torch._dynamo.exc.RecompileError),
+        ):
+            model(input_ids=_ids(model, 3, 200), use_cache=False)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
     model = _model()
     model.config._attn_implementation = "eager"
-    with mock.patch.object(kernel, "inkling2_relative_flex_attention", side_effect=AssertionError("warmed")):
+    with mock.patch.object(kernel, "_attention_in_calls", side_effect=AssertionError("warmed")):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.float32, device=torch.device("cpu"))
         model.config._attn_implementation = INKLING2_RELATIVE_FLEX
         with pytest.raises(AssertionError, match="warmed"):

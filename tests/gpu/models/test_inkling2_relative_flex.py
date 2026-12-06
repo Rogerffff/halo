@@ -4,8 +4,12 @@ batch whose rows outrun the sliding window and the relative extent and one of wh
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager;
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's; and
-split rows give sliced rows' output and gradients in equal values, without their per-row backward, faster."""
+at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's;
+split rows give sliced rows' output and gradients in equal values, without their per-row backward, faster; one call
+over the batch gives per-row calls' output and gradients in equal values with nothing compiled past the warm-up, faster,
+its extra backward peak within the batch's fp32 relative-logit gradient, and within the relative-gradient budget when
+calls keep to it; and calls capped to the 32-bit index range or the budget give one call's and per-row calls' values on
+the warmed graphs, where the same batches uncapped compile."""
 
 import contextlib
 import os
@@ -19,10 +23,12 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch._dynamo.utils import counters as dynamo_counters
 
+from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
+    warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -38,6 +44,7 @@ SEVERAL_TILES = 300
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
+ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's and Inkling-2-Small's attention.
 MINI = (24, 8, 128, 1024)
 SMALL = (48, 8, 128, 1024)
@@ -46,6 +53,14 @@ WINDOW = 1024
 SPLIT_TIME_RATIO = 0.85
 # Split rows peak no higher than sliced rows', up to the allocator's rounding.
 SPLIT_PEAK_SLACK = 1.02
+# One call over 16 rows of 1,024 tokens steps under this share of per-row calls' time.
+ONE_CALL_TIME_RATIO = 0.85
+# A row length at which Inkling-2-Mini's relative logits cap a call's rows under the 32-bit index range, and one at
+# which two rows' block-mask reduction, though not their tensors, outgrows it.
+CAPPED_LENGTH = 1024
+MASK_BOUND_LENGTH = 32768
+# A relative-gradient budget no batch here reaches, for a call over the whole batch.
+UNBUDGETED = 2**62
 
 
 def _model(family: str = "inkling2_text"):
@@ -247,21 +262,22 @@ def check_bf16_against_fp64() -> None:
 
 
 @contextlib.contextmanager
-def row_split(value: str):
-    previous = os.environ.get(ROW_SPLIT)
-    os.environ[ROW_SPLIT] = value
+def flag(name: str, value: str):
+    previous = os.environ.get(name)
+    os.environ[name] = value
     try:
         yield
     finally:
         if previous is None:
-            os.environ.pop(ROW_SPLIT)
+            os.environ.pop(name)
         else:
-            os.environ[ROW_SPLIT] = previous
+            os.environ[name] = previous
 
 
-class _SplitCase(NamedTuple):
+class _Case(NamedTuple):
     """One attention call: ``padding`` is ``left``, ``right`` or ``row`` (a whole row of padding), ``documents`` packs
-    one row."""
+    one ``[1, length]`` row of positions every batch row shares, ``frozen`` names the inputs among ``qkvb`` that need no
+    gradient."""
 
     heads: tuple[int, int, int, int]
     batch: int
@@ -271,6 +287,7 @@ class _SplitCase(NamedTuple):
     padding: str | None = None
     documents: tuple[int, ...] | None = None
     zeros: bool = False
+    frozen: str = ""
 
     def label(self) -> str:
         extras = [f"{name}={value}" for name, value in self._asdict().items() if name not in ("batch", "length")]
@@ -281,7 +298,7 @@ class _SplitCase(NamedTuple):
 # from one row to sixteen.
 _SPLIT_CASES = (
     *(
-        _SplitCase(MINI, batch, length, window)
+        _Case(MINI, batch, length, window)
         for batch, length, window in (
             (1, 1, None),
             (2, 2, WINDOW),
@@ -300,22 +317,22 @@ _SPLIT_CASES = (
             (2, 8192, None),
         )
     ),
-    _SplitCase(MINI, 3, 1000, padding="left"),
-    _SplitCase(MINI, 5, 1025, None, padding="right"),
-    _SplitCase(MINI, 2, 129, padding="row"),
-    _SplitCase(MINI, 1, 1500, documents=(700, 1, 799)),
-    _SplitCase(MINI, 1, 1000, None, documents=(1000,)),
-    _SplitCase(MINI, 3, 1024, zeros=True),
-    _SplitCase(SMALL, 3, 1025),
-    _SplitCase(SMALL, 16, 129, None),
-    _SplitCase(MINI, 2, 129, None, dtype=torch.float32),
-    _SplitCase(MINI, 3, 1000, dtype=torch.float32),
+    _Case(MINI, 3, 1000, padding="left"),
+    _Case(MINI, 5, 1025, None, padding="right"),
+    _Case(MINI, 2, 129, padding="row"),
+    _Case(MINI, 1, 1500, documents=(700, 1, 799)),
+    _Case(MINI, 1, 1000, None, documents=(1000,)),
+    _Case(MINI, 3, 1024, zeros=True),
+    _Case(SMALL, 3, 1025),
+    _Case(SMALL, 16, 129, None),
+    _Case(MINI, 2, 129, None, dtype=torch.float32),
+    _Case(MINI, 3, 1000, dtype=torch.float32),
 )
 
 
-def _run_split_case(case: _SplitCase) -> dict[str, torch.Tensor]:
-    """The output and the five input gradients of one call, its inputs laid out as the attention layers hand them
-    over: transposed views of ``[batch, length, heads, width]`` tensors."""
+def _run_case(case: _Case) -> dict[str, torch.Tensor]:
+    """The output and the input gradients of one call, its inputs laid out as the attention layers hand them over:
+    transposed views of ``[batch, length, heads, width]`` tensors."""
     heads, kv_heads, head_dim, extent = case.heads
     generator = torch.Generator(device=DEV).manual_seed(case.batch * 100_000 + case.length)
 
@@ -332,6 +349,9 @@ def _run_split_case(case: _SplitCase) -> dict[str, torch.Tensor]:
         "relative": leaf(batch, length, heads, extent),
         "sinks": leaf(batch, length, heads),
     }
+    for letter, name in zip("qkvb", ("query", "key", "value", "relative"), strict=True):
+        if letter in case.frozen:
+            leaves[name].requires_grad_(False)
     attention_mask = None
     if case.padding is not None:
         attention_mask = torch.ones(batch, length, dtype=torch.long, device=DEV)
@@ -359,9 +379,9 @@ def _run_split_case(case: _SplitCase) -> dict[str, torch.Tensor]:
     )
     weights = torch.randn(out.shape, device=DEV, generator=generator)
     (out.float() * weights).sum().backward()
-    missing = [name for name, tensor in leaves.items() if tensor.grad is None]
+    missing = [name for name, tensor in leaves.items() if tensor.requires_grad and tensor.grad is None]
     assert not missing, f"no gradient reached {missing}"
-    return {"output": out.detach(), **{name: tensor.grad for name, tensor in leaves.items()}}
+    return {"output": out.detach(), **{name: t.grad for name, t in leaves.items() if t.requires_grad}}
 
 
 def _value_difference(a: torch.Tensor, b: torch.Tensor) -> tuple[str | None, int]:
@@ -387,23 +407,37 @@ def _graphs_compiled() -> int:
     return dynamo_counters["stats"]["unique_graphs"]
 
 
+def _check_the_comparison(gradient: torch.Tensor) -> None:
+    """The control on a real gradient: one element one ulp off fails the values; one zero's sign flipped passes them
+    and is counted."""
+    grad = gradient.clone()
+    grad.view(-1)[0] = 0.0
+    one_ulp = grad.clone()
+    one_ulp.view({2: torch.int16, 4: torch.int32}[grad.element_size()]).view(-1)[grad.numel() // 2] += 1
+    flipped = grad.clone()
+    flipped.view(-1)[0] = -0.0
+    difference, count = _value_difference(one_ulp, grad)
+    assert difference is not None and difference.startswith(f"1 of {grad.numel()}") and count == 0, difference
+    assert _value_difference(flipped, grad) == (None, 1), "the flipped zero was not counted"
+
+
 def check_split_rows_match_sliced_rows(metrics: dict) -> None:
-    """Every case runs sliced rows twice (the premise: they replay in equal values) and split rows once: the output and
-    the five input gradients must hold equal values, and split rows must compile nothing sliced rows did not. Elements
-    that differ only in the sign of zero go to ``metrics``, not to the verdict."""
+    """Per-row calls. Every case runs sliced rows twice (the premise: they replay in equal values) and split rows once:
+    the output and the five input gradients must hold equal values, and split rows must compile nothing sliced rows did
+    not. Elements that differ only in the sign of zero go to ``metrics``, not to the verdict."""
     failures: list[str] = []
     zero_signs = {"split": Counter(), "replay": Counter()}
     compiled_by_split = 0
     last = None
-    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64):
+    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ONE_CALL, "0"):
         for case in _SPLIT_CASES:
             try:
-                with row_split("0"):
-                    sliced = _run_split_case(case)
-                    replay = _run_split_case(case)
+                with flag(ROW_SPLIT, "0"):
+                    sliced = _run_case(case)
+                    replay = _run_case(case)
                 before = _graphs_compiled()
-                with row_split("1"):
-                    split = _run_split_case(case)
+                with flag(ROW_SPLIT, "1"):
+                    split = _run_case(case)
                 compiled = _graphs_compiled() - before
             except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
                 failures.append(f"{case.label()}: {type(error).__name__}: {error}")
@@ -433,16 +467,7 @@ def check_split_rows_match_sliced_rows(metrics: dict) -> None:
     for failure in failures:
         log(f"    {failure}")
     assert last is not None, "no case ran"
-    # The control: one element one ulp off fails the values; one zero's sign flipped passes them and is counted.
-    grad = last["relative"].clone()
-    grad.view(-1)[0] = 0.0
-    one_ulp = grad.clone()
-    one_ulp.view({2: torch.int16, 4: torch.int32}[grad.element_size()]).view(-1)[grad.numel() // 2] += 1
-    flipped = grad.clone()
-    flipped.view(-1)[0] = -0.0
-    difference, count = _value_difference(one_ulp, grad)
-    assert difference is not None and difference.startswith(f"1 of {grad.numel()}") and count == 0, difference
-    assert _value_difference(flipped, grad) == (None, 1), "the flipped zero was not counted"
+    _check_the_comparison(last["relative"])
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
@@ -454,8 +479,9 @@ def _op_counts(step) -> Counter:
 
 
 def check_split_rows_drop_the_sliced_backward(metrics: dict) -> None:
-    """One Inkling-2-Mini sliding-window call over 16 rows of 1,024 tokens, bf16, forward and backward: split rows run
-    no per-row ``slice_backward``, step in under ``SPLIT_TIME_RATIO`` of sliced rows' time and peak no higher."""
+    """One Inkling-2-Mini sliding-window call over 16 rows of 1,024 tokens on per-row calls, bf16, forward and backward:
+    split rows run no per-row ``slice_backward``, step in under ``SPLIT_TIME_RATIO`` of sliced rows' time and peak no
+    higher."""
     heads, kv_heads, head_dim, extent = MINI
     batch, length = 16, 1024
     generator = torch.Generator(device=DEV).manual_seed(5)
@@ -484,21 +510,21 @@ def check_split_rows_drop_the_sliced_backward(metrics: dict) -> None:
         out.float().square().mean().backward()
 
     counts, peaks = {}, {}
-    for flag in ("1", "0"):
-        with row_split(flag):
+    for setting in ("1", "0"):
+        with flag(ONE_CALL, "0"), flag(ROW_SPLIT, setting):
             step()
-            counts[flag] = _op_counts(step)
+            counts[setting] = _op_counts(step)
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             base = torch.cuda.memory_allocated()
             step()
             torch.cuda.synchronize()
-            peaks[flag] = torch.cuda.max_memory_allocated() - base
-    slices = {flag: counts[flag]["aten::slice_backward"] for flag in counts}
+            peaks[setting] = torch.cuda.max_memory_allocated() - base
+    slices = {setting: counts[setting]["aten::slice_backward"] for setting in counts}
     times: dict[str, list[float]] = {"split": [], "sliced": [], "sliced again": []}
     for _ in range(5):
-        for label, flag in (("split", "1"), ("sliced", "0"), ("sliced again", "0")):
-            with row_split(flag):
+        for label, setting in (("split", "1"), ("sliced", "0"), ("sliced again", "0")):
+            with flag(ONE_CALL, "0"), flag(ROW_SPLIT, setting):
                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 start.record()
                 step()
@@ -524,6 +550,350 @@ def check_split_rows_drop_the_sliced_backward(metrics: dict) -> None:
     assert peaks["1"] <= peaks["0"] * SPLIT_PEAK_SLACK, f"split rows peak at {peaks['1']}, sliced rows at {peaks['0']}"
 
 
+# The micro-benchmark's 18 shapes; then batches of two to seven rows at lengths short of a tile, on and off its edge,
+# and past the window and the relative extent, on a sliding and a global layer; a whole row of padding; Inkling-2-Small.
+_ONE_CALL_CASES = (
+    *(
+        _Case(MINI, batch, length, window)
+        for batch, length in ((16, 1024), (8, 2048), (4, 4096), (2, 8192))
+        for window in (WINDOW, None)
+    ),
+    _Case(MINI, 3, 1000),
+    _Case(MINI, 5, 1500, None),
+    _Case(MINI, 7, 1000, None),
+    _Case(MINI, 4, 100),
+    _Case(MINI, 3, 1500, padding="left"),
+    _Case(MINI, 2, 1000, None, padding="right"),
+    _Case(MINI, 24, 129),
+    _Case(MINI, 8, 1024, None),
+    _Case(MINI, 2, 1500, documents=(500, 1000)),
+    _Case(MINI, 1, 2048, None),
+    *(
+        _Case(MINI, batch, length, window)
+        for batch in (2, 3, 5, 7)
+        for length in (1, 2, 31, 127, 128, 129, 1000, 1025)
+        for window in (WINDOW, None)
+    ),
+    _Case(MINI, 2, 129, padding="row"),
+    _Case(SMALL, 3, 1025),
+    _Case(SMALL, 16, 129, None),
+)
+
+
+def _warm(*geometries: tuple[int, int, int, int]) -> None:
+    """The load-time warm-up, for bf16 attention calls of these heads, widths and relative extents."""
+    calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5) for h, kv, d, e in geometries}
+    with mock.patch.object(kernel, "_warmup_calls", lambda model: calls):
+        warm_inkling2_relative_flex_kernels(None, dtype=torch.bfloat16, device=torch.device(DEV))
+
+
+def check_one_call_matches_per_row_calls(metrics: dict) -> None:
+    """After the warm-up of Inkling-2-Mini's and Inkling-2-Small's attention, every case runs per-row calls (split
+    rows) and, with the relative-gradient budget lifted, one call under ``error_on_recompile``: one kernel call per
+    forward, and the output and the five input gradients in equal values; elements that differ only in the sign of zero
+    go to ``metrics``. Reverted to per-row calls, the one-call side makes a call per row. The controls: a call at a head
+    width no warm-up compiled raises under the same patch, and the comparison fails one ulp."""
+    failures: list[str] = []
+    zero_signs: Counter = Counter()
+    rows_per_call: list[int] = []
+    compiled_flex = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        rows_per_call.append(query.shape[0])
+        return compiled_flex(query, key, value, **kwargs)
+
+    last, control = None, "no RecompileError"
+    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ROW_SPLIT, "1"):
+        _warm(MINI, SMALL)
+        with (
+            mock.patch.object(kernel, "_compiled_flex", counted),
+            mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
+            mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", UNBUDGETED),
+        ):
+            for case in _ONE_CALL_CASES:
+                try:
+                    with flag(ONE_CALL, "0"):
+                        per_row = _run_case(case)
+                    rows_per_call.clear()
+                    with flag(ONE_CALL, "1"):
+                        one_call = _run_case(case)
+                except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+                    failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+                    continue
+                if rows_per_call != [case.batch]:
+                    failures.append(f"{case.label()}: one call ran calls of {rows_per_call} rows")
+                for name in per_row:
+                    difference, count = _value_difference(one_call[name], per_row[name])
+                    zero_signs[name] += count
+                    if difference is not None:
+                        failures.append(f"{case.label()}: one call's {name}: {difference}")
+                last = one_call
+                del per_row, one_call
+                torch.cuda.empty_cache()
+            try:
+                with flag(ONE_CALL, "1"):
+                    _run_case(_Case((*MINI[:2], MINI[2] // 2, MINI[3]), 3, 200))
+            except torch._dynamo.exc.RecompileError:
+                control = None
+            except Exception as error:  # noqa: BLE001 - the control reports what it met
+                control = f"{type(error).__name__}: {error}"
+    metrics["one_call_zero_sign_only"] = sum(zero_signs.values())
+    log(f"  {len(_ONE_CALL_CASES)} cases, {len(failures)} failure(s); zero signs only {dict(zero_signs)}")
+    for failure in failures:
+        log(f"    {failure}")
+    assert last is not None, "no case ran"
+    assert control is None, f"control: an unwarmed head width under error_on_recompile gave {control}"
+    _check_the_comparison(last["relative"])
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+def _backward_peak(loss) -> int:
+    """Bytes allocated at the peak of ``loss.backward()`` above those live when it starts."""
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    loss.backward()
+    torch.cuda.synchronize()
+    return torch.cuda.max_memory_allocated() - base
+
+
+def check_one_call_speed_and_memory(metrics: dict) -> None:
+    """Inkling-2-Mini sliding-window calls, bf16, forward and backward, at 16x1,024, 8x2,048 and 4x4,096 tokens: the
+    step milliseconds and backward peaks of one call over the batch (the relative-gradient budget lifted), of calls
+    within the budget and of per-row calls go to ``metrics``. At 16x1,024 one call steps under ``ONE_CALL_TIME_RATIO``
+    of per-row calls' time; at every shape its backward peaks above theirs by no more than the batch's fp32
+    relative-logit gradient, the buffer FlexAttention's backward accumulates it in, and calls within the budget by no
+    more than the budget. Reverted to per-row calls, the time ratio is about one."""
+    heads, kv_heads, head_dim, extent = MINI
+    generator = torch.Generator(device=DEV).manual_seed(6)
+    failures: list[str] = []
+    for batch, length in ((16, 1024), (8, 2048), (4, 4096)):
+
+        def leaf(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEV, generator=generator).to(torch.bfloat16).requires_grad_(True)
+
+        query, relative = (leaf(batch, length, heads, width) for width in (head_dim, extent))
+        key, value = (leaf(batch, length, kv_heads, head_dim) for _ in range(2))
+        sinks = leaf(batch, length, heads)
+        position_ids = torch.arange(length, device=DEV).unsqueeze(0)
+
+        def loss(query=query, key=key, value=value, relative=relative, sinks=sinks, position_ids=position_ids):
+            for tensor in (query, key, value, relative, sinks):
+                tensor.grad = None
+            out, _ = inkling2_relative_flex_attention(
+                _Layer(),
+                query.transpose(1, 2),
+                key.transpose(1, 2),
+                value.transpose(1, 2),
+                None,
+                head_dim**-0.5,
+                sliding_window=WINDOW,
+                position_bias=relative.transpose(1, 2),
+                sinks=sinks.transpose(1, 2).unsqueeze(-1),
+                position_ids=position_ids,
+            )
+            return out.float().square().mean()
+
+        # Each mode's calls flag and relative-gradient budget.
+        modes = {
+            "one call": ("1", UNBUDGETED),
+            "budgeted": ("1", kernel._RELATIVE_GRADIENT_BUDGET),
+            "per row": ("0", kernel._RELATIVE_GRADIENT_BUDGET),
+            "per row again": ("0", kernel._RELATIVE_GRADIENT_BUDGET),
+        }
+        peaks: dict[str, int] = {}
+        times: dict[str, list[float]] = {label: [] for label in modes}
+        with flag(ROW_SPLIT, "1"):
+            for label, (value_flag, budget) in list(modes.items())[:3]:
+                with flag(ONE_CALL, value_flag), mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", budget):
+                    loss().backward()
+                    peaks[label] = _backward_peak(loss())
+            for _ in range(5):
+                for label, (value_flag, budget) in modes.items():
+                    with flag(ONE_CALL, value_flag), mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", budget):
+                        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                        start.record()
+                        loss().backward()
+                        end.record()
+                        torch.cuda.synchronize()
+                        times[label].append(start.elapsed_time(end))
+        median = {label: statistics.median(values) for label, values in times.items()}
+        tag = f"{batch}x{length}"
+        metrics.update(
+            {
+                f"one_call_{tag}_step_ms": median["one call"],
+                f"budgeted_{tag}_step_ms": median["budgeted"],
+                f"per_row_{tag}_step_ms": median["per row"],
+                f"one_call_{tag}_bwd_peak_gib": peaks["one call"] / 2**30,
+                f"budgeted_{tag}_bwd_peak_gib": peaks["budgeted"] / 2**30,
+                f"per_row_{tag}_bwd_peak_gib": peaks["per row"] / 2**30,
+            }
+        )
+        ratio, control = median["one call"] / median["per row"], median["per row again"] / median["per row"]
+        bounds = {"one call": batch * length * heads * extent * 4, "budgeted": kernel._RELATIVE_GRADIENT_BUDGET}
+        extras = {label: peaks[label] - peaks["per row"] for label in bounds}
+        peak_text = ", ".join(f"{label} {peak / 2**30:.2f} GiB" for label, peak in peaks.items())
+        extra_text = ", ".join(
+            f"{label} {extras[label] / 2**30:.2f} within {bound / 2**30:.2f}" for label, bound in bounds.items()
+        )
+        log(
+            f"  {tag}: step one call {median['one call']:.1f} ms, budgeted {median['budgeted']:.1f} ms, per row "
+            f"{median['per row']:.1f} ms (ratio {ratio:.2f}, per row against itself {control:.2f}); backward peak "
+            f"{peak_text}; extra GiB {extra_text}"
+        )
+        for label, bound in bounds.items():
+            if extras[label] > bound:
+                failures.append(
+                    f"{tag}: {label} peaks {extras[label] / 2**30:.2f} GiB above per-row calls, past "
+                    f"{bound / 2**30:.2f} GiB"
+                )
+        if (batch, length) == (16, 1024):
+            if control <= ONE_CALL_TIME_RATIO:
+                failures.append(f"premise: per-row calls against themselves give {control:.2f}, too noisy a GPU")
+            elif ratio >= ONE_CALL_TIME_RATIO:
+                failures.append(f"{tag}: one call takes {ratio:.2f} of per-row calls' time")
+    assert not failures, failures
+
+
+# Batches that split into two-row calls and a last call of one row or two: on a sliding and a global layer, short of a
+# tile, padded, packed, and with the relative logits frozen while another input trains.
+_CAPPED_CASES = (
+    _Case(MINI, 5, 1024),
+    _Case(MINI, 4, 1500, None),
+    _Case(MINI, 3, 100),
+    _Case(MINI, 3, 1500, padding="left"),
+    _Case(MINI, 5, 1025, None, padding="right"),
+    _Case(MINI, 3, 1500, documents=(500, 1000)),
+    _Case(MINI, 3, 1024, frozen="b"),
+    _Case(MINI, 3, 1024, None, frozen="qb"),
+)
+
+
+def _index_range_of_two_rows(case: _Case) -> int:
+    """The index range at which a call over the case's rows takes two: past both a row's widest tensor and its mask
+    reduction twice over."""
+    heads, _, head_dim, extent = case.heads
+    padded = max(case.length, kernel._MIN_ROW_LENGTH)
+    tiled = -(-padded // kernel._TILE) * kernel._TILE
+    return 2 * max(padded * heads * max(extent, head_dim), tiled * tiled)
+
+
+# Batches whose calls the relative-gradient budget sizes: two, five or one Inkling-2-Mini row of 1,024 to 4,096 tokens a
+# call at 512 MiB, short rows in one call, and Inkling-2-Small.
+_BUDGET_CASES = (
+    _Case(MINI, 16, 1024),
+    _Case(MINI, 8, 2048, None),
+    _Case(MINI, 4, 4096),
+    _Case(MINI, 7, 100),
+    _Case(SMALL, 5, 1024),
+)
+
+
+def _budget_groups(case: _Case) -> list[int]:
+    """The rows of each of the case's calls within the relative-gradient budget, its fp32 gradient of
+    ``length * heads * extent`` floats a row."""
+    heads, _, _, extent = case.heads
+    padded = max(case.length, kernel._MIN_ROW_LENGTH)
+    rows = min(case.batch, max(1, kernel._RELATIVE_GRADIENT_BUDGET // (padded * heads * extent * 4)))
+    groups = [rows] * (case.batch // rows)
+    if case.batch % rows:
+        groups.append(case.batch % rows)
+    return groups
+
+
+def check_capped_calls_stay_on_the_warmed_graphs(metrics: dict) -> None:
+    """After a fresh warm-up of Inkling-2-Mini's and Inkling-2-Small's attention, under ``error_on_recompile``. With the
+    relative-gradient budget lifted: with the index range cut to two rows a call, each case runs as two-row calls and a
+    last call of one row or two, in the values of one call over the batch and of per-row calls; at the real range, a
+    batch three rows past the cap at ``CAPPED_LENGTH`` runs as a call of the cap and one of three, in per-row calls'
+    values, and two ``MASK_BOUND_LENGTH`` rows run apart. At the budget's value, each budget case runs in the calls it
+    sizes, in per-row calls' values. Elements that differ only in the sign of zero go to ``metrics``. The controls,
+    uncapped and unbudgeted: the batch past the cap and the two long rows each compile at first use, on the kernel's
+    and on the block-mask reduction's 32-bit index guard."""
+    heads, _, head_dim, extent = MINI
+    with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", UNBUDGETED):
+        cap = kernel._rows_per_call(CAPPED_LENGTH, heads, head_dim, extent)
+        assert kernel._rows_per_call(MASK_BOUND_LENGTH, heads, head_dim, extent) == 1, "premise: two long rows apart"
+    past_cap, long_rows = _Case(MINI, cap + 3, CAPPED_LENGTH, None), _Case(MINI, 2, MASK_BOUND_LENGTH)
+    width = max(extent, head_dim)
+    assert 2 * MASK_BOUND_LENGTH * heads * width <= kernel._INDEXABLE_ELEMENTS, "premise: by their mask reduction"
+    failures: list[str] = []
+    zero_signs: Counter = Counter()
+    rows_per_call: list[int] = []
+    compiled_flex = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        rows_per_call.append(query.shape[0])
+        return compiled_flex(query, key, value, **kwargs)
+
+    def compare(case: _Case, result: dict, reference: dict, reference_name: str) -> None:
+        for name in reference:
+            difference, count = _value_difference(result[name], reference[name])
+            zero_signs[name] += count
+            if difference is not None:
+                failures.append(f"{case.label()}: {name} against {reference_name}: {difference}")
+
+    def run_capped(case: _Case, groups: list[int], index_range: int | None, references: tuple[str, ...]) -> None:
+        try:
+            results = {}
+            if "per-row calls" in references:
+                with flag(ONE_CALL, "0"):
+                    results["per-row calls"] = _run_case(case)
+            if "one call" in references:
+                results["one call"] = _run_case(case)
+            rows_per_call.clear()
+            with contextlib.ExitStack() as stack:
+                if index_range is not None:
+                    stack.enter_context(mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", index_range))
+                capped = _run_case(case)
+        except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+            failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+            return
+        if rows_per_call != groups:
+            failures.append(f"{case.label()}: calls of {rows_per_call} rows, not {groups}")
+        for reference_name, reference in results.items():
+            compare(case, capped, reference, reference_name)
+        del results, capped
+        torch.cuda.empty_cache()
+
+    controls: dict[str, str] = {}
+    torch._dynamo.reset()
+    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ROW_SPLIT, "1"), flag(ONE_CALL, "1"):
+        _warm(MINI, SMALL)
+        with (
+            mock.patch.object(kernel, "_compiled_flex", counted),
+            mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
+        ):
+            with mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", UNBUDGETED):
+                for case in _CAPPED_CASES:
+                    groups = [2] * (case.batch // 2) + [1] * (case.batch % 2)
+                    run_capped(case, groups, _index_range_of_two_rows(case), ("one call", "per-row calls"))
+                run_capped(past_cap, [cap, 3], None, ("per-row calls",))
+                run_capped(long_rows, [1, 1], None, ())
+            for case in _BUDGET_CASES:
+                run_capped(case, _budget_groups(case), None, ("per-row calls",))
+            with (
+                mock.patch.object(kernel, "_INDEXABLE_ELEMENTS", 2**62),
+                mock.patch.object(kernel, "_RELATIVE_GRADIENT_BUDGET", UNBUDGETED),
+            ):
+                for case in (past_cap, long_rows):
+                    try:
+                        _run_case(case)
+                        controls[case.label()] = "no RecompileError"
+                    except torch._dynamo.exc.RecompileError as error:
+                        log(f"  control {case.label()}: {' '.join(str(error).split())[:400]}")
+                    except Exception as error:  # noqa: BLE001 - the control reports what it met
+                        controls[case.label()] = f"{type(error).__name__}: {str(error)[:300]}"
+                    torch.cuda.empty_cache()
+    metrics["capped_zero_sign_only"] = sum(zero_signs.values())
+    cases = len(_CAPPED_CASES) + 2 + len(_BUDGET_CASES)
+    log(f"  {cases} cases, {len(failures)} failure(s); zero signs only {dict(zero_signs)}")
+    for failure in failures:
+        log(f"    {failure}")
+    assert not controls, f"controls: uncapped under error_on_recompile gave {controls}"
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -542,6 +912,12 @@ def run(ctx) -> dict:
     record_check(checks, "split_rows_match_sliced_rows", lambda: check_split_rows_match_sliced_rows(metrics))
     record_check(
         checks, "split_rows_drop_the_sliced_backward", lambda: check_split_rows_drop_the_sliced_backward(metrics)
+    )
+    record_check(checks, "one_call_matches_per_row_calls", lambda: check_one_call_matches_per_row_calls(metrics))
+    record_check(checks, "one_call_speed_and_memory", lambda: check_one_call_speed_and_memory(metrics))
+    # Resets Dynamo, so no graph an earlier check compiled stands in for the warm-up.
+    record_check(
+        checks, "capped_calls_stay_on_the_warmed_graphs", lambda: check_capped_calls_stay_on_the_warmed_graphs(metrics)
     )
     return {"checks": checks, "metrics": metrics}
 
