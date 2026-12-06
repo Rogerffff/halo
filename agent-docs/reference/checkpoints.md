@@ -242,11 +242,11 @@ from a config the load reads from the checkpoint itself, and the default embeddi
 sentence-transformers loads. A new writer that serializes a training run's config needs `config_export_ready` too;
 `finalize_exported_config` does not apply it.
 
-Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training
-(independent FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save,
-whose dropped original leaves the other half its own key), so when the saved `lm_head` and
-`embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false` on every
-level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
+Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training (independent
+FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save, whose dropped
+original leaves the other half its own key; one copy both halves share is written once and stays tied), so when the
+saved `lm_head` and `embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false`
+on every level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
 
 ## Hub model card
 
@@ -518,7 +518,9 @@ defeats. The resume's selection matches, so it restores the added rows. When an 
 head tensors, the resume keeps this run's added rows with a warning: the saving run kept its own at the same
 mean-resize init, so they differ only by the random draw. It still refuses any other tensor the file lacks. A tied pair is written under one name in the gathered file and under both in the others, each name its own
 copy (`write_adapter_file`: safetensors refuses two keys over one storage); the resume takes a tied tensor's value
-from whichever name the file holds. The PEFT runs whose saves would still drop added rows are refused at
+from whichever name the file holds. A `modules_to_save` copy two wrappers share (`ensure_weight_tying`) is the
+exception: every file writes it under each wrapper's key, since PEFT's load reads every wrapper's key, while the
+gather still resolves it once. The PEFT runs whose saves would still drop added rows are refused at
 construction (`reject_unsaved_grown_vocabulary`): accelerate-managed FSDP (the base Trainer saves with PEFT's own
 check), and LoRA on one layer of an untied embedding pair (PEFT then saves only adapted layers' base weights).
 
@@ -786,7 +788,9 @@ more save when no limit is set, since nothing is then deleted). The `checkpoint-
 `output_dir` (a resume) hold part of that peak, so only the rest is billed, and never less than the next save. At trainer construction each filesystem's save rank
 (`verify_checkpoint_disk_space`, `halo/checkpoint/parallel/disk_budget.py`) estimates one checkpoint (the model at
 the run dtype, sized from a config-only meta shell so sharded layouts need no gather; the adapters alone where a PEFT
-or native expert-LoRA save writes only those; plus two moments per trainable parameter unless `save_only_model`) and
+or native expert-LoRA save writes only those, the expert adapters at the full expert count their gather writes; under
+`merge_expert_lora_on_save` the merged model plus the unmerged adapters it resumes from; plus two moments per
+trainable parameter unless `save_only_model`) and
 compares the peak with the free space of `output_dir`'s nearest existing parent. Below 1.1x it warns, below 1.0x it
 raises on every rank. Per-rank optimizer shards divide over the nodes of a node-local filesystem; a sharded EP
 save there is counted whole, an upper bound. `save_strategy: "no"` skips the check, and a model the shell cannot
@@ -873,7 +877,8 @@ Checkpoint-specific; the rest of Halo's symptoms are in [Troubleshooting](troubl
   (`router_balancing_biases.pt`, the only copy for families with no native slot) and the GptOss sink policy
   (`training_provenance.json`) are not in the weights. Export through `merge_peft_adapters.py` or
   `convert_to_bf16.py`, which re-apply them via `apply_training_sidecars`, or near-tied top-k picks flip
-  against training with no error.
+  against training with no error. A `bias_update_transient` bias has no slot to land in, and both tools name its
+  routers in a warning ([The balancing sidecar](../training-methods/callbacks.md#the-balancing-sidecar)).
 
 ## Related pages
 

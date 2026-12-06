@@ -92,7 +92,7 @@ RNG API, algorithm or per-split seed would swap the training corpus under an unc
 | SFT-VLM | `scripts/training/sft.py` | `prompt` | `List[Dict]` (multimodal) | `conversation_field` |
 | DPO | `scripts/training/preference/dpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
 | SMPO | `scripts/training/preference/smpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
-| KTO | `scripts/training/preference/kto.py` | `prompt`, `completion`, `label` | `List[Dict]`/`str`, bool | `completion_field`, `label_field` |
+| KTO | `scripts/training/preference/kto.py` | `prompt`, `completion`, `label`, or text `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]`/`str`, bool; a pair's `chosen`/`rejected` `List[Dict]` or `str` | `completion_field`, `label_field` |
 | Offline GRPO | `scripts/training/grpo/offline.py` | `prompt`, `completions`, `rewards` | `List[Dict]`, `List[List[Dict]]`, `List[float]` | hardcoded |
 | Classification | `scripts/training/classification.py` | `prompt` or `text_field`, `label` | `List[Dict]` or `str`, `str`/`List[str]` | `text_field` (label hardcoded) |
 | Reward Model | `scripts/training/reward/reward_model.py` | `chosen`, `rejected` (+ optional `prompt`, `images`) | all `List[Dict]` | `images_field` |
@@ -175,7 +175,13 @@ Messages carry text and images:
 {"prompt": [{"role": "user", "content": [{"type": "image", "image": "<image_data>"}, {"type": "text", "text": "What's in this image?"}]}, {"role": "assistant", "content": "A sunset over the ocean."}]}
 ```
 
-The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file path, PIL Image, or raw bytes. So do the transformers chat format's spellings of the part: `path`, `base64`, and `url` for a local path, `file://` or a `data:` URI. An `http(s)` URL is refused, since training fetches nothing. Text-only messages keep the plain `"content": str` form. A conversation stored as a JSON string parses the same as on the text path.
+The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file path, PIL Image, raw bytes, or an `Image` column's `{"bytes", "path"}`. So do the transformers chat format's spellings of the part: `path`, `base64`, and `url` for a local path, `file://` or a `data:` URI. An `http(s)` URL in `url` is refused rather than downloaded. Text-only messages keep the plain `"content": str` form. A conversation stored as a JSON string parses the same as on the text path.
+
+The map stores each image as the source encoded it, in the file's own bytes and format. The collator then decodes the source's pixels, and a JPEG or WebP is never compressed a second time. A file path is read in RGB, and a file whose pixels that conversion changes is stored as PNG. An image handed over already decoded, such as a PIL Image made in memory, is stored in a lossless format: PNG, a palette's transparency included, or TIFF for a mode other than 1, L, LA, P, RGB and RGBA.
+
+Every image given as a file, in any of these forms, decodes through the `datasets` `Image` column, which turns an image upright by its orientation tag: the EXIF block's, or else one in a PNG's raw EXIF profile or in XMP. An image embedded in a part therefore reads upright as one in an image column does, in the map, the offline bake and the collator alike (`decode_image`, `halo/data/vlm_render.py`). A PIL Image not opened from a file is taken as it is. The column's read raises on a tag Pillow reads but cannot write back after turning the image, and would raise again at collation, so the map turns the pixels by that orientation itself and stores them losslessly as above: such a file reads upright too. The read also raises on metadata Pillow cannot parse, such as an EXIF block with a broken header or a raw profile that is not hex. Pillow reads no orientation from such a file, and the map stores its pixels unturned. A file whose pixels do not decode, or that is missing, raises in the map.
+
+A `{"bytes", "path"}` value that names a local file and holds no bytes is stored as that reference, and so is a PIL Image opened from a file, as an `Image` column stores one; the file must stay readable for training, as it must for the source dataset. A value that names a remote file is fetched once, in the map, and stored, as an `Image` column's own read fetches it.
 
 Hub datasets that store images in a separate column train via `images_field`, which injects the column into the first user turn. The paired `{user, assistant}` turn shape of the HuggingFaceM4 `texts` column is normalized to role/content messages ([SFT → Vision-language models](../training-methods/sft.md#vision-language-models)).
 
@@ -189,15 +195,17 @@ A run declares images in any one of three ways:
 
 The preference scripts have no `conversation_field`, so DPO declares by column only.
 
-The embedded-parts declaration is read from the column's Arrow schema, where the parts struct is typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images. A conversation column stored as JSON strings has no struct to read and falls back to a probe of each split's first row.
+The embedded-parts declaration is read from the column's Arrow schema where the parts are a struct, typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images.
 
-The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own first row, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
+Where the type leaves it open, every row the split shows is read, in any order, up to the first image part. That covers a parts struct with a `type` field and no payload field, whose `{"type": "image"}` placeholders can sit on any row. It also covers a conversation stored as JSON text: a string column, or a `datasets.Json` leaf where the conversation, a message, its content, a part or a part's `type` sits. `datasets` loads a JSONL file whose parts or messages differ in keys as `Json`.
+
+Arrow kernels pick the rows that can hold an image part, and `conversation_carries_images` decides each row they pick, so a pattern match alone never declares a run. Over 1M conversations with no image, 1.25 GB stored as `List(Json)` or as a string column, the scan takes 0.8 to 1.3 s on one core of a Xeon Platinum 8559C. Text with more JSON syntax per byte sits at the top of that range.
+
+The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own rows, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
 
 The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`), judged on the config that `probe_checkpoint` reads once on every rank at the pinned revision. A checkpoint is multimodal with a `model_type` registered under `AutoModelForImageTextToText` whose mapped class does not end in `ForCausalLM` (mistral4 and fuyu are registered there but decode text), or a config carrying a `vision_config`. This covers natively-multimodal models (Qwen3.5/3.6, Gemma3/4, Mistral3) with no name list. A config transformers knows decides both ways: a `model_type` present in `CONFIG_MAPPING` that matches neither test is text-only, and the name is never consulted.
 
 The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
-
-For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then fails loud at the first image row.
 
 Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
 
@@ -224,7 +232,7 @@ from halo.data.vlm_render import decode_image_part
 
 
 def image_url_part(part):
-    image = decode_image_part(part)
+    image = decode_image_part(part).pixels
     if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
         image = image.convert("RGBA")  # a mode PNG cannot hold, such as CMYK
     png = io.BytesIO()
@@ -278,7 +286,7 @@ DPO and SMPO share the format below; full history goes in `prompt`.
 {"prompt": [{"role": "user", "content": "Capital of France?"}], "chosen": [{"role": "assistant", "content": "Paris, the largest city in France..."}], "rejected": [{"role": "assistant", "content": "France capital is Paris I think."}]}
 ```
 
-Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped. A missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
+Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). Two turns match when their role and content are equal. A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped, so a string prompt is stripped only from a user turn whose content is that same string. A missing `prompt` column (Skywork-Reward style), or a row whose `prompt` is null or an empty list, takes the matching leading turns of chosen/rejected as its prompt. A pair with no reply turn left once the prompt is stripped, or whose reply does not end on an assistant turn, raises as a mis-mapped dataset.
 
 A pair whose chosen or rejected reply is empty is dropped from the train and test splits before any chat template sees it, whatever the template, with a `Filtered out N/M examples` line. A reply, the last assistant turn, counts as empty when its content is `None`, empty or blank, or it holds only reasoning (`reasoning_content` or `thinking` chunks). Against a real reply such a pair teaches when to end the turn, not which reply is better, and Mistral's templates refuse to render it.
 
@@ -296,7 +304,7 @@ Completions are rendered as `template(prompt + completion)` minus the rendered-p
 
 Which parallelism axes each trainer takes: [Trainer compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
-An `images`/`image` column routes vision DPO and KTO to TRL's vision collators. Those rows must already be contract-shaped, a message-list prompt and continuation-only replies, since the hub-shape normalization above runs only on the text path. Modality routing keys on the dataset, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
+An `images`/`image` column routes vision DPO and KTO to TRL's vision collators, which read each row as it is. The DPO trainer first shapes image message pairs as above ([Dataset maps](#dataset-maps)). Pairs in TRL's text form, all three columns strings, stay as stored. Vision KTO takes unpaired rows only ([KTO → Vision-language](../training-methods/preference/kto.md#vision-language)). Modality routing keys on the dataset, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
 
 Reference-model shapes for vision rows: [DPO → Vision-language](../training-methods/preference/dpo.md#vision-language).
 
@@ -375,6 +383,15 @@ with no `features=` over a dataset with a `Json` column in any split also hashes
 such a dataset. Every other map keeps its cache files. A `features=` schema enters the key whole, so a
 map that pins a column at another type maps again.
 
+`coordinated_map(..., decode_images=False)` gives the function each `Image` value as stored,
+`{"bytes", "path"}`, so an image it returns as handed keeps its encoded bytes. Such a map pins
+`features=`, and `coordinated_map` raises without it: unpinned, the output would type a passed-on image
+column as the undecoded input does and hand every later reader those dicts. A column whose `Image`
+feature names a `mode` stays decoded, since its read converts. The key records the choice, so a cache
+file written while the images were decoded, holding re-encoded copies, is never served to such a map.
+The SFT, teacher-distillation and self-distillation image maps (`prepare_vlm_dataset`) read their images
+this way, and so do the SMPO and reward models' image maps.
+
 `coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
 a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
 
@@ -437,6 +454,59 @@ The context fields, and a row's own `answer` where nothing is copied over it, pa
 loaded. A float inside a struct-typed message stays exact, which `Json` would round. The preference map
 that builds the `generate_eval_examples` prompts returns no prompt column, only each pair's replies and
 its tokenized generation prompt, so a dataset's own `prompt` column passes through as it loaded.
+
+TRL's reward tokenize map writes `prompt + chosen` and `prompt + rejected` back into the reply columns.
+Where the prompt's messages carry a key or a type that a reply column's struct lacks, the reward trainer
+first retypes that reply column as `List(Json)` with `retype_reward_replies`. Each value reads back as it
+loaded. A reply that the prompt's messages fit keeps its struct. So does a reply struct holding a float,
+bytes or date field, because TRL tokenizes the values it reads and `Json` would change that field. TRL's
+map then types that column from each worker's first rows, as it types a new column, and can fail the
+same ways.
+
+The KTO trainer unpairs text `chosen`/`rejected` pairs itself, with TRL's own `extract_prompt` and
+`_unpair_row`. Each worker unpairs its shard batch by batch, so the rows keep TRL's order at the worker
+count the rank maps with, and the KL completions pair neighboring rows of that order. That count is
+`dataset_num_proc`. On a pre-sharded corpus a rank other than the load rank maps with its
+`1/LOCAL_WORLD_SIZE` share ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)),
+so its order is TRL's at that smaller count.
+
+The KTO trainer writes `prompt` at the prompt column's type, or `chosen`'s where the prompt is extracted.
+It writes `completion` at the type both replies read back under: their shared struct, `large_string` for
+`string` text beside `large_string` text, or `List(Json)` where they are message lists of two types.
+Messages whose keys differ, a `LargeList` beside a `List`, and string content beside a list of parts are
+such lists. No type holds message lists of two types where either holds a float, bytes or date field, or
+text beside a message list. On those pairs `reject_unpairable_replies` raises before the KTO script loads
+the model.
+
+The DPO trainer extracts the prompts of message pairs with no prompt column before TRL's preparation,
+with TRL's own `extract_prompt`, in a map that writes `prompt` at `chosen`'s type. TRL's own map would
+type that column from each worker's rows. A pair whose replies share no leading message raises with that
+cause, where TRL's own preparation fails on its empty prompt.
+
+Each of these maps is a collective. On a pre-sharded corpus where some ranks' shards hold reply columns
+to retype, pairs to unpair or prompts to extract and others' do not, those other ranks rewrite their
+shards unchanged, in step with the map. On text rows the DPO trainer tokenizes TRL's text form itself
+and passes message pairs to TRL's preparation, so where some ranks' shards hold one form and others the
+other, every rank raises.
+
+The DPO trainer rewrites a split of image message pairs (`normalize_preference_split`) only when some
+pair needs shaping. A filter first reads `prompt`, `chosen` and `rejected` alone and writes only row
+indices. A split whose pairs are already in the contract shape then stays as stored, and no map writes
+its images to a new cache file. A split with any pair to shape is rewritten whole, its images included,
+so the `datasets` cache needs room for a copy of each such split, the test split too. That map also
+reads only the three message columns, so no image is decoded. On a pre-sharded corpus a rank whose
+shard holds TRL's text form beside ranks holding message pairs runs the filter and the map in step, and
+keeps its pairs as stored.
+
+That map writes `prompt` under `features=`. The type is `chosen`'s where the split has no prompt column
+or only nulls in it, and the column's own where it holds message lists. It is a user turn of text where
+the column holds strings, and `List(Json)` otherwise. So messages whose keys differ between rows keep
+them at any worker count.
+
+A row with no prompt takes `chosen`'s leading turns. Where `chosen`'s messages carry a key or a type that
+the prompt's type lacks, `prompt` takes the type both read back under, `List(Json)` where their keys
+differ. Where no type holds both, as with a float field in the prompt's struct beside a key it lacks, a
+row whose prompt comes from `chosen` fails the map's cast.
 
 ## Chat templates
 
