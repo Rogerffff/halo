@@ -82,13 +82,13 @@ def _call(sources: int, queries: int, dtype=torch.float32, *, cuda: bool = True,
     return tuple(t.as_subclass(CudaLike) for t in tensors) if cuda else tensors
 
 
-def test_the_knob_is_read_per_call_and_defaults_off(monkeypatch):
+def test_the_knob_is_read_per_call_and_defaults_on(monkeypatch):
     monkeypatch.delenv(KNOB)
-    assert not family.uses_attention_residual_kernels()
-    monkeypatch.setenv(KNOB, "1")
     assert family.uses_attention_residual_kernels()
     monkeypatch.setenv(KNOB, "0")
     assert not family.uses_attention_residual_kernels()
+    monkeypatch.setenv(KNOB, "1")
+    assert family.uses_attention_residual_kernels()
 
 
 @pytest.mark.parametrize(("module", "sources", "queries"), [(1, 2, 1), (3, 5, 3), (3, 17, 3), ("message", 2, 4)])
@@ -695,12 +695,10 @@ def test_the_warm_up_ignores_whether_the_queries_train(warmed):
 
 
 @pytest.mark.parametrize(
-    ("knob", "cuda", "status"),
-    [(None, True, f"{KNOB} is off"), ("0", True, f"{KNOB} is off"), ("1", False, "no CUDA device")],
-    ids=["unset", "0", "no CUDA"],
+    ("knob", "cuda", "status"), [("0", True, f"{KNOB} is off"), (None, False, "no CUDA device")], ids=["0", "no CUDA"]
 )
 def test_a_run_off_the_kernels_warms_nothing_and_says_why(warmed, monkeypatch, knob, cuda, status):
-    """Red when a run that leaves the knob unset, the default, compiles the kernel at load."""
+    """Red when a run with the knob at 0, or without CUDA under the default, compiles the kernels at load."""
     if knob is None:
         monkeypatch.delenv(KNOB)
     else:
@@ -724,11 +722,11 @@ def _mini_step(model: nn.Module, input_ids: torch.Tensor) -> tuple[torch.Tensor,
     return logits.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
 
 
-def test_by_default_minis_residuals_run_the_plain_forward_and_backward(monkeypatch):
+def test_by_default_minis_residuals_take_the_kernel_path(monkeypatch):
     """The knob unset and every other check of the predicate passing, a step of the tiny Inkling-2-Mini with its
-    queries frozen, as under LoRA, hands no residual to the kernel path and matches the knob-off step bit for bit; the
-    knob at 1 hands every call to a stand-in that moves the logits, the control. Red when the default sends Mini's
-    residuals to the kernel again, whose backward is not plain autograd's bits."""
+    queries frozen, as under LoRA, hands every residual call to the kernel path's stand-in, as the knob at 1 does, and
+    moves the logits off the knob-off step, which hands it none. Red when the default keeps Mini's residuals off the
+    kernel path."""
     apply_inkling2_patches()
     model = _tiny("inkling2_loop_text")
     for name, param in model.named_parameters():
@@ -743,14 +741,14 @@ def test_by_default_minis_residuals_run_the_plain_forward_and_backward(monkeypat
             monkeypatch.setenv(KNOB, knob)
         with mock.patch.object(inkling2, "attend_with_kernel_backward", side_effect=_doubled_matmul_form) as entries:
             runs[knob] = (*_mini_step(model, input_ids), entries.call_count)
-    (logits, grads, entries), (off_logits, off_grads, off_entries) = runs[None], runs["0"]
-    assert entries == off_entries == 0, f"{entries} residual calls took the kernel path with the knob unset"
-    assert torch.equal(logits, off_logits)
-    assert grads and grads.keys() == off_grads.keys()
-    differ = [name for name, grad in off_grads.items() if not torch.equal(grads[name], grad)]
-    assert not differ, f"{len(differ)} gradients moved with the knob unset, first {differ[:3]}"
-    on_logits, _, on_entries = runs["1"]
-    assert on_entries > 0 and not torch.equal(on_logits, off_logits), f"control: {on_entries} calls at knob 1"
+    (logits, grads, entries), (on_logits, on_grads, on_entries) = runs[None], runs["1"]
+    assert entries == on_entries > 0, f"{entries} residual calls took the kernel path with the knob unset"
+    assert torch.equal(logits, on_logits)
+    assert grads and grads.keys() == on_grads.keys()
+    differ = [name for name, grad in on_grads.items() if not torch.equal(grads[name], grad)]
+    assert not differ, f"{len(differ)} gradients differ from the knob-on step with the knob unset, first {differ[:3]}"
+    off_logits, _, off_entries = runs["0"]
+    assert off_entries == 0 and not torch.equal(off_logits, on_logits), f"control: {off_entries} calls at knob 0"
 
 
 @pytest.mark.parametrize("name", ["another family", "inkling2_text"])

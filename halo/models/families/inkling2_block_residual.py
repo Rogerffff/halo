@@ -1,8 +1,8 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, when ``HALO_ATTENTION_RESIDUAL_KERNELS`` is set (off by default), the same forward saving what autograd
-saves, with a backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients
-are autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd),
-the backward, and the load-time warm-up of the kernel variants Mini's residuals can meet."""
+Mini's alone, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same forward saving what autograd saves, with a
+backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
+autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd), the
+backward, and the load-time warm-up of the kernel variants Mini's residuals can meet."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ _warned_fallbacks: set[str] = set()
 
 def uses_attention_residual_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", False)
+    return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:

@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and the block and message attention residuals as plain matmuls. Mini's
-copies alone run on Halo's kernels where a call allows: the message gates, a static convolution's rows holding one
-document, the softcapped SwiGLU, the head-vector norms and, opted in, the residuals' backward."""
+copies alone run on Halo's kernels where a call allows: the residuals' backward, the message gates, a static
+convolution's rows holding one document, the softcapped SwiGLU and the head-vector norms."""
 
 from __future__ import annotations
 

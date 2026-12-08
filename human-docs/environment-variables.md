@@ -90,6 +90,8 @@ the default.
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
   - `HALO_SOFTCAPPED_GLU=0`: the softcapped SwiGLU of Inkling-2-Mini.
+  - `HALO_ATTENTION_RESIDUAL_KERNELS=0`: the backward of the attention residuals of
+    Inkling-2-Mini.
   - `HALO_INKLING2_MESSAGE_GATE_KERNELS=0`: the message gates of Inkling-2-Mini.
   - `HALO_INKLING2_NORM_KERNELS=0`: the query, key, value and relative-state norms
     of Inkling-2-Mini.
@@ -98,10 +100,6 @@ the default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
-- **Inkling-2-Mini's attention residuals on Halo's kernels:**
-  `HALO_ATTENTION_RESIDUAL_KERNELS=1` runs part of their backward on Halo's
-  kernels, with the same gradients bit for bit. It is off by default
-  ([Configuration Reference](../agent-docs/reference/configuration-reference.md#environment-variables) ↗).
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).
