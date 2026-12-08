@@ -1,7 +1,8 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, behind ``HALO_ATTENTION_RESIDUAL_KERNELS``, the same forward with its backward on the kernel of
-``halo/kernels/block_attention_residual.py``: which calls the kernel can serve (``is_attention_residual_fusable``; any
-other keeps plain autograd), and the load-time warm-up of the variants Mini's residuals can meet."""
+Mini's alone, when ``HALO_ATTENTION_RESIDUAL_KERNELS`` is set (off by default), the same forward with its backward on
+the kernel of ``halo/kernels/block_attention_residual.py``: which calls the kernel can serve
+(``is_attention_residual_fusable``; any other keeps plain autograd), and the load-time warm-up of the variants Mini's
+residuals can meet."""
 
 from __future__ import annotations
 
@@ -38,8 +39,9 @@ _warned_fallbacks: set[str] = set()
 
 
 def uses_attention_residual_kernels() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
+    """Read per call, so a test or an A/B toggles without reinstalling. Off unless set: the kernel sums the backward in
+    its own fp32 order, so its gradients are not plain autograd's bit for bit."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", False)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -219,7 +221,7 @@ def warm_attention_residuals(model: nn.Module) -> None:
     if not layouts:
         return
     if not uses_attention_residual_kernels():
-        _log_status("keep plain autograd: HALO_ATTENTION_RESIDUAL_KERNELS=0")
+        _log_status("keep plain autograd: HALO_ATTENTION_RESIDUAL_KERNELS is off")
         return
     if not torch.cuda.is_available():
         _log_status("keep plain autograd: no CUDA device")

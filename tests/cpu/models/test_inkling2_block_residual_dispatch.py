@@ -85,13 +85,13 @@ def _call(sources: int, queries: int, dtype=torch.float32, *, cuda: bool = True)
     return tuple(t.as_subclass(CudaLike) for t in tensors) if cuda else tensors
 
 
-def test_the_knob_is_read_per_call_and_defaults_on(monkeypatch):
+def test_the_knob_is_read_per_call_and_defaults_off(monkeypatch):
     monkeypatch.delenv(KNOB)
-    assert family.uses_attention_residual_kernels()
-    monkeypatch.setenv(KNOB, "0")
     assert not family.uses_attention_residual_kernels()
     monkeypatch.setenv(KNOB, "1")
     assert family.uses_attention_residual_kernels()
+    monkeypatch.setenv(KNOB, "0")
+    assert not family.uses_attention_residual_kernels()
 
 
 @pytest.mark.parametrize(("module", "sources", "queries"), [(1, 2, 1), (3, 5, 3), ("message", 2, 4)])
@@ -534,14 +534,63 @@ def test_the_warm_up_ignores_whether_the_queries_train(warmed):
     assert variants[True] and variants[True] == variants[False], variants
 
 
-@pytest.mark.parametrize(("knob", "cuda", "status"), [("0", True, f"{KNOB}=0"), ("1", False, "no CUDA device")])
+@pytest.mark.parametrize(
+    ("knob", "cuda", "status"),
+    [(None, True, f"{KNOB} is off"), ("0", True, f"{KNOB} is off"), ("1", False, "no CUDA device")],
+    ids=["unset", "0", "no CUDA"],
+)
 def test_a_run_off_the_kernels_warms_nothing_and_says_why(warmed, monkeypatch, knob, cuda, status):
-    monkeypatch.setenv(KNOB, knob)
+    """Red when a run that leaves the knob unset, the default, compiles the kernel at load."""
+    if knob is None:
+        monkeypatch.delenv(KNOB)
+    else:
+        monkeypatch.setenv(KNOB, knob)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
     with logged_messages(family.logger) as messages:
         family.warm_attention_residuals(_tiny("inkling2_loop_text"))
     assert warmed == []
     assert len(messages) == 1 and status in messages[0], messages
+
+
+def _doubled_matmul_form(module, blocks, partial, loop_layer_idx=None):
+    """The kernel path's stand-in, off the matmul form's values so that a call it takes moves the step."""
+    return 2 * family.attention_residual_matmul_form(module, blocks, partial, loop_layer_idx)
+
+
+def _mini_step(model: nn.Module, input_ids: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    model.zero_grad(set_to_none=True)
+    logits = model(input_ids=input_ids).logits
+    logits.float().square().mean().backward()
+    return logits.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+
+def test_by_default_minis_residuals_run_the_plain_forward_and_backward(monkeypatch):
+    """The knob unset and every other check of the predicate passing, a step of the tiny Inkling-2-Mini with its
+    queries frozen, as under LoRA, hands no residual to the kernel path and matches the knob-off step bit for bit; the
+    knob at 1 hands every call to a stand-in that moves the logits, the control. Red when the default sends Mini's
+    residuals to the kernel again, whose backward is not plain autograd's bits."""
+    apply_inkling2_patches()
+    model = _tiny("inkling2_loop_text")
+    for name, param in model.named_parameters():
+        param.requires_grad_(not name.endswith(".query"))
+    input_ids = torch.randint(0, model.config.vocab_size, (2, 9), generator=torch.Generator().manual_seed(1))
+    monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
+    runs = {}
+    for knob in ("0", None, "1"):
+        if knob is None:
+            monkeypatch.delenv(KNOB)
+        else:
+            monkeypatch.setenv(KNOB, knob)
+        with mock.patch.object(inkling2, "attend_with_kernel_backward", side_effect=_doubled_matmul_form) as entries:
+            runs[knob] = (*_mini_step(model, input_ids), entries.call_count)
+    (logits, grads, entries), (off_logits, off_grads, off_entries) = runs[None], runs["0"]
+    assert entries == off_entries == 0, f"{entries} residual calls took the kernel path with the knob unset"
+    assert torch.equal(logits, off_logits)
+    assert grads and grads.keys() == off_grads.keys()
+    differ = [name for name, grad in off_grads.items() if not torch.equal(grads[name], grad)]
+    assert not differ, f"{len(differ)} gradients moved with the knob unset, first {differ[:3]}"
+    on_logits, _, on_entries = runs["1"]
+    assert on_entries > 0 and not torch.equal(on_logits, off_logits), f"control: {on_entries} calls at knob 1"
 
 
 @pytest.mark.parametrize("name", ["another family", "inkling2_text"])
