@@ -163,7 +163,7 @@ def _fp64_row_sums(products: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
 
 def fp64_row_sums():
     """A backward error of the controls: the norm's row sums rounded once in fp64."""
-    return mock.patch.object(kernels, "_square_gradient", _fp64_row_sums)
+    return mock.patch.object(kernels, "square_gradient", _fp64_row_sums)
 
 
 def _without_the_round_trip(gate, h, m):
@@ -438,9 +438,9 @@ def _as_tuple(outputs) -> tuple:
 def _launch_reports(grad: torch.Tensor, h: torch.Tensor, m: torch.Tensor, out_dtype: torch.dtype) -> list[str]:
     """Each norm launch against its torch form on ``h``, ``m`` and the joined rows' gradient ``grad``, the row factors
     and square gradients from the module's torch ops: ``launch.output: report`` for each output off its form's bits."""
-    x_rstd, y_rstd = kernels._row_rstd(h, EPS), kernels._row_rstd(m, EPS)
+    x_rstd, y_rstd = kernels.row_rstd(h, EPS), kernels.row_rstd(m, EPS)
     products = kernels._norm_backward_products(grad, h, m)
-    x_square, y_square = (kernels._square_gradient(*pair) for pair in zip(products, (x_rstd, y_rstd), strict=True))
+    x_square, y_square = (kernels.square_gradient(*pair) for pair in zip(products, (x_rstd, y_rstd), strict=True))
     calls = {
         "_unit_rms_concat_forward": ((h, m, x_rstd, y_rstd, out_dtype), ("normed",)),
         "_norm_backward_products": ((grad, h, m), ("x", "y")),
@@ -546,7 +546,7 @@ def _per_node_gradients(layout, source, messages, grad, out_dtype):
 def test_the_premises_of_the_norms_backward_hold_on_cuda(out_dtype: torch.dtype):
     """What the norm's backward copies from autograd, against autograd on CUDA for spread fp32 inputs at row stride 3H
     and 4H and a gradient of the joined rows in ``out_dtype``: each node's gradient (read off a view per node) is
-    ``autograd_norm_gradients``'s and the gradients launch's, its row factor's gradient summed by ``_square_gradient``
+    ``autograd_norm_gradients``'s and the gradients launch's, its row factor's gradient summed by ``square_gradient``
     over a contiguous product at the input's shape; and an input accumulates ``(earlier + product) + square``. The
     controls, fp64 row sums and the other grouping, each differ. Red names the premise that broke."""
     source, messages = _norm_inputs(3, 37, MINI_HIDDEN, "full", seed=23, spread=True)
@@ -557,13 +557,13 @@ def test_the_premises_of_the_norms_backward_hold_on_cuda(out_dtype: torch.dtype)
     halves = grad.float().split(MINI_HIDDEN, -1)
     mirror = autograd_norm_gradients(halves[0], h, EPS) + autograd_norm_gradients(halves[1], m, EPS)
     _assert_same("autograd_norm_gradients", dict(zip(eager, mirror, strict=True)), eager)
-    x_rstd, y_rstd = kernels._row_rstd(h, EPS), kernels._row_rstd(m, EPS)
+    x_rstd, y_rstd = kernels.row_rstd(h, EPS), kernels.row_rstd(m, EPS)
     products = kernels._norm_backward_products(grad, h, m)
-    squares = [kernels._square_gradient(p, rstd) for p, rstd in zip(products, (x_rstd, y_rstd), strict=True)]
+    squares = [kernels.square_gradient(p, rstd) for p, rstd in zip(products, (x_rstd, y_rstd), strict=True)]
     launched = kernels._norm_backward_gradients(grad, h, m, x_rstd, y_rstd, *squares)
     _assert_same("the gradients launch", dict(zip(eager, launched, strict=True)), eager)
     with fp64_row_sums():
-        squares = [kernels._square_gradient(p, rstd) for p, rstd in zip(products, (x_rstd, y_rstd), strict=True)]
+        squares = [kernels.square_gradient(p, rstd) for p, rstd in zip(products, (x_rstd, y_rstd), strict=True)]
     rounded_once = kernels._norm_backward_gradients(grad, h, m, x_rstd, y_rstd, *squares)
     assert _bit_report(rounded_once[1], eager["h_square"]), "control: fp64 row sums agreed"
     x = h.detach().clone().requires_grad_()

@@ -1,8 +1,8 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, when ``HALO_ATTENTION_RESIDUAL_KERNELS`` is set (off by default), the same forward with its backward on
-the kernel of ``halo/kernels/block_attention_residual.py``: which calls the kernel can serve
-(``is_attention_residual_fusable``; any other keeps plain autograd), and the load-time warm-up of the variants Mini's
-residuals can meet."""
+Mini's alone, when ``HALO_ATTENTION_RESIDUAL_KERNELS`` is set (off by default), the same forward saving what autograd
+saves, with a backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients
+are autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd),
+the backward, and the load-time warm-up of the kernel variants Mini's residuals can meet."""
 
 from __future__ import annotations
 
@@ -15,16 +15,18 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_gpu
 from halo.kernels.block_attention_residual import (
-    MAX_QUERIES,
-    MAX_SOURCES,
-    block_attention_residual_backward,
+    OuterProductFactors,
+    norm_gradient_products,
+    source_gradients,
     warm_block_attention_residual_kernels,
 )
+from halo.kernels.unweighted_rms_norm import row_rstd, square_gradient
 from halo.log import info_logger, warn_once
 from halo.runtime.ranks import is_global_main_process
 
-# INFO: the warm-up's status line is the record of whether a run's residuals take the kernel.
+# INFO: the warm-up's status line is the record of whether a run's residuals take the kernels.
 logger = info_logger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -35,12 +37,13 @@ _RESIDUAL_CLASSES = (
 )
 # The reason of a call off CUDA, empty or of a shape upstream rejects: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
+# The pointer alignment cuBLAS can choose a kernel by: torch passes cublasLt an operand's alignment up to 256 bytes.
+_GEMM_OPERAND_ALIGNMENT = 256
 _warned_fallbacks: set[str] = set()
 
 
 def uses_attention_residual_kernels() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling. Off unless set: the kernel sums the backward in
-    its own fp32 order, so its gradients are not plain autograd's bit for bit."""
+    """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", False)
 
 
@@ -53,7 +56,7 @@ def _has_hooks(module: nn.Module) -> bool:
 def _unfusable_reason(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor
 ) -> str | None:
-    """Why the kernel cannot run this call, or ``None``: the expected fallbacks first, so a CPU run logs nothing, then
+    """Why the kernels cannot take this call, or ``None``: the expected fallbacks first, so a CPU run logs nothing, then
     the module's structure, then the call's tensors."""
     tensors = (blocks, partial, query)
     if not all(t.is_cuda for t in tensors) or partial.numel() == 0:
@@ -69,25 +72,22 @@ def _unfusable_reason(
     ):
         return _EXPECTED_FALLBACK  # the matmul form raises its own error
     if type(module.norm) not in _NORM_CLASSES:
-        return f"a norm of type {type(module.norm).__name__} where the kernel computes upstream's unweighted RMS norm"
+        return (
+            f"a norm of type {type(module.norm).__name__} where the backward recomputes upstream's unweighted RMS norm"
+        )
     if _has_hooks(module.norm):
-        return "a forward or backward hook on the residual's norm, which the kernel does not call"
+        return "a forward or backward hook on the residual's norm, which the backward does not call"
     # A DTensor parameter is a subclass of Tensor, which this layer cannot import to test for.
     if type(module.query) is not nn.Parameter:
         return "a query that is not a plain parameter, as a sharded DTensor is"
     if module.query.requires_grad:
-        return "a trained query, whose gradient the kernel does not compute"
+        return "a trained query, whose gradient the backward does not compute"
     if not query.data_ptr():
         return "a query holding no local data, as a resharded parameter does"
     if any(t.dtype not in _SUPPORTED_DTYPES for t in tensors):
         return f"inputs in {blocks.dtype}, {partial.dtype} and {query.dtype} (bf16, fp16 or fp32 each)"
     if torch.is_autocast_enabled("cuda"):
         return "an active autocast, under which the matmul form multiplies in the autocast dtype"
-    if blocks.shape[-2] + 1 > MAX_SOURCES or query.shape[0] > MAX_QUERIES:
-        return (
-            f"{blocks.shape[-2] + 1} sources and {query.shape[0]} queries, past the kernel's {MAX_SOURCES} and "
-            f"{MAX_QUERIES}"
-        )
     return None
 
 
@@ -105,12 +105,12 @@ def _log_fallback(reason: str) -> None:
 def is_attention_residual_fusable(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor
 ) -> bool:
-    """Whether ``module``'s call on ``blocks``, ``partial`` and its ``[q, H]`` ``query`` takes its backward on the
-    kernel: the knob is on, the inputs are CUDA bf16, fp16 or fp32 outside autocast and within the kernel's sources and
-    queries, the norm is upstream's and hook-free, and the query a frozen plain parameter. It reads the parameter's own
-    ``requires_grad``, never the grad mode, so a reentrant checkpoint's no-grad pass and its recompute take one path.
-    Under autocast the matmul form multiplies in the autocast dtype where the kernel recomputes in fp32, so such a call
-    keeps plain autograd. A CUDA call the knob would take but that cannot run logs its reason once on rank 0."""
+    """Whether ``module``'s call on ``blocks``, ``partial`` and its ``[q, H]`` ``query`` takes the kernels' backward:
+    the knob is on, the inputs are CUDA bf16, fp16 or fp32 outside autocast, the norm is upstream's and hook-free, and
+    the query a frozen plain parameter. It reads the parameter's own ``requires_grad``, never the grad mode, so a
+    reentrant checkpoint's no-grad pass and its recompute take one path. Under autocast the matmul form multiplies in
+    the autocast dtype, which the backward's fp32 ops would not match, so such a call keeps plain autograd. A CUDA call
+    the knob would take but that cannot run logs its reason once on rank 0."""
     if not uses_attention_residual_kernels():
         return False
     reason = _unfusable_reason(module, blocks, partial, query)
@@ -128,49 +128,150 @@ def attention_residual_queries(module: nn.Module, loop_layer_idx: int | None = N
     return module.query[loop_layer_idx]
 
 
+def _stacked_states(blocks: torch.Tensor, partial: torch.Tensor) -> torch.Tensor:
+    """``[..., n, H]`` fp32: the finished blocks and the partial block, the sources the norm reads."""
+    return torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
+
+
+def _attend(module: nn.Module, normed: torch.Tensor, loop_layer_idx: int | None) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(weights, attended)``: ``module``'s queries' softmax weights over the normalized sources ``normed``,
+    ``[..., n, q]``, and the ``[..., q, H]`` sum they weight."""
+    # Read after the norm: autograd runs the latest-recorded ready node first, so a trained query's gradient then
+    # lands before the norm's backward instead of living through that peak.
+    queries = attention_residual_queries(module, loop_layer_idx).float()
+    weights = (normed @ queries.T * normed.shape[-1] ** -0.5).softmax(dim=-2)
+    return weights, weights.transpose(-1, -2) @ normed
+
+
 def attention_residual_matmul_form(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None = None
 ) -> torch.Tensor:
     """``[..., q, H]`` fp32: ``module``'s queries attend over ``cat(blocks, partial)``, normalized by the module's own
     norm call, as two matmuls and a softmax over the blocks: the one definition of their values."""
-    stacked_states = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
-    stacked_states = module.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    # Read after the norm: autograd runs the latest-recorded ready node first, so a trained query's gradient then
-    # lands before the norm's backward instead of living through that peak.
-    queries = attention_residual_queries(module, loop_layer_idx).float()
-    # [..., blocks, queries], normalized over the blocks
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    normed = module.norm(_stacked_states(blocks, partial))
+    return _attend(module, normed, loop_layer_idx)[1]
+
+
+def _stacked_gradient(grad_out: torch.Tensor, tokens: int, n_queries: int, width: int, unbound: bool) -> torch.Tensor:
+    """``grad_out`` as the ``[T, q, H]`` rows autograd's batched-matmul backward reads. An unbound output's gradient is
+    the fresh tensor unbind's backward stacks; a lone query's squeeze hands a view instead, copied unless it already
+    has the stack's strides, the size-1 dimension's included, and a pointer aligned as a fresh allocation is."""
+    rows = grad_out.reshape(tokens, n_queries, width)
+    if unbound and (rows.stride() != (n_queries * width, width, 1) or rows.data_ptr() % _GEMM_OPERAND_ALIGNMENT):
+        return rows.clone(memory_format=torch.contiguous_format)
+    return rows
+
+
+def _forms_outer_products(n_queries: int, n_sources: int) -> bool:
+    """Whether a call's outer products run in the kernels: a lone query's (``K = 1``) over two sources or more, on
+    Hopper with fp32 matmuls at full precision, where cuBLAS rounds each as one product plus zero, measured on H200 and
+    checked by the kernels' GPU test. Over one source the output's batched matmul is one row per token, whose zero
+    products cuBLAS leaves signed, as H200 shows; under TF32 cuBLAS rounds the factors first; elsewhere it forms them,
+    and a call of several queries sums over them in cuBLAS's order on every GPU."""
+    return n_queries == 1 and n_sources > 1 and not torch.backends.cuda.matmul.allow_tf32 and is_hopper_gpu()
+
+
+def attention_residual_backward(
+    grad_out: torch.Tensor,
+    stacked: torch.Tensor,
+    normed: torch.Tensor,
+    weights: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+    *,
+    unbound: bool,
+    block_dtype: torch.dtype,
+    partial_dtype: torch.dtype,
+    need_blocks: bool,
+    need_partial: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """``(dblocks, dpartial)``, each ``None`` unless needed: autograd's backward of ``attention_residual_matmul_form``
+    for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, their norm ``normed`` and
+    the softmax ``weights``), bit for bit, the views it hands back included. The norm factor is recomputed by the
+    forward's ops; each matmul, softmax backward and row sum is autograd's op on operands of autograd's shapes, strides
+    and alignment, and the elementwise steps between them run on the kernels, each rounded once in autograd's order.
+    ``unbound``: the caller unbinds the output, whose backward stacks the gradient."""
+    lead, (n_sources, width) = stacked.shape[:-2], stacked.shape[-2:]
+    n_queries, tokens = queries.shape[0], math.prod(lead)
+    queries = queries.float()
+    rstd = row_rstd(stacked, eps)
+    rows = _stacked_gradient(grad_out, tokens, n_queries, width, unbound)
+    grad_weights = torch.bmm(rows, normed.reshape(tokens, n_sources, width).transpose(1, 2))
+    grad_logits = torch._softmax_backward_data(
+        grad_weights.view(*lead, n_queries, n_sources).transpose(-1, -2), weights, -2, torch.float32
+    )
+    grad_logits = grad_logits * width**-0.5
+    del grad_weights
+    if _forms_outer_products(n_queries, n_sources):
+        normed_grad = OuterProductFactors(weights, rows, grad_logits, queries)
+        products = norm_gradient_products(stacked, normed_grad)
+    else:
+        # The output's batched matmul as matmul folds it, weights^T [T, q, n] by the normalized sources [T, n, H].
+        attending = weights.transpose(-1, -2).reshape(tokens, n_queries, n_sources)
+        normed_grad = torch.bmm(attending.transpose(1, 2), rows)
+        logits_term = torch.mm(grad_logits.reshape(tokens * n_sources, n_queries), queries)
+        products = norm_gradient_products(stacked, normed_grad, logits_term)
+        del logits_term
+    square_grads = square_gradient(products, rstd)
+    del products
+    return source_gradients(
+        stacked,
+        normed_grad,
+        rstd,
+        square_grads,
+        block_dtype=block_dtype,
+        partial_dtype=partial_dtype,
+        need_blocks=need_blocks,
+        need_partial=need_partial,
+    )
 
 
 class _KernelBackwardResidual(torch.autograd.Function):
-    """The matmul form's values with no graph recorded and only the inputs and queries saved, as the views they are (a
-    view keeps its base alive until the backward); the backward recomputes the norms and weights from them on the
-    kernel."""
+    """The matmul form's values with no graph recorded, saving what its graph saves (the sources, their norm and the
+    weights) and the queries' view; the backward runs ``attention_residual_backward`` from them."""
 
     @staticmethod
     def forward(ctx, module, blocks, partial, loop_layer_idx):
-        ctx.save_for_backward(blocks, partial, attention_residual_queries(module, loop_layer_idx))
+        stacked = _stacked_states(blocks, partial)
+        normed = module.norm(stacked)
+        weights, attended = _attend(module, normed, loop_layer_idx)
+        ctx.save_for_backward(stacked, normed, weights, attention_residual_queries(module, loop_layer_idx))
         ctx.eps = module.norm.eps
-        return attention_residual_matmul_form(module, blocks, partial, loop_layer_idx)
+        ctx.unbound = loop_layer_idx is None
+        ctx.source_dtypes = (blocks.dtype, partial.dtype)
+        return attended
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        blocks, partial, queries = ctx.saved_tensors
-        dblocks, dpartial = block_attention_residual_backward(grad_out, blocks, partial, queries, ctx.eps)
+        stacked, normed, weights, queries = ctx.saved_tensors
         _, need_blocks, need_partial, _ = ctx.needs_input_grad
-        return None, dblocks if need_blocks else None, dpartial if need_partial else None, None
+        block_dtype, partial_dtype = ctx.source_dtypes
+        dblocks, dpartial = attention_residual_backward(
+            grad_out,
+            stacked,
+            normed,
+            weights,
+            queries,
+            ctx.eps,
+            unbound=ctx.unbound,
+            block_dtype=block_dtype,
+            partial_dtype=partial_dtype,
+            need_blocks=need_blocks,
+            need_partial=need_partial,
+        )
+        return None, dblocks, dpartial, None
 
 
-# Eager under torch.compile: traced, the kernel's token count would become a graph input.
+# Eager under torch.compile: compiled, torch's ops around the kernels would fuse and round apart from autograd's eager
+# ones.
 @torch.compiler.disable
 def attend_with_kernel_backward(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None = None
 ) -> torch.Tensor:
-    """``attention_residual_matmul_form`` bit for bit, whose backward runs on the kernel and saves no intermediate.
-    Gradients reach ``blocks`` and ``partial`` only, so a module whose query takes one raises."""
+    """``attention_residual_matmul_form`` bit for bit, saving what its graph saves, its backward autograd's bit for
+    bit with the elementwise steps on the kernels. A decoder residual's caller unbinds the output (``loop_layer_idx``
+    ``None``). Gradients reach ``blocks`` and ``partial`` only, so a module whose query takes one raises."""
     if module.query.requires_grad and torch.is_grad_enabled():
         raise ValueError(
             "attend_with_kernel_backward computes no gradient for a residual's queries: run a trained query on the "
@@ -179,22 +280,16 @@ def attend_with_kernel_backward(
     return _KernelBackwardResidual.apply(module, blocks, partial, loop_layer_idx)
 
 
-def _most_sources(config) -> int:
-    """The finished blocks of the final residual, one per block of layers, and the partial block."""
-    return math.ceil(config.num_hidden_layers / config.n_layers_per_attn_res_block) + 1
-
-
 def attention_residual_layouts(model: nn.Module) -> set[tuple]:
-    """``(dtype, hidden size, queries, norm eps, most sources)`` of each Inkling-2-Mini attention residual of ``model``
-    (the decoder layers', the final one and the message read), read off its config and its query's shape on any device,
-    meta included: a row in the query's dtype and, where the config names one, a row in the config's."""
+    """``(dtype, hidden size, queries)`` of each Inkling-2-Mini attention residual of ``model`` (the decoder layers',
+    the final one and the message read), read off its config and its query's shape on any device, meta included: a row
+    in the query's dtype and, where the config names one, a row in the config's."""
     layouts = set()
     for module in model.modules():
         if isinstance(module, _RESIDUAL_CLASSES):
-            config = module.config
             queries = module.query.shape[-2] if module.query.dim() > 1 else 1
-            for dtype in {module.query.dtype, config.dtype} - {None}:
-                layouts.add((dtype, config.hidden_size, queries, module.norm.eps, _most_sources(config)))
+            for dtype in {module.query.dtype, module.config.dtype} - {None}:
+                layouts.add((dtype, module.config.hidden_size, queries))
     return layouts
 
 
@@ -214,9 +309,11 @@ def _log_status(status: str) -> None:
 
 
 def warm_attention_residuals(model: nn.Module) -> None:
-    """Compile on the current CUDA device the backward kernel variants each Inkling-2-Mini attention residual of
-    ``model`` can meet, wherever the residuals sit (meta included), so no step compiles one; a model without one does
-    nothing. Rank-local, no collective. Rank 0 logs whether the residuals take the kernel and, if not, why."""
+    """Compile on the current CUDA device the kernel variants each Inkling-2-Mini attention residual of ``model`` can
+    meet, wherever the residuals sit (meta included), so no step compiles one; a model without one does nothing. The
+    queries reach the kernels in fp32, so only the width, the sources' dtypes and where a lone query's outer products
+    are formed pick a variant. Rank-local, no collective. Rank 0 logs whether the residuals take the kernels and, if
+    not, why."""
     layouts = attention_residual_layouts(model)
     if not layouts:
         return
@@ -227,16 +324,20 @@ def warm_attention_residuals(model: nn.Module) -> None:
         _log_status("keep plain autograd: no CUDA device")
         return
     device = torch.device("cuda", torch.cuda.current_device())
+    # One source and several: the source counts the outer products' rule tells apart.
     variants = {
-        (*dtypes, *layout[1:])
-        for layout in layouts
-        if layout[0] in _SUPPORTED_DTYPES
-        for dtypes in _call_dtypes(layout[0])
+        (width, _forms_outer_products(queries, sources), block, partial)
+        for dtype, width, queries in layouts
+        if dtype in _SUPPORTED_DTYPES
+        for sources in (1, 2)
+        for block, partial, _ in _call_dtypes(dtype)
     }
     start = time.perf_counter()
     for variant in sorted(variants, key=str):
         warm_block_attention_residual_kernels(device, *variant)
+    outer = "in the kernels over two sources or more" if any(variant[1] for variant in variants) else "by cuBLAS"
     _log_status(
-        f"run their backward on the block attention residual kernel where a call allows (a frozen query, CUDA "
-        f"inputs outside autocast); {len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s"
+        f"run their backward's elementwise steps on Halo's kernels where a call allows (a frozen query, CUDA inputs "
+        f"outside autocast), a lone query's outer products formed {outer}; {len(variants)} warm-up calls took "
+        f"{time.perf_counter() - start:.1f} s"
     )

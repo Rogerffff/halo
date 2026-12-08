@@ -98,10 +98,9 @@ the default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
-- **A faster backward for Inkling-2-Mini's attention residuals:**
-  `HALO_ATTENTION_RESIDUAL_KERNELS=1` runs it on a kernel. It is off by default:
-  its gradients are not bitwise the plain backward's, and on steps under 1,024
-  tokens the loss drifts several percent off the default's within 25 steps
+- **Inkling-2-Mini's attention residuals on Halo's kernels:**
+  `HALO_ATTENTION_RESIDUAL_KERNELS=1` runs part of their backward on Halo's
+  kernels, with the same gradients bit for bit. It is off by default
   ([Configuration Reference](../agent-docs/reference/configuration-reference.md#environment-variables) ↗).
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`

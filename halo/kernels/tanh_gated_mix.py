@@ -13,6 +13,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.kernels.rounded_arithmetic import add_rn, fma_rn, sub_rn, tanh_keeping_subnormals
+from halo.kernels.unweighted_rms_norm import row_rstd, square_gradient
 
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Contract tanh's derivative ``1 - t * t`` into one fused multiply-add, as nvcc compiles torch's ``tanh_backward``; the
@@ -189,19 +190,6 @@ def _tanh_gated_mix_bwd_kernel(
     tl.store(dm_ptr + cells, mul_rn(grad, gain), mask=in_col)
 
 
-def _row_rstd(x: torch.Tensor, eps: float) -> torch.Tensor:
-    """``rsqrt(mean(x^2) + eps)`` with a kept row axis, through upstream's unweighted RMS norm's own ops on ``x`` as
-    given, so the reduction adds in the order the eager norm's does."""
-    return torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-
-
-def _square_gradient(products: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
-    """The gradient eager autograd hands each element of a row's ``x.square()``, one value per row: ``sum_to``'s row
-    sum of ``MulBackward0``'s ``grad * x``, then ``RsqrtBackward0``'s ``-0.5 * g * r.pow(3)`` and ``MeanBackward1``'s
-    ``/ H`` (``AddBackward1`` passes it unchanged), as torch's own ops on the shapes autograd gives them."""
-    return products.sum(-1, keepdim=True).mul(-0.5).mul(rstd.pow(3)).div(products.shape[-1])
-
-
 def _unit_rms_concat_forward(
     x: torch.Tensor, y: torch.Tensor, x_rstd: torch.Tensor, y_rstd: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -280,7 +268,7 @@ class _UnitRmsConcat(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, x_again, y, y_again, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-        x_rstd, y_rstd = _row_rstd(x, eps), _row_rstd(y, eps)
+        x_rstd, y_rstd = row_rstd(x, eps), row_rstd(y, eps)
         ctx.save_for_backward(x, y, x_rstd, y_rstd)
         return _unit_rms_concat_forward(x, y, x_rstd, y_rstd, out_dtype)
 
@@ -290,7 +278,7 @@ class _UnitRmsConcat(torch.autograd.Function):
         x, y, x_rstd, y_rstd = ctx.saved_tensors
         grad_out = grad_out.contiguous()
         x_products, y_products = _norm_backward_products(grad_out, x, y)
-        x_square_grad, y_square_grad = _square_gradient(x_products, x_rstd), _square_gradient(y_products, y_rstd)
+        x_square_grad, y_square_grad = square_gradient(x_products, x_rstd), square_gradient(y_products, y_rstd)
         del x_products, y_products  # freed before the four gradients are allocated
         x_mul, x_pow, y_mul, y_pow = _norm_backward_gradients(
             grad_out, x, y, x_rstd, y_rstd, x_square_grad, y_square_grad
@@ -326,7 +314,7 @@ def unit_rms_concat(x: torch.Tensor, y: torch.Tensor, eps: float, out_dtype: tor
         raise ValueError(f"unit_rms_concat writes bf16, fp16 or fp32, got {out_dtype}")
     if torch.is_grad_enabled() and (x.requires_grad or y.requires_grad):
         return _UnitRmsConcat.apply(x, x, y, y, eps, out_dtype)
-    return _unit_rms_concat_forward(x, y, _row_rstd(x, eps), _row_rstd(y, eps), out_dtype)
+    return _unit_rms_concat_forward(x, y, row_rstd(x, eps), row_rstd(y, eps), out_dtype)
 
 
 def tanh_gated_mix(a: torch.Tensor, b: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:

@@ -81,8 +81,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
 
 
 def _block_attention_residual_kernel_forward(self, block_states, partial_block_states):
-    """Inkling-2-Mini's: :func:`_block_attention_residual_forward`, its backward on the block attention residual kernel
-    where ``is_attention_residual_fusable`` admits the call."""
+    """Inkling-2-Mini's: :func:`_block_attention_residual_forward`, its backward's elementwise steps on the block
+    attention residual kernels, autograd's gradients bit for bit, where ``is_attention_residual_fusable`` admits the
+    call."""
     if is_attention_residual_fusable(self, block_states, partial_block_states, attention_residual_queries(self)):
         attended = attend_with_kernel_backward(self, block_states, partial_block_states)
         # A lone query's squeeze hands its gradient back as a view, where unbind's backward would stack a copy.
@@ -113,9 +114,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, ``[..., 4, hidden]``, as :func:`_block_attention_residual_forward` does, the backward on the
-    kernel where a call allows. Upstream hands them to the attention interface, which under ``inkling2_relative_flex``
-    would run the toolkit kernel on a call that has no heads."""
+    pass's block states, ``[..., 4, hidden]``, as :func:`_block_attention_residual_forward` does, the backward's
+    elementwise steps on the kernels where a call allows. Upstream hands them to the attention interface, which under
+    ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     queries = attention_residual_queries(self, loop_layer_idx)
     if is_attention_residual_fusable(self, block_states, partial_block_states, queries):
         return attend_with_kernel_backward(self, block_states, partial_block_states, loop_layer_idx)

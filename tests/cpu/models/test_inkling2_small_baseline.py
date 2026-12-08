@@ -225,6 +225,7 @@ def test_the_warmups_compile_and_say_nothing_for_a_small_model(monkeypatch, capl
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(block_residual, "is_hopper_gpu", lambda: False)
     monkeypatch.setattr(short_convolution, "_upstream_runs_the_package", lambda module: True)
     for module, warmer in KERNEL_WARMERS:
         monkeypatch.setattr(

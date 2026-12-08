@@ -357,7 +357,7 @@ def _fp64_row_sums(products: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("name", "fault"),
-    [("_norm_backward_gradients", _summed_norm_gradients), ("_square_gradient", _fp64_row_sums)],
+    [("_norm_backward_gradients", _summed_norm_gradients), ("square_gradient", _fp64_row_sums)],
     ids=["pre-summed-pair", "fp64-row-sums"],
 )
 def test_a_reordered_norm_backward_moves_only_the_input_gradients(stand_ins, monkeypatch, name, fault):
@@ -648,7 +648,7 @@ def test_the_tiny_mini_on_the_kernel_path_is_the_knob_off_step_bit_for_bit(monke
         for label, faulty in (
             ("a skewed forget gradient", {"mix": _skewed_forget_gradient_mix}),
             ("a pre-summed norm pair", {"faults": {"_norm_backward_gradients": _summed_norm_gradients}}),
-            ("fp64 row sums", {"faults": {"_square_gradient": _fp64_row_sums}}),
+            ("fp64 row sums", {"faults": {"square_gradient": _fp64_row_sums}}),
         ):
             wrong = _kernel_path_step(monkeypatch, row, **faulty)
             assert torch.equal(wrong[0], reference[0]), f"control: {label} moved the forward"
@@ -680,7 +680,7 @@ def test_the_row_factor_is_upstreams_norm_bit_for_bit_on_cpu(layout):
     input and one at row stride 3H. The GPU test pins the same on CUDA's reductions."""
     x = message_gate_inputs(3, 13, HIDDEN, layout)[2]
     norm = inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm(EPS)
-    assert torch.equal(x * kernels._row_rstd(x, EPS), norm(x))
+    assert torch.equal(x * kernels.row_rstd(x, EPS), norm(x))
 
 
 def _spread(*shape: int, seed: int) -> torch.Tensor:
@@ -701,15 +701,15 @@ def _per_node_norm_gradients(grad: torch.Tensor, x: torch.Tensor):
 def test_the_premises_of_the_norms_backward_hold_on_cpu():
     """What the norm's backward copies from autograd, each checked against autograd itself: the two gradients its
     nodes hand ``x`` (``autograd_norm_gradients``), the square's gradient as one value per row
-    (``_square_gradient``) and the gradient ``x`` accumulates, ``(mix + product) + square`` in that grouping. The
+    (``square_gradient``) and the gradient ``x`` accumulates, ``(mix + product) + square`` in that grouping. The
     controls: a reciprocal for the mean's division, and the other grouping, each differ. The GPU test checks the same
     on CUDA."""
     x, grad, tail = (_spread(3, 17, 96, seed=seed) for seed in (1, 2, 3))
     product, square = autograd_norm_gradients(grad, x, EPS)
     per_node = _per_node_norm_gradients(grad, x)
     assert torch.equal(product, per_node[0]) and torch.equal(square, per_node[1])
-    rstd = kernels._row_rstd(x, EPS)
-    assert torch.equal(kernels._square_gradient(grad * x, rstd) * (x * 2.0), square)
+    rstd = kernels.row_rstd(x, EPS)
+    assert torch.equal(kernels.square_gradient(grad * x, rstd) * (x * 2.0), square)
     reciprocal = (grad * x).sum(-1, keepdim=True).mul(-0.5).mul(rstd.pow(3)).mul(1 / x.shape[-1])
     assert not torch.equal(reciprocal * (x * 2.0), square), "control: a reciprocal agreed"
     leaf = x.detach().clone().requires_grad_()

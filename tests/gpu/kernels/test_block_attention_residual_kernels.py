@@ -1,11 +1,14 @@
 #!/usr/bin/env python
-"""The block attention residual's kernel path (the matmul form's forward, the backward on the Triton kernel) against
-the fp64 and fp32 matmul forms of Inkling 2's residual over every slot and query bound, views, zero states and one used
-query, then what it saves, the kernel's compile count after the warm-up and batch invariance (``--part checks``, the
-default). ``--part timing`` prints milliseconds per call against the matmul form at Inkling-2-Mini's call sites,
-weighted by their count per step, and a tile and warp sweep."""
+"""The block attention residual's kernels on CUDA (``--part checks``, the default): the premise of the Hopper rule
+(cuBLAS rounds a lone query's ``K = 1`` products over two sources or more once and makes every zero +0) and one source
+left to cuBLAS, each launch against its torch form bit for bit, layouts included, no compile after the warm-up, and the
+predicate on CUDA tensors. ``--part timing`` prints milliseconds per call at Inkling-2-Mini's call sites, kernel path
+against plain autograd, weighted by their count per step, and a tile and warp sweep."""
 
 import argparse
+import contextlib
+import functools
+import itertools
 import math
 import os
 import statistics
@@ -16,69 +19,78 @@ from unittest import mock
 import torch
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopBlockAttentionResidual,
-    Inkling2LoopUnweightedRMSNorm,
+    Inkling2LoopMessageAttentionResidual,
 )
 from triton.runtime.errors import OutOfResources
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import block_attention_residual as kernels
 from halo.kernels.block_attention_residual import (
-    MAX_QUERIES,
-    MAX_SOURCES,
-    block_attention_residual_backward,
+    OuterProductFactors,
+    norm_gradient_products,
+    source_gradients,
     warm_block_attention_residual_kernels,
 )
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_block_residual as residual_family
+from halo.models.families.inkling2 import (
+    _block_attention_residual_kernel_forward,
+    _message_attention_residual_forward,
+)
 from halo.models.families.inkling2_block_residual import (
-    attend_with_kernel_backward,
+    attention_residual_backward,
     is_attention_residual_fusable,
     warm_attention_residuals,
 )
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
-from tests.cpu.models.block_attention_residual_reference import eager_attention_residual
+from tests.cpu.models.block_attention_residual_reference import TORCH_LAUNCH_FORMS
 from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 DEV = "cuda"
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
-EPS = 1e-6
-OUTPUTS = ("out", "d_blocks", "d_partial")
-GRADIENTS = OUTPUTS[1:]
-# A kernel output or gradient holds under its dtype's floor or ``STOCK_ERROR_RATIO`` times what the fp32 matmul form
-# loses against fp64, whichever is larger; a wrongly computed one must miss that bound by ``CONTROL_MARGIN``.
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3, torch.float16: 5e-4}
-STOCK_ERROR_RATIO = 1.5
-CONTROL_MARGIN = 10.0
-# (blocks, partial, query): the decoder's attention input, final residual and message read; its MLP input; an fp32
-# run; an fp16 run; fp32 query masters beside bf16 activations.
-DTYPE_COMBOS = (
-    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-    (torch.bfloat16, torch.float32, torch.bfloat16),
-    (torch.float32, torch.float32, torch.float32),
-    (torch.float16, torch.float16, torch.float16),
-    (torch.bfloat16, torch.bfloat16, torch.float32),
+# (blocks, partial): the decoder's attention input, final residual and message read; its MLP input; an fp32 run; an
+# fp16 run; fp32 blocks beside a bf16 partial block; and a pair whose promotion is neither's dtype.
+DTYPE_PAIRS = (
+    (torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, torch.float32),
+    (torch.float32, torch.float32),
+    (torch.float16, torch.float16),
+    (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.float16),
 )
-# Every power-of-two bound of the source count (the kernel's slots, 2 to 16), each with padded slots and filled.
-SOURCE_COUNTS = (1, 2, 3, 4, 5, 6, 8, 9, 10, MAX_SOURCES)
-QUERY_COUNTS = (1, 2, 3, MAX_QUERIES)
-# Widths on and off a multiple of 16 (the kernel specializes the width), under one pass and Inkling 2's two.
-WIDTHS = (64, 72, 1000, 2304, 4608)
-ROWS = ((1, 1), (2, 1), (1, 2), (3, 7), (5, 37), (7, 129), (2, 1000), (1, 8192))
-# Elements of the widest stacked input one case takes, which keeps the fp64 reference's graph to a few GiB.
-REFERENCE_BUDGET = 2**26
-LENGTHS = (1, 2, 3, 7, 31, 37, 127, 128, 129, 1000, 1024, 1025, 8192)
-BATCHES = (1, 2, 3, 5, 7, 16)
-GRID_WIDTH, GRID_SOURCES = 256, 5
-# Inkling-2-Small's final residual over 8,192 tokens: the widest call, where the matmul form peaks highest.
-PEAK_WIDTH, PEAK_SOURCES, PEAK_ROWS = 4608, 9, (1, 8192)
-MINI_WIDTH, MINI_ROWS, MINI_SOURCES = 2304, (16, 1024), 5
+MINI_DTYPE_PAIRS = DTYPE_PAIRS[:2]
+SOURCE_COUNTS = (1, 2, 3, 5, 9, 17)
+# Widths on and off the kernels' column block (256) and a multiple of 16; the tiny models', Mini's and Small's.
+WIDTHS = (64, 72, 128, 1000, 1001, 2304, 4608)
+LEADS = ((1, 1), (2, 1), (3, 7), (5, 37), (2, 1000), (1, 4096))
+# One token's lead, where a cast copy keeps the stack's strides on its size-1 dimensions.
+ONE_TOKEN = (1, 1)
+NEEDS = ((True, True), (True, False), (False, True))
+# A factor's scales in the adversarial cases: zeros of either sign, products that underflow or land among the
+# subnormals, and large values; ``PREMISE_LARGE`` keeps a product of two finite, ``LAUNCH_LARGE`` one of three.
+PREMISE_LARGE, LAUNCH_LARGE = 1e18, 1e10
+MINI_WIDTH, MINI_ROWS = 2304, (16, 1024)
+# Token counts of the premise and of one source's check: the scoring points' (1,024 to 16,384) and counts off them.
+PREMISE_TOKENS = (1, 2, 37, 1000, 1024, 2048, 3000, 4096, 8192, 16384)
+# (tokens, sources, width) of the premise: the tiny model's calls, a message-read width, and at Mini's width one source,
+# whose products stay in cuBLAS, and two to five, the counts Mini's calls read, at each of ``PREMISE_TOKENS``.
+PREMISE_SHAPES = (
+    (74, 3, 128),
+    (74, 5, 128),
+    (37, 4, 1000),
+    *((tokens, sources, MINI_WIDTH) for sources in range(1, 6) for tokens in PREMISE_TOKENS),
+)
+# The call whose operand one ulp off is the premise's control.
+PREMISE_NUDGED = (1024, 5, MINI_WIDTH)
+# Mini's looped decoder layers, 6 to 17, and one of them by its index in that span.
+MINI_LOOP_SPAN, MINI_LOOP_LAYER = (6, 18), 2
 WARM_REPS, TIMED_REPS = 5, 20
-SWEEP_TILES = (2048, 4096, 8192)
-SWEEP_WARPS = (1, 2, 4, 8)
-_KERNEL_FUNCTIONS = (kernels._block_attention_residual_bwd_kernel,)
+SWEEP_BLOCK_ROWS = (4, 8, 16)
+SWEEP_WARPS = (2, 4, 8)
+_KERNEL_FUNCTIONS = (kernels._norm_products_kernel, kernels._source_gradients_kernel)
 
 
 class MiniCall(NamedTuple):
@@ -102,348 +114,289 @@ MINI_CALLS = (
     MiniCall("final_input", 5, 1, torch.bfloat16, 1, 1),
     MiniCall("message_input", 2, 4, torch.bfloat16, 1, 24, sliced=True),
 )
-# (label, sources, queries, width, sliced): Mini's widest decoder calls, its message read and Small's final residual
-# with three queries.
-SWEEP_CALLS = (
-    ("mini n=5 q=1", 5, 1, MINI_WIDTH, False),
-    ("mini n=5 q=3", 5, 3, MINI_WIDTH, False),
-    ("mini message n=2 q=4", 2, 4, MINI_WIDTH, True),
-    ("small n=9 q=3", 9, 3, PEAK_WIDTH, False),
-)
+# Mini's widest lone-query call and its widest call of three queries.
+SWEEP_CALLS = (MINI_CALLS[3], MINI_CALLS[7])
 
 
 def knob(value: str):
     return mock.patch.dict(os.environ, {KNOB: value})
 
 
-def kernel_form(blocks, partial, query):
-    """The family's kernel path on a frozen residual holding ``query``, with upstream's norm at ``EPS``."""
-    residual = SimpleNamespace(norm=Inkling2LoopUnweightedRMSNorm(EPS), query=query)
-    return attend_with_kernel_backward(residual, blocks, partial)
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s bit patterns, under which a -0 and a +0 differ, as ``torch.equal`` does not tell them."""
+    return t.view({4: torch.int32, 2: torch.int16}[t.element_size()])
 
 
-def matmul_form(blocks, partial, query):
-    return eager_attention_residual(blocks, partial, query, EPS)
-
-
-def reference_form(blocks, partial, query):
-    return eager_attention_residual(blocks, partial, query, EPS, torch.float64)
-
-
-def _case(rows, sources: int, queries: int, width: int, dtypes, seed: int = 0):
-    """Blocks, partial block, query and cotangent of one call: each source at its own scale so the norms differ, the
-    first token's first source all zero as a padded position's, unit queries so the softmax is far from uniform."""
-    block_dtype, partial_dtype, query_dtype = dtypes
-    generator = torch.Generator(device=DEV).manual_seed(seed)
-    scales = torch.rand(sources, 1, generator=generator, device=DEV) * 4 + 0.1
-    states = torch.randn(*rows, sources, width, generator=generator, device=DEV) * scales
-    states.view(-1, sources, width)[0, 0] = 0
-    query = torch.randn(queries, width, generator=generator, device=DEV)
-    cotangent = torch.randn(*rows, queries, width, generator=generator, device=DEV)
-    blocks = states[..., :-1, :].to(block_dtype).contiguous()
-    partial = states[..., -1, :].to(partial_dtype).contiguous()
-    return blocks, partial, query.to(query_dtype), cotangent
-
-
-def _vjp(form, blocks, partial, query, cotangent):
-    """``form``'s output and the gradients of the blocks and partial block for ``cotangent``, on fresh leaves."""
-    blocks, partial = (t.detach().clone().requires_grad_() for t in (blocks, partial))
-    out = form(blocks, partial, query)
-    return (out.detach(), *torch.autograd.grad(out, (blocks, partial), cotangent.to(out.dtype)))
-
-
-def _worst_element(got: torch.Tensor, want: torch.Tensor) -> str:
-    diff = (got.double() - want.double()).abs()
-    index = tuple(int(i) for i in torch.unravel_index(diff.argmax(), diff.shape))
-    return f"worst at {index}: {got[index].item():.6g} vs {want[index].item():.6g}"
-
-
-def _bitwise_report(got: torch.Tensor, want: torch.Tensor) -> str:
-    """Empty when the two are bitwise equal; else the share of elements that differ and the first one."""
-    if got.shape == want.shape and torch.equal(got, want):
+def _bit_report(got: torch.Tensor, want: torch.Tensor) -> str:
+    """Empty when the two hold the same bits; else the share of elements that differ and the first one."""
+    if got.dtype != want.dtype or got.shape != want.shape:
+        return f"{got.dtype} {tuple(got.shape)} where {want.dtype} {tuple(want.shape)}"
+    differ = (_bits(got) != _bits(want)).reshape(-1)
+    if not differ.any():
         return ""
-    if got.shape != want.shape:
-        return f"shapes {tuple(got.shape)} and {tuple(want.shape)}"
-    got, want = got.reshape(-1), want.reshape(-1)
-    differ = got != want
     first = int(differ.nonzero()[0])
     return (
         f"{differ.double().mean().item():.2e} of elements differ, first at flat {first}: "
-        f"{got[first].item():.8g} vs {want[first].item():.8g}"
+        f"{got.reshape(-1)[first].item()!r} vs {want.reshape(-1)[first].item()!r}"
     )
 
 
-def _assert_bitwise(label: str, got, want, names=OUTPUTS) -> None:
-    reports = {name: _bitwise_report(g, w) for name, g, w in zip(names, got, want, strict=True)}
-    failed = {name: report for name, report in reports.items() if report}
-    assert not failed, f"{label}: " + "; ".join(f"{name}: {report}" for name, report in failed.items())
+def _scatter_scales(t: torch.Tensor, large: float, generator: torch.Generator) -> torch.Tensor:
+    """``t`` with each element times one of 0, -0, 1e-22, 1e-19, ``large`` or 1."""
+    scales = torch.tensor([0.0, -0.0, 1e-22, 1e-19, large, 1.0], device=DEV)
+    return t * scales[torch.randint(0, len(scales), t.shape, generator=generator, device=DEV)]
 
 
-def _whole(form):
-    return form
+def _training_factors(tokens: int, n_sources: int, width: int, seed: int) -> OuterProductFactors:
+    """A lone query's backward factors as training meets them: softmax weights over logit gaps up to 110, some
+    underflowing to zero, an output gradient with every tenth token's row zero, the logits' gradient through the
+    softmax backward and a unit query."""
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    weights = (torch.rand(tokens, n_sources, 1, generator=generator, device=DEV) * 110).softmax(dim=-2)
+    rows = torch.randn(tokens, 1, width, generator=generator, device=DEV)
+    rows[::10] = 0
+    grad_weights = torch.randn(tokens, n_sources, 1, generator=generator, device=DEV)
+    logit_grads = torch._softmax_backward_data(grad_weights, weights, -2, torch.float32) * width**-0.5
+    query = torch.randn(1, width, generator=generator, device=DEV)
+    return OuterProductFactors(weights, rows, logit_grads, query)
 
 
-def _bounded_errors(case, wrap=_whole, form=kernel_form):
-    """``(name, error, bound, got, want)`` per output with a nonzero fp64 reference, ``form`` run through ``wrap``."""
-    reference = _vjp(wrap(reference_form), *(t.double() for t in case))
-    stock = _vjp(wrap(matmul_form), *case)
-    fused = _vjp(wrap(form), *case)
-    dtypes = (torch.float32, case[0].dtype, case[1].dtype)
-    return [
-        (name, fro_rel_err(got, want), max(FLOORS[dtype], STOCK_ERROR_RATIO * fro_rel_err(base, want)), got, want)
-        for name, got, base, want, dtype in zip(OUTPUTS, fused, stock, reference, dtypes, strict=True)
-        if want.norm() > 0
-    ]
+def _adversarial(factors: OuterProductFactors, seed: int) -> OuterProductFactors:
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    return OuterProductFactors(*(_scatter_scales(t, PREMISE_LARGE, generator) for t in factors))
 
 
-def _miss_report(name: str, got: torch.Tensor, want: torch.Tensor, columns: int) -> str:
-    """Where a miss sits: its worst element, its error per source lane (``d_blocks``) or query (``out``), and its
-    passes of ``columns`` columns with the least and the most error; a zero slice of the reference scores zero."""
-
-    def error(index) -> float:
-        return fro_rel_err(got[index], want[index]) if want[index].norm() > 0 else 0.0
-
-    where = [_worst_element(got, want)]
-    if name != "d_partial":
-        rows = " ".join(f"{error((..., row, slice(None))):.1e}" for row in range(got.shape[-2]))
-        where.append(f"by {'lane' if name == 'd_blocks' else 'query'} {rows}")
-    passes = [error((..., slice(start, start + columns))) for start in range(0, got.shape[-1], columns)]
-    best, worst = min(range(len(passes)), key=passes.__getitem__), max(range(len(passes)), key=passes.__getitem__)
-    where.append(f"pass {best + 1} of {len(passes)} {passes[best]:.1e}, pass {worst + 1} {passes[worst]:.1e}")
-    return "; ".join(where)
-
-
-def _case_misses(case, label: str, wrap=_whole) -> list[str]:
-    """One line per output of ``case`` past its bound, with where its error sits."""
-    blocks, partial, query, _ = case
-    columns = kernels._launch(blocks.shape[-2] + 1, query.shape[0], partial.shape[-1])["COLUMNS"]
-    return [
-        f"{label}: {name} {error:.2e} > {bound:.2e}, {_miss_report(name, got, want, columns)}"
-        for name, error, bound, got, want in _bounded_errors(case, wrap)
-        if not error <= bound
-    ]
-
-
-def _check_case(case, label: str, wrap=_whole) -> None:
-    misses = _case_misses(case, label, wrap)
-    assert not misses, "\n".join(misses)
-
-
-def _rows_within_budget(index: int, sources: int, width: int) -> tuple[int, int]:
-    """``ROWS[index]``, or the nearest earlier entry whose stacked input fits ``REFERENCE_BUDGET``."""
-    return next(rows for rows in reversed(ROWS[: index + 1]) if math.prod(rows) * sources * width <= REFERENCE_BUDGET)
-
-
-def test_kernels_match_fp64_no_worse_than_the_matmul_form():
-    """G1. Each source count meets every dtype combination and every query count, so each slot bound (2, 4, 8 and 16
-    slots, padded and filled) runs under each query count 1 to 4; widths and rows cycle beside them. Red when a
-    formula, a mask, a stride, the width's tail or a miscompiled reduction at one bound is wrong, which moves an error
-    by orders of magnitude. Every case runs before the verdict, so a red run lists each geometry that misses."""
-    misses, covered = [], set()
-    for d, dtypes in enumerate(DTYPE_COMBOS):
-        for s, sources in enumerate(SOURCE_COUNTS):
-            index = d * len(SOURCE_COUNTS) + s
-            queries, width = QUERY_COUNTS[(d + s) % len(QUERY_COUNTS)], WIDTHS[index % len(WIDTHS)]
-            rows = _rows_within_budget(index % len(ROWS), sources, width)
-            case = _case(rows, sources, queries, width, dtypes, seed=index)
-            misses += _case_misses(case, f"{dtypes} n={sources} q={queries} H={width} rows={rows}")
-            slots = kernels._launch(sources, queries, width)["N_PAD"]
-            covered.add((slots, sources == slots, queries))
-    bounds = {(2**k, filled, q) for k in range(1, 5) for filled in (False, True) for q in range(1, MAX_QUERIES + 1)}
-    assert bounds <= covered, f"the grid leaves out (slots, filled, queries) {sorted(bounds - covered)}"
-    assert not misses, "\n".join(misses)
-
-
-def test_small_final_residual_matches_fp64():
-    """G1 at Inkling-2-Small's final residual over 8,192 tokens, past the grid's budget: bf16 blocks beside an fp32
-    partial block, as the decoder hands them, with a bf16 and an fp32 query, one and three queries. The widest call,
-    sixteen source lanes over many passes of the width; red when a fault shows only at that scale."""
-    misses = []
-    for queries in (1, 3):
-        for dtypes in (DTYPE_COMBOS[1], (torch.bfloat16, torch.float32, torch.float32)):
-            case = _case(PEAK_ROWS, PEAK_SOURCES, queries, PEAK_WIDTH, dtypes)
-            misses += _case_misses(case, f"Small's final residual {dtypes} q={queries}")
-    assert not misses, "\n".join(misses)
-
-
-def test_every_length_and_batch_matches_fp64():
-    """G1, the row grid. Red when a token count or batch is mishandled (an index past the last token, a token read by
-    the wrong program), which no single shape shows."""
-    misses = []
-    for b, batch in enumerate(BATCHES):
-        for t, length in enumerate(LENGTHS):
-            queries, dtypes = QUERY_COUNTS[(b + t) % len(QUERY_COUNTS)], DTYPE_COMBOS[(b + t) % 2]
-            case = _case((batch, length), GRID_SOURCES, queries, GRID_WIDTH, dtypes, seed=b * len(LENGTHS) + t)
-            misses += _case_misses(case, f"B={batch} S={length} q={queries} {dtypes}")
-    assert not misses, "\n".join(misses)
-
-
-def _zero_query_backward(grad_out, blocks, partial, query, eps):
-    return block_attention_residual_backward(grad_out, blocks, partial, torch.zeros_like(query), eps)
-
-
-def _lost_gradients(grad_out, blocks, partial, query, eps):
-    return torch.zeros_like(blocks), torch.zeros_like(partial)
-
-
-def test_negative_controls_miss_the_bound():
-    """A backward that reads a zero query and one that loses its gradients must each miss the bound by
-    ``CONTROL_MARGIN``, or G1 could not see a wrong kernel."""
-    case = _case((3, 37), 5, 3, MINI_WIDTH, DTYPE_COMBOS[1])
-    correct = {name: (error, bound) for name, error, bound, *_ in _bounded_errors(case)}
-    assert all(error <= bound for error, bound in correct.values()), correct
-    for label, fault in (("a zero query", _zero_query_backward), ("lost gradients", _lost_gradients)):
-        with mock.patch.object(residual_family, "block_attention_residual_backward", fault):
-            wrong = {name: error for name, error, *_ in _bounded_errors(case)}
-        for name in GRADIENTS:
-            assert wrong[name] > CONTROL_MARGIN * correct[name][1], f"{label}: {name} scored {wrong[name]:.2e}"
-
-
-def _view_vjp(make, leaves, query, cotangent):
-    """The kernel path's output and the gradients of the views ``make(*leaves)`` hands it, the leaves fresh."""
-    leaves = [t.detach().clone().requires_grad_() for t in leaves]
-    blocks, partial = make(*leaves)
-    out = kernel_form(blocks, partial, query)
-    return (out.detach(), *torch.autograd.grad(out, (blocks, partial), cotangent))
-
-
-def _view_cases(width: int) -> dict:
-    """``name: (leaves, make, read in place)``: views of the layouts a call can hand the kernel, and whether its
-    backward reads the blocks in place (else it copies them first)."""
-    generator = torch.Generator(device=DEV).manual_seed(11)
-
-    def randn(*shape, dtype=torch.bfloat16):
-        return torch.randn(*shape, generator=generator, device=DEV).to(dtype)
-
-    stack, partial = randn(2, 37, 3, width), randn(2, 37, width)
-    slice_aligned = 2 * width * torch.bfloat16.itemsize % kernels._POINTER_ALIGNMENT == 0
+def _cublas_outer_products(factors: OuterProductFactors) -> dict[str, torch.Tensor]:
+    """The ``K = 1`` matmuls a lone query's backward hands cuBLAS, on operands in the layouts it builds: the output's
+    batched matmul (its gradient fresh or 4 bytes off an aligned buffer) and the logits' matmul."""
+    weights, rows, logit_grads, query = factors
+    tokens, n_sources = rows.shape[0], weights.shape[-2]
+    attending = weights.transpose(-1, -2).reshape(tokens, 1, n_sources).transpose(1, 2)
+    shifted = torch.empty(rows.numel() + 1, device=DEV)[1:].view(rows.shape).copy_(rows)
     return {
-        "message slice": ((stack, partial), lambda s, p: (s[..., 2:, :], p), slice_aligned),
-        "partial sliced from the stack": ((stack,), lambda s: (s[..., :2, :], s[..., 2, :]), True),
-        "transposed blocks": ((randn(2, 3, 37, width), partial), lambda t, p: (t.transpose(1, 2), p), False),
-        "every other batch row": ((randn(4, 37, 3, width), randn(4, 37, width)), lambda s, p: (s[::2], p[::2]), False),
-        "misaligned storage": (
-            (randn(2 * 37 * 2 * width + 1), partial),
-            lambda f, p: (f[1:].view(2, 37, 2, width), p),
-            False,
-        ),
-        "fp32 partial beside its pair": (
-            (randn(2, 37, 2, width), randn(2, 37, 2 * width, dtype=torch.float32)),
-            lambda s, w: (s, w[..., width:]),
-            True,
-        ),
+        "bmm": torch.bmm(attending, rows),
+        "bmm_offset": torch.bmm(attending, shifted),
+        "mm": torch.mm(logit_grads.reshape(tokens * n_sources, 1), query),
     }
 
 
-def test_views_and_copies_agree_bitwise():
-    """G2. Red when a stride, a token step or an offset is read wrong (the view's result moves off its copy's), or
-    when a view the kernel claims to read in place is copied, or one it cannot read is not."""
-    for width in (1000, 1001):  # The odd width puts the message slice off the pointer alignment.
-        for name, (leaves, make, in_place) in _view_cases(width).items():
-            blocks, partial = make(*leaves)
-            reads_in_place = kernels._token_rows(blocks, width)[0].data_ptr() == blocks.data_ptr()
-            assert reads_in_place == in_place, f"{name} H={width}: read in place {reads_in_place}, expected {in_place}"
-            query = torch.randn(4, width, device=DEV, dtype=torch.bfloat16)
-            cotangent = torch.randn(*partial.shape[:-1], 4, width, device=DEV)
-            viewed = _view_vjp(make, leaves, query, cotangent)
-            copied = _vjp(kernel_form, blocks.contiguous(), partial.contiguous(), query, cotangent)
-            _assert_bitwise(f"{name} H={width}", viewed, copied)
-    leaves, make, _ = _view_cases(1000)["message slice"]
-    stack = leaves[0].detach().clone().requires_grad_()
-    blocks, partial = make(stack, leaves[1])
-    query, cotangent = torch.randn(4, 1000, device=DEV), torch.randn(2, 37, 4, 1000, device=DEV)
-    (stack_grad,) = torch.autograd.grad(kernel_form(blocks, partial, query), stack, cotangent)
-    copied = _vjp(kernel_form, blocks.contiguous(), partial, query, cotangent)
-    assert not _bitwise_report(stack_grad[..., 2:, :], copied[1]), "the slice's gradient missed its rows of the stack"
-    assert not stack_grad[..., :2, :].any(), "the gradient reached rows of the stack the slice does not hold"
-    perturbed = blocks.detach().clone()
-    perturbed[1, 5, 0, 7] += 1
-    moved = _vjp(kernel_form, perturbed, partial, query, cotangent)
-    assert _bitwise_report(moved[1], copied[1]), "control: a changed input left the gradient bitwise equal"
+def _rounding_rules(factors: OuterProductFactors) -> dict[str, dict[str, torch.Tensor]]:
+    """Per matmul of ``_cublas_outer_products``, its products under each rule a ``K = 1`` kernel might round by:
+    once (``mul``), once with every zero then +0 (``mul_plus_zero``, the kernels' rule), or once with only an exact
+    zero +0 (``fma_plus_zero``, a fused multiply-add of +0). Two fp32 values multiply exactly in fp64."""
+    weights, rows, logit_grads, query = factors
+
+    def rules(a, b):
+        exact = a.double() * b.double()
+        rounded = exact.float()
+        return {
+            "mul": rounded,
+            "mul_plus_zero": torch.where(rounded == 0, 0.0, rounded),
+            "fma_plus_zero": torch.where(exact == 0, 0.0, rounded),
+        }
+
+    output = rules(weights, rows)
+    return {"bmm": output, "bmm_offset": output, "mm": rules(logit_grads.reshape(-1, 1), query)}
 
 
-def test_zero_states_stay_finite_and_match_fp64():
-    """G3. All-zero sources (each norm 1/sqrt(eps)): the output is zero, the gradients finite and within G1's bound.
-    Red when eps moves out of the square root's argument; the control drops eps and gets non-finite gradients."""
-    for dtypes in DTYPE_COMBOS[:3]:
-        blocks, partial, query, cotangent = _case((3, 37), 4, 3, 1000, dtypes)
-        blocks, partial = torch.zeros_like(blocks), torch.zeros_like(partial)
-        out, d_blocks, d_partial = _vjp(kernel_form, blocks, partial, query, cotangent)
-        assert not out.any(), f"{dtypes}: zero sources gave a nonzero output"
-        assert all(t.isfinite().all() for t in (d_blocks, d_partial)), f"{dtypes}: a non-finite gradient"
-        _check_case((blocks, partial, query, cotangent), f"zero states {dtypes}")
-        no_eps = block_attention_residual_backward(cotangent, blocks, partial, query, 0.0)
-        assert not all(t.isfinite().all() for t in no_eps), f"control {dtypes}: zero sources without eps stayed finite"
+def _nudged(factors: OuterProductFactors) -> OuterProductFactors:
+    """``factors`` with the output's gradient and the query one ulp up."""
+    weights, rows, logit_grads, query = factors
+    up = torch.tensor(math.inf, device=DEV)
+    return OuterProductFactors(weights, torch.nextafter(rows, up), logit_grads, torch.nextafter(query, up))
 
 
-def test_one_used_query_matches_fp64():
-    """G4. Only the first of three queries reaches the loss, as ``attention_input(...)[0]`` reads it, and a lone query
-    squeezed, as the patched forward returns it. Red when the backward mishandles the zero gradient of an unused
-    query or the squeezed one."""
-
-    def first(form):
-        return lambda blocks, partial, query: form(blocks, partial, query).unbind(-2)[0]
-
-    def squeezed(form):
-        return lambda blocks, partial, query: form(blocks, partial, query).squeeze(-2)
-
-    blocks, partial, query, cotangent = _case((3, 37), 5, 3, 1000, DTYPE_COMBOS[0])
-    _check_case((blocks, partial, query, cotangent[..., 0, :]), "first of three queries", wrap=first)
-    blocks, partial, query, cotangent = _case((3, 37), 5, 1, 1000, DTYPE_COMBOS[1])
-    _check_case((blocks, partial, query, cotangent[..., 0, :]), "one squeezed query", wrap=squeezed)
+def _formed_on_hopper(n_sources: int) -> bool:
+    """Whether the kernels form the outer products of a lone query's call over ``n_sources`` on Hopper."""
+    with mock.patch.object(residual_family, "is_hopper_gpu", return_value=True):
+        return residual_family._forms_outer_products(1, n_sources)
 
 
-def _saved_bytes_beyond_inputs(form, blocks, partial, query) -> int:
-    """Bytes of the storages ``form``'s graph keeps for its backward other than its inputs' storages, a view's base
-    among them."""
-    inputs = {t.untyped_storage().data_ptr() for t in (blocks, partial, query)}
-    saved: dict[int, int] = {}
+def test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do():
+    """P3, the premise of the Hopper rule: with fp32 matmuls at full precision, each ``K = 1`` matmul of a lone
+    query's backward whose outer products the kernels form (two sources or more) rounds every product once and makes
+    every zero +0, bit for bit, on training's factors and on adversarial ones, at the tiny model's shapes and at Mini's
+    width over two to five sources and ``PREMISE_TOKENS``. Asserted on Hopper, where the kernels form these products;
+    red there when a cuBLAS build rounds otherwise, and the outer products must then go back to cuBLAS. One source's
+    products stay in cuBLAS on every GPU, so the rule its matmuls follow is logged, not asserted, as is another GPU's.
+    The controls: across the adversarial cases the kernels form each other rule parts from theirs on each matmul, and
+    an operand one ulp off moves the bits. Every case runs before the verdict."""
+    misses, followed, parted, cases = [], {}, set(), {}
+    for index, shape in enumerate(PREMISE_SHAPES):
+        formed = _formed_on_hopper(shape[1])
+        scope = "formed in the kernels" if formed else "left to cuBLAS"
+        training = _training_factors(*shape, seed=index)
+        for kind, factors in (("training", training), ("adversarial", _adversarial(training, seed=100 + index))):
+            got, rules = _cublas_outer_products(factors), _rounding_rules(factors)
+            for name, products in got.items():
+                cases[(scope, name)] = cases.get((scope, name), 0) + 1
+                for rule, want in rules[name].items():
+                    if not _bit_report(products, want):
+                        followed.setdefault((scope, name, rule), []).append(f"{kind} {shape}")
+                    if formed and kind == "adversarial" and _bit_report(want, rules[name]["mul_plus_zero"]):
+                        parted.add((name, rule))
+                report = _bit_report(products, rules[name]["mul_plus_zero"])
+                if formed and report:
+                    misses.append(f"{name}, {kind} factors at (tokens, sources, width) {shape}: {report}")
+            del got, rules
+    training = _training_factors(*PREMISE_NUDGED, seed=len(PREMISE_SHAPES))
+    nudged = _cublas_outer_products(_nudged(training))
+    controls = [
+        f"control: no adversarial case formed in the kernels parts {rule} from mul_plus_zero on {name}"
+        for name in nudged
+        for rule in ("mul", "fma_plus_zero")
+        if (name, rule) not in parted
+    ] + [
+        f"control: {name} on an operand one ulp off keeps the bits"
+        for name, products in nudged.items()
+        if not _bit_report(products, _rounding_rules(training)[name]["mul_plus_zero"])
+    ]
+    for (scope, name, rule), shapes in sorted(followed.items()):
+        log(f"  {scope}: {name} follows {rule} on {len(shapes)} of {cases[(scope, name)]} cases")
+    if not is_hopper_gpu():
+        log(f"  not Hopper: the kernels leave these products to cuBLAS; {len(misses)} cases off mul_plus_zero")
+    failures = (misses if is_hopper_gpu() else []) + controls
+    assert not failures, (
+        "cuBLAS rounds a lone query's outer products apart from the kernels, or a control fails:\n"
+        + "\n".join(failures)
+    )
 
-    def pack(tensor):
-        storage = tensor.untyped_storage()
-        if storage.data_ptr() not in inputs:
-            saved[storage.data_ptr()] = storage.nbytes()
-        return tensor
 
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
-        form(blocks, partial, query)
-    return sum(saved.values())
+def _launch_inputs(lead, n_sources: int, width: int, *, outer: bool, adversarial: bool, seed: int):
+    """``(stacked, normed_grad, logits_term, rstd, square_grads)`` of one backward: the normalized sources' gradient
+    as a lone query's factors (``logits_term`` then ``None``) or as the output's term beside the logits' term."""
+    generator = torch.Generator(device=DEV).manual_seed(seed)
 
+    def draw(*shape):
+        values = torch.randn(*shape, generator=generator, device=DEV)
+        return _scatter_scales(values, LAUNCH_LARGE, generator) if adversarial else values
 
-def _peak_bytes(form, blocks, partial, query, cotangent) -> int:
-    """Peak allocation above the inputs over one forward and backward."""
-    blocks, partial = (t.detach().clone().requires_grad_() for t in (blocks, partial))
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
-    out = form(blocks, partial, query)
-    torch.autograd.grad(out, (blocks, partial), cotangent)
-    del out
-    torch.cuda.synchronize()
-    return torch.cuda.max_memory_allocated() - base
+    tokens = math.prod(lead)
+    stacked = draw(*lead, n_sources, width)
+    if outer:
+        weights = torch.randn(*lead, n_sources, 1, generator=generator, device=DEV).mul(30).softmax(dim=-2)
+        factors = (weights, draw(tokens, 1, width), draw(*lead, n_sources, 1), draw(1, width))
+        normed_grad, logits_term = OuterProductFactors(*factors), None
+    else:
+        normed_grad, logits_term = draw(*lead, n_sources, width), draw(*lead, n_sources, width)
+    rstd = torch.rand(*lead, n_sources, 1, generator=generator, device=DEV) * 1e3 + 1e-3
+    return stacked, normed_grad, logits_term, rstd, draw(*lead, n_sources, 1)
 
 
-def test_the_kernels_save_only_their_inputs_and_peak_lower(metrics: dict):
-    """G5. The forward keeps only its inputs for the backward, as the views it was handed: the message read's slice
-    keeps the previous pass's stack alive until this call's backward, and no new tensor. Red when the forward saves a
-    tensor of its own; the matmul form is the control that the count sees one. At Small's widest call the kernel path
-    peaks no higher than the matmul form. A view the kernel cannot read in place (G2's misaligned or strided ones) is
-    copied in the backward, never saved."""
-    blocks, partial, query, _ = _case((2, 37), 5, 3, 1000, DTYPE_COMBOS[1])
-    blocks.requires_grad_()
-    partial.requires_grad_()
-    saved = _saved_bytes_beyond_inputs(kernel_form, blocks, partial, query)
-    assert saved == 0, f"the kernel path saved {saved} bytes beyond its inputs"
-    assert _saved_bytes_beyond_inputs(matmul_form, blocks, partial, query) > 0, "control: the count saw nothing"
-    stack = torch.randn(2, 37, 3, 1000, device=DEV, dtype=torch.bfloat16, requires_grad=True)
-    sliced = _saved_bytes_beyond_inputs(kernel_form, stack[..., 2:, :], stack[..., 2, :], query)
-    assert sliced == 0, f"the message read's slice saved {sliced} bytes beyond its stack"
-    for queries in (1, 3):
-        case = _case(PEAK_ROWS, PEAK_SOURCES, queries, PEAK_WIDTH, DTYPE_COMBOS[1])
-        fused, stock = _peak_bytes(kernel_form, *case), _peak_bytes(matmul_form, *case)
-        metrics[f"peak_gib.q{queries}.kernel"], metrics[f"peak_gib.q{queries}.matmul"] = fused / 2**30, stock / 2**30
-        log(f"  peak above inputs, q={queries}: kernel {fused / 2**30:.3f} GiB, matmul {stock / 2**30:.3f} GiB")
-        assert fused <= stock, f"q={queries}: the kernel path peaks at {fused} bytes, the matmul form at {stock}"
+def _layouts(*tensors) -> tuple:
+    """Each tensor's dtype, shape, strides and offset (``None`` for a missing one) and which share a buffer."""
+    present = [t for t in tensors if t is not None]
+    storages = [t.untyped_storage().data_ptr() for t in present]
+    return (
+        tuple(None if t is None else (t.dtype, tuple(t.shape), t.stride(), t.storage_offset()) for t in tensors),
+        len(set(storages)) < len(storages),
+    )
+
+
+def _cloned(x):
+    return OuterProductFactors(*(t.clone() for t in x)) if isinstance(x, OuterProductFactors) else x.clone()
+
+
+def _launch_misses(label: str, inputs, dtypes, needs) -> list[str]:
+    """Each launch of the kernels on ``inputs`` against its torch form on copies: the products, the summed gradient a
+    materialized call leaves in place, and the sources' gradients with their layouts."""
+    stacked, normed_grad, logits_term, rstd, square_grads = inputs
+    runs = {}
+    for name, products_launch, gradients_launch in (
+        ("kernels", norm_gradient_products, source_gradients),
+        ("torch", TORCH_LAUNCH_FORMS["norm_gradient_products"], TORCH_LAUNCH_FORMS["source_gradients"]),
+    ):
+        grad = _cloned(normed_grad)
+        extra = () if logits_term is None else (logits_term.clone(),)
+        products = products_launch(stacked, grad, *extra)
+        dblocks, dpartial = gradients_launch(
+            stacked, grad, rstd, square_grads, block_dtype=dtypes[0], partial_dtype=dtypes[1],
+            need_blocks=needs[0], need_partial=needs[1],
+        )  # fmt: skip
+        summed = None if isinstance(grad, OuterProductFactors) else grad
+        runs[name] = (products, summed, dblocks, dpartial)
+    misses = [
+        f"{label}: {name} {report}"
+        for name, got, want in zip(("products", "summed gradient", "dblocks", "dpartial"), *runs.values(), strict=True)
+        if (got is None) != (want is None) or (got is not None and (report := _bit_report(got, want)))
+    ]
+    kernel_layouts, torch_layouts = _layouts(*runs["kernels"][2:]), _layouts(*runs["torch"][2:])
+    if kernel_layouts != torch_layouts:
+        misses.append(f"{label}: gradients laid out {kernel_layouts} where the torch form lays out {torch_layouts}")
+    return misses
+
+
+def test_each_launch_is_its_torch_form_bit_for_bit():
+    """Each kernel launch against its torch form, which the CPU tests prove composes to autograd's backward bit for
+    bit: every source count meets every dtype pair, need pattern and both forms of the normalized sources' gradient,
+    on widths, token counts and unit or adversarial values cycling beside them; then one token, where ``.to`` keeps a
+    cast copy in the stack's strides, for every dtype pair, need pattern and form. Red when a kernel rounds a step
+    apart (an FMA, another order, a cast), misreads a stride, a row or the width's tail, writes a cell it should not,
+    or hands a gradient on in another layout. Every case runs before the verdict."""
+    misses, index = [], 0
+    for n_sources in SOURCE_COUNTS:
+        for dtypes in DTYPE_PAIRS:
+            for needs in NEEDS:
+                for outer in (False, True):
+                    width, lead = WIDTHS[index % len(WIDTHS)], LEADS[index % len(LEADS)]
+                    if math.prod(lead) * n_sources * width > 2**26:
+                        lead = (1, 37)
+                    adversarial = index // 2 % 2 == 1
+                    inputs = _launch_inputs(lead, n_sources, width, outer=outer, adversarial=adversarial, seed=index)
+                    label = (
+                        f"n={n_sources} {dtypes} needs={needs} outer={outer} H={width} lead={lead} adv={adversarial}"
+                    )
+                    misses += _launch_misses(label, inputs, dtypes, needs)
+                    index += 1
+    for case, (dtypes, needs, outer) in enumerate(itertools.product(DTYPE_PAIRS, NEEDS, (False, True))):
+        width = WIDTHS[case % len(WIDTHS)]
+        inputs = _launch_inputs(ONE_TOKEN, 3, width, outer=outer, adversarial=False, seed=index + case)
+        misses += _launch_misses(
+            f"one token: n=3 {dtypes} needs={needs} outer={outer} H={width}", inputs, dtypes, needs
+        )
+    assert not misses, f"{len(misses)} misses:\n" + "\n".join(misses[:20])
+
+
+def test_a_cast_copy_in_contiguous_strides_is_caught():
+    """Control for the launch check: one token's cast copies re-laid in contiguous strides keep every value and are
+    red, where ``.to`` keeps the stack's strides on their size-1 dimensions."""
+    launch = source_gradients
+
+    def restrided(*args, **kwargs):
+        return tuple(
+            None if t is None else torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t)
+            for t in launch(*args, **kwargs)
+        )
+
+    dtypes, needs = (torch.bfloat16, torch.float16), (True, True)
+    inputs = _launch_inputs(ONE_TOKEN, 3, 72, outer=False, adversarial=False, seed=0)
+    assert not _launch_misses("kernels", inputs, dtypes, needs)
+    with mock.patch.dict(globals(), {"source_gradients": restrided}):
+        misses = _launch_misses("restrided", inputs, dtypes, needs)
+    assert len(misses) == 1 and "laid out" in misses[0], misses
+
+
+def test_misaligned_operands_are_copied_and_misaligned_outputs_refused():
+    """A read operand off the kernels' pointer alignment is copied, so its call is the aligned call's bit for bit, and
+    a written one raises rather than run a binary the warm-up did not compile. Red when the copy is skipped (the
+    misaligned pointer compiles anew or reads shifted cells) or a misaligned write runs."""
+    stacked, normed_grad, logits_term, rstd, square_grads = _launch_inputs(
+        (3, 37), 4, 1000, outer=False, adversarial=False, seed=7
+    )
+    shifted = torch.empty(stacked.numel() + 1, device=DEV)[1:].view(stacked.shape).copy_(stacked)
+    aligned = norm_gradient_products(stacked, normed_grad.clone(), logits_term.clone())
+    assert not _bit_report(norm_gradient_products(shifted, normed_grad.clone(), logits_term.clone()), aligned)
+    misaligned_grad = torch.empty(normed_grad.numel() + 1, device=DEV)[1:].view(normed_grad.shape)
+    try:
+        norm_gradient_products(stacked, misaligned_grad.copy_(normed_grad), logits_term.clone())
+    except ValueError as error:
+        assert "write in place only" in str(error)
+    else:
+        raise AssertionError("a misaligned in-place operand ran")
+    kwargs = {"block_dtype": torch.bfloat16, "partial_dtype": torch.float32, "need_blocks": True, "need_partial": True}
+    want = source_gradients(stacked, normed_grad, rstd, square_grads, **kwargs)
+    got = source_gradients(shifted, misaligned_grad.copy_(normed_grad), rstd, square_grads, **kwargs)
+    assert not any(_bit_report(g, w) for g, w in zip(got, want, strict=True)), "a copied operand moved the gradients"
 
 
 def _compiled_binaries() -> int:
@@ -456,39 +409,168 @@ def _clear_kernel_caches() -> None:
         fn.device_caches.clear()
 
 
+def _residual(queries, width: int) -> torch.nn.Module:
+    """A frozen bf16 Mini residual of ``width``: a decoder one of ``queries`` queries, or the message read."""
+    if queries == "message":
+        start, end = MINI_LOOP_SPAN
+        config = SimpleNamespace(
+            hidden_size=width, loop_layer_index_start=start, loop_layer_index_end=end, _attn_implementation="eager"
+        )
+        module = Inkling2LoopMessageAttentionResidual(config)
+    else:
+        config = SimpleNamespace(hidden_size=width, _attn_implementation="eager")
+        module = Inkling2LoopBlockAttentionResidual(config, num_queries=queries)
+    generator = torch.Generator().manual_seed(width)
+    torch.nn.init.normal_(module.query, generator=generator)
+    return module.to(DEV, torch.bfloat16).requires_grad_(False)
+
+
+class ResidualCall(NamedTuple):
+    """One call of a residual through its patched forward: the leaves the gradients reach, the forward's arguments
+    and the seed of the cotangents."""
+
+    leaves: tuple[torch.Tensor, ...]
+    arguments: tuple
+    seed: int
+
+
+def _residual_call(module, rows, sources: int, partial_dtype: torch.dtype, needs=(True, True), sliced: bool = False):
+    """A call of ``module`` on bf16 blocks, a sliced call's the last ``sources - 1`` of a three-source stack as the
+    message read's are, and a partial block in ``partial_dtype``, each leaf taking a gradient as ``needs`` says."""
+    message = isinstance(module, Inkling2LoopMessageAttentionResidual)
+    width = module.config.hidden_size
+    seed = sources * 10 + math.prod(rows)
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    stack_sources = 3 if sliced else sources - 1
+    stack = torch.randn(*rows, stack_sources, width, generator=generator, device=DEV).to(torch.bfloat16)
+    partial = torch.randn(*rows, width, generator=generator, device=DEV).to(partial_dtype)
+    stack.requires_grad_(needs[0])
+    partial.requires_grad_(needs[1])
+    blocks = stack[..., stack_sources - (sources - 1) :, :]
+    leaves = tuple(leaf for leaf in (stack, partial) if leaf.requires_grad)
+    return ResidualCall(leaves, (module, blocks, partial, *((MINI_LOOP_LAYER,) if message else ())), seed)
+
+
+def _forward(call: ResidualCall) -> tuple[torch.Tensor, ...]:
+    """The call's outputs through its patched forward at the knob's current value."""
+    if isinstance(call.arguments[0], Inkling2LoopMessageAttentionResidual):
+        return (_message_attention_residual_forward(*call.arguments),)
+    return tuple(_block_attention_residual_kernel_forward(*call.arguments))
+
+
+def _cotangents(call: ResidualCall, outputs) -> list[torch.Tensor]:
+    generator = torch.Generator(device=DEV).manual_seed(call.seed + 1)
+    return [torch.randn(output.shape, generator=generator, device=DEV) for output in outputs]
+
+
+def _run_call(call: ResidualCall) -> tuple[torch.Tensor, ...]:
+    """The call's outputs and its leaves' gradients."""
+    outputs = _forward(call)
+    return (*outputs, *torch.autograd.grad(outputs, call.leaves, _cotangents(call, outputs)))
+
+
+def _adversarial_call(call: ResidualCall) -> ResidualCall:
+    """``call`` with its leaves' values times zeros of either sign, tiny, large or unit scales, as the cotangents are."""
+    generator = torch.Generator(device=DEV).manual_seed(call.seed + 2)
+    with torch.no_grad():
+        for leaf in call.leaves:
+            leaf.copy_(_scatter_scales(leaf.float(), LAUNCH_LARGE, generator))
+    return call
+
+
+def _adversarial_run(call: ResidualCall) -> tuple[torch.Tensor, ...]:
+    """The call's outputs and its leaves' gradients under cotangents holding zeros of either sign, products that
+    underflow and subnormals."""
+    outputs = _forward(call)
+    generator = torch.Generator(device=DEV).manual_seed(call.seed + 1)
+    cotangents = [
+        _scatter_scales(torch.randn(output.shape, generator=generator, device=DEV), LAUNCH_LARGE, generator)
+        for output in outputs
+    ]
+    return (*outputs, *torch.autograd.grad(outputs, call.leaves, cotangents))
+
+
+def test_one_source_keeps_its_outer_products_in_cublas():
+    """A lone query's call over one source forms no outer product in the kernels on any GPU: cuBLAS forms both, and its
+    outputs and gradients are plain autograd's bit for bit on sources and output gradients holding zeros of either
+    sign, products that underflow and subnormals, at ``PREMISE_TOKENS``. Two sources, the control, form them in the
+    kernels on Hopper. Red when a one-source call's products reach the kernels. The log counts the calls on which the
+    kernels' rule would have moved a bit, the premise's reach on the gradients."""
+    module = _residual(1, MINI_WIDTH)
+    formed, misses, moved = {1: set(), 2: set()}, [], 0
+    for sources in formed:
+        for tokens in PREMISE_TOKENS:
+            call = _adversarial_call(_residual_call(module, (1, tokens), sources, torch.float32))
+            with knob("0"):
+                plain = _adversarial_run(call)
+            with (
+                knob("1"),
+                mock.patch.object(residual_family, "norm_gradient_products", wraps=norm_gradient_products) as launches,
+            ):
+                fused = _adversarial_run(call)
+            formed[sources] |= {isinstance(launch.args[1], OuterProductFactors) for launch in launches.call_args_list}
+            misses += [
+                f"{sources} sources, {tokens} tokens: {name} {report}"
+                for name, got, want in zip(
+                    ("output", "blocks' gradient", "partial's gradient"), fused, plain, strict=True
+                )
+                if (report := _bit_report(got, want))
+            ]
+            if sources == 1 and is_hopper_gpu():
+                with knob("1"), mock.patch.object(residual_family, "_forms_outer_products", return_value=True):
+                    kernels_rule = _adversarial_run(call)
+                moved += int(any(_bit_report(got, want) for got, want in zip(kernels_rule, plain, strict=True)))
+    if is_hopper_gpu():
+        log(f"  one source: the kernels' rule would move a bit on {moved} of {len(PREMISE_TOKENS)} token counts")
+    assert formed[1] == {False}, f"one source formed its outer products in the kernels: {formed[1]}"
+    assert formed[2] == {is_hopper_gpu()}, (
+        f"control: two sources formed their outer products in the kernels: {formed[2]}"
+    )
+    assert not misses, f"{len(misses)} differences from plain autograd:\n" + "\n".join(misses[:10])
+
+
 def test_no_compile_after_the_warm_up():
-    """G6. After the backward kernel's warm-up of Mini's width and queries over up to five sources, calls at token
-    counts 1 to 8,192, every source count within a bound (1 among them, a token with no finished block), a slice's
-    token step and a strided partial block compile nothing. Red when any of them is specialized."""
-    width, bounds = MINI_WIDTH, 3  # Five sources take the bounds 2, 4 and 8.
-    for dtypes in DTYPE_COMBOS[:2]:
-        _clear_kernel_caches()
-        for queries in QUERY_COUNTS:
-            warm_block_attention_residual_kernels(torch.device(DEV), *dtypes, width, queries, EPS, MINI_SOURCES)
-        warm = _compiled_binaries()
-        assert warm == bounds * len(QUERY_COUNTS), f"{dtypes}: the warm-up compiled {warm} binaries"
-        for queries in QUERY_COUNTS:
-            for sources in range(1, MINI_SOURCES + 1):
-                for rows in ((1, 1), (1, 2), (1, 37), (2, 4096)):
-                    _vjp(kernel_form, *_case(rows, sources, queries, width, dtypes))
-            stack = torch.randn(2, 37, 3, width, device=DEV).to(dtypes[0])
-            wide = torch.randn(2, 37, 2 * width, device=DEV).to(dtypes[1])
-            query = torch.randn(queries, width, device=DEV).to(dtypes[2])
-            cotangent = torch.randn(2, 37, queries, width, device=DEV)
-            _view_vjp(lambda s, w: (s[..., 1:, :], w[..., width:]), (stack, wide), query, cotangent)
-        compiled = _compiled_binaries() - warm
-        assert compiled == 0, f"{dtypes}: {compiled} binaries compiled after the warm-up"
+    """After the warm-up of Mini's width with and without the outer products for its two dtype pairs, calls of one to
+    six sources, one, three and four queries, at token counts 1 to 4,096, with every need pattern, a sliced stack and
+    either form of the outer products compile nothing. Red when a call is specialized on a count, a pointer or a
+    flag the warm-up does not fix."""
+    _clear_kernel_caches()
+    for outer in (False, True):
+        for block, partial in MINI_DTYPE_PAIRS:
+            warm_block_attention_residual_kernels(torch.device(DEV), MINI_WIDTH, outer, block, partial)
+    warm = _compiled_binaries()
+    assert warm == 2 + 2 * len(MINI_DTYPE_PAIRS), f"the warm-up compiled {warm} binaries"
+    with knob("1"):
+        for outer in (False, True):
+            forms = mock.patch.object(
+                residual_family, "_forms_outer_products", lambda queries, sources, o=outer: o and queries == 1
+            )
+            with forms:
+                for queries in (1, 3, "message"):
+                    module = _residual(queries, MINI_WIDTH)
+                    for sources in range(1, 7):
+                        for rows in ((1, 1), (1, 2), (1, 37), (2, 4096)):
+                            for _, partial_dtype in MINI_DTYPE_PAIRS:
+                                for needs in NEEDS:
+                                    _run_call(_residual_call(module, rows, sources, partial_dtype, needs))
+                    _run_call(_residual_call(module, (2, 37), 3, torch.bfloat16, sliced=True))
+    compiled = _compiled_binaries() - warm
+    assert compiled == 0, f"{compiled} binaries compiled after the warm-up"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
-    """G6's control: with no warm-up the first call compiles, so the count above would fail."""
+    """The control of the count above: with no warm-up the first call compiles."""
     _clear_kernel_caches()
-    _vjp(kernel_form, *_case((1, 37), 3, 1, MINI_WIDTH, DTYPE_COMBOS[0]))
+    with knob("1"):
+        _run_call(_residual_call(_residual(1, MINI_WIDTH), (1, 37), 3, torch.bfloat16))
     assert _compiled_binaries() > 0
 
 
-def _tiny_mini() -> torch.nn.Module:
-    """Tiny Inkling-2-Mini in bf16 on the GPU with nonzero queries, every one frozen."""
+def test_finalizing_mini_leaves_nothing_to_compile_in_a_step():
+    """End to end: finalizing tiny Inkling-2-Mini in bf16 with its queries frozen warms the kernels, and a step
+    compiles nothing more, its lone queries' outer products formed in the kernels on Hopper. Red when the family
+    warm-up misses a variant a step meets, or when no residual of the step runs its backward on the kernels, which
+    would make the count vacuous."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     excite_fused_paths(model)
@@ -496,13 +578,6 @@ def _tiny_mini() -> torch.nn.Module:
     for name, param in model.named_parameters():
         if name.endswith("query"):
             param.requires_grad_(False)
-    return model
-
-
-def test_finalizing_mini_leaves_nothing_to_compile_in_a_step():
-    """G6, end to end. Red when the family warm-up misses a variant a tiny Mini step meets (the step compiles), or
-    when no residual of the step runs its backward on the kernel, which would make the count vacuous."""
-    model = _tiny_mini()
     kernel_warmups.register_kernel_warmup(warm_attention_residuals)
     _clear_kernel_caches()
     with knob("1"):
@@ -510,39 +585,24 @@ def test_finalizing_mini_leaves_nothing_to_compile_in_a_step():
     warm = _compiled_binaries()
     assert warm > 0, "finalizing warmed no kernel"
     input_ids = torch.randint(0, model.config.vocab_size, (2, 37), device=DEV)
-    backward = block_attention_residual_backward
-    with knob("1"), mock.patch.object(residual_family, "block_attention_residual_backward", wraps=backward) as calls:
+    with (
+        knob("1"),
+        mock.patch.object(residual_family, "attention_residual_backward", wraps=attention_residual_backward) as calls,
+        mock.patch.object(residual_family, "norm_gradient_products", wraps=norm_gradient_products) as launches,
+    ):
         model(input_ids=input_ids, labels=input_ids, use_cache=False).loss.backward()
-    assert calls.call_count > 0, "no residual of the step ran its backward on the kernel"
+    assert calls.call_count > 0, "no residual of the step ran its backward on the kernels"
+    formed = sum(isinstance(call.args[1], OuterProductFactors) for call in launches.call_args_list)
+    assert (formed > 0) is is_hopper_gpu(), f"{formed} backwards formed their outer products in the kernels"
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled in the step"
-
-
-def test_a_token_reads_the_same_in_any_batch_and_repeats_bitwise():
-    """G7. A row alone and as the fourth of seven gets bitwise the same gradients from the kernel, and a repeat is
-    bitwise equal, so neither padding nor packing changes a token. Red when a program reads across tokens or reduces in
-    a varying order; the control changes one token and must move its gradient and only its. The forward is cuBLAS's
-    matmul form, whose kernel choice follows the token count, so its output is not compared across batches."""
-    blocks, partial, query, cotangent = _case((7, 129), 5, 3, MINI_WIDTH, DTYPE_COMBOS[1], seed=7)
-    batched = _vjp(kernel_form, blocks, partial, query, cotangent)[1:]
-    alone = _vjp(kernel_form, blocks[3:4], partial[3:4], query, cotangent[3:4])[1:]
-    _assert_bitwise("alone vs in a batch of seven", alone, tuple(t[3:4] for t in batched), GRADIENTS)
-    _assert_bitwise("repeat", _vjp(kernel_form, blocks, partial, query, cotangent)[1:], batched, GRADIENTS)
-    changed = blocks.clone()
-    changed[3, 5] *= 1.5
-    moved = _vjp(kernel_form, changed, partial, query, cotangent)[1]
-    assert _bitwise_report(moved[3, 5], batched[0][3, 5]), "control: the changed token's gradient did not move"
-    untouched = torch.ones(7, 129, dtype=torch.bool, device=DEV)
-    untouched[3, 5] = False
-    assert not _bitwise_report(moved[untouched], batched[0][untouched]), "control: another token's gradient moved"
 
 
 def test_the_predicate_admits_frozen_cuda_calls_only():
     """The family predicate on real CUDA tensors: Inkling-2-Mini's frozen bf16 residual takes the kernel backward, and
     autocast, a trained query or the knob off keep plain autograd. Red when a device or dtype check misreads a CUDA
     tensor."""
-    config = SimpleNamespace(hidden_size=1000, _attn_implementation="eager")
-    module = Inkling2LoopBlockAttentionResidual(config, num_queries=3).to(DEV, torch.bfloat16).requires_grad_(False)
-    blocks, partial, _, _ = _case((2, 37), 4, 3, 1000, DTYPE_COMBOS[1])
+    module = _residual(3, 1000)
+    _, blocks, partial = _residual_call(module, (2, 37), 4, torch.float32).arguments
     query = module.query.view(-1, 1000)
     with knob("1"):
         assert is_attention_residual_fusable(module, blocks, partial, query)
@@ -555,16 +615,17 @@ def test_the_predicate_admits_frozen_cuda_calls_only():
         assert not is_attention_residual_fusable(module, blocks, partial, query)
 
 
-def _timed_call(form, blocks, partial, query, cotangent) -> tuple[float, float]:
-    """Median forward and backward milliseconds of ``form`` over ``TIMED_REPS`` runs after ``WARM_REPS``, by CUDA
-    events, so a gap the host leaves between launches counts."""
+def _timed_call(call: ResidualCall) -> tuple[float, float]:
+    """Median forward and backward milliseconds of one call at the knob's current value over ``TIMED_REPS`` runs
+    after ``WARM_REPS``, by CUDA events, so a gap the host leaves between launches counts."""
+    cotangents = _cotangents(call, _forward(call))
     forward, backward = [], []
     for rep in range(WARM_REPS + TIMED_REPS):
         events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         events[0].record()
-        out = form(blocks, partial, query)
+        outputs = _forward(call)
         events[1].record()
-        torch.autograd.grad(out, (blocks, partial), cotangent)
+        torch.autograd.grad(outputs, call.leaves, cotangents)
         events[2].record()
         torch.cuda.synchronize()
         if rep >= WARM_REPS:
@@ -573,88 +634,82 @@ def _timed_call(form, blocks, partial, query, cotangent) -> tuple[float, float]:
     return statistics.median(forward), statistics.median(backward)
 
 
-def _timing_inputs(rows, sources: int, queries: int, width: int, partial_dtype: torch.dtype, sliced: bool):
-    """Leaves of one timed call; a sliced call's blocks are the last ``sources - 1`` of a three-source stack, as the
-    message read's are."""
-    generator = torch.Generator(device=DEV).manual_seed(sources * 10 + queries)
-    if sliced:
-        stack = torch.randn(*rows, 3, width, generator=generator, device=DEV).to(torch.bfloat16).requires_grad_()
-        blocks = stack[..., 4 - sources :, :]
-    else:
-        blocks = torch.randn(*rows, sources - 1, width, generator=generator, device=DEV)
-        blocks = blocks.to(torch.bfloat16).requires_grad_()
-    partial = torch.randn(*rows, width, generator=generator, device=DEV).to(partial_dtype).requires_grad_()
-    query = torch.randn(queries, width, generator=generator, device=DEV).to(torch.bfloat16)
-    return blocks, partial, query, torch.randn(*rows, queries, width, generator=generator, device=DEV)
-
-
-def _gradient_gap(inputs) -> float:
-    """Relative gap of the blocks' bf16 gradient, the kernel path against the matmul form."""
-    return fro_rel_err(_vjp(kernel_form, *inputs)[1], _vjp(matmul_form, *inputs)[1])
-
-
-def test_mini_call_sites_timed(metrics: dict):
-    """Milliseconds per call at each of Mini's call sites over 16,384 tokens, kernel against the matmul form, and the
-    per-step total weighted by forwards and count: the first reading of what fusion leaves. Its check is that the timed
-    calls agree; the timings are metrics, not bounds."""
-    totals = {"kernel": 0.0, "matmul": 0.0}
-    log(f"  {'site':<16} n q  partial   kernel fwd/bwd ms   matmul fwd/bwd ms   calls/step")
-    for call in MINI_CALLS:
-        inputs = _timing_inputs(MINI_ROWS, call.sources, call.queries, MINI_WIDTH, call.partial_dtype, call.sliced)
-        gap = _gradient_gap(inputs)
-        assert gap < FLOORS[torch.bfloat16], f"{call}: the timed kernel gradient is {gap:.2e} off the matmul form"
-        key = f"{call.site}.n{call.sources}.q{call.queries}"
-        for name, form in (("kernel", kernel_form), ("matmul", matmul_form)):
-            forward, backward = _timed_call(form, *inputs)
-            metrics[f"ms.{key}.{name}.fwd"], metrics[f"ms.{key}.{name}.bwd"] = forward, backward
-            totals[name] += call.count * (call.forwards * forward + backward)
-        partial_name = str(call.partial_dtype).removeprefix("torch.")
-        log(
-            f"  {call.site:<16} {call.sources} {call.queries}  {partial_name:<8}"
-            f"  {metrics[f'ms.{key}.kernel.fwd']:7.3f} / {metrics[f'ms.{key}.kernel.bwd']:7.3f}"
-            f"   {metrics[f'ms.{key}.matmul.fwd']:7.3f} / {metrics[f'ms.{key}.matmul.bwd']:7.3f}"
-            f"   {call.count} x {call.forwards} fwd"
-        )
-    metrics["ms_per_step.kernel"], metrics["ms_per_step.matmul"] = totals["kernel"], totals["matmul"]
-    metrics["retained"] = totals["kernel"] / totals["matmul"]
-    log(
-        f"  per step: kernel {totals['kernel']:.1f} ms, matmul {totals['matmul']:.1f} ms, "
-        f"retained {metrics['retained']:.3f}"
+def _mini_inputs(call: MiniCall):
+    return _residual_call(
+        _residual("message" if call.sliced else call.queries, MINI_WIDTH),
+        MINI_ROWS,
+        call.sources,
+        call.partial_dtype,
+        sliced=call.sliced,
     )
 
 
-def _spills() -> int:
-    """Most registers spilled by a binary compiled so far."""
-    device = torch.cuda.current_device()
-    return max(kernel.n_spills for fn in _KERNEL_FUNCTIONS for kernel in fn.device_caches[device][0].values())
+def _agrees(call: ResidualCall) -> bool:
+    """Whether the kernel path's outputs and gradients are plain autograd's bit for bit on ``call``."""
+    with knob("0"):
+        plain = _run_call(call)
+    with knob("1"):
+        fused = _run_call(call)
+    return not any(_bit_report(f, p) for f, p in zip(fused, plain, strict=True))
+
+
+def test_mini_call_sites_timed(metrics: dict):
+    """Milliseconds per call at each of Mini's call sites over 16,384 tokens, kernel path against plain autograd and,
+    on Hopper, a lone query's outer products left to cuBLAS, and the per-step totals weighted by forwards and count.
+    Its check is that each timed call's gradients are autograd's bit for bit; the timings are metrics, not bounds."""
+    variants = {"kernel": ("1", contextlib.nullcontext), "plain": ("0", contextlib.nullcontext)}
+    if is_hopper_gpu():
+        cublas = functools.partial(mock.patch.object, residual_family, "_forms_outer_products", return_value=False)
+        variants["kernel, cuBLAS outer products"] = ("1", cublas)
+    totals = dict.fromkeys(variants, 0.0)
+    log(f"  {'site':<16} n q  partial   " + "   ".join(f"{name} fwd/bwd ms" for name in variants))
+    for call in MINI_CALLS:
+        inputs = _mini_inputs(call)
+        assert _agrees(inputs), f"{call}: the timed kernel path's gradients are off autograd's"
+        key, cells = f"{call.site}.n{call.sources}.q{call.queries}", []
+        for name, (mode, forms) in variants.items():
+            with knob(mode), forms():
+                forward, backward = _timed_call(inputs)
+            metrics[f"ms.{key}.{name}.fwd"], metrics[f"ms.{key}.{name}.bwd"] = forward, backward
+            totals[name] += call.count * (call.forwards * forward + backward)
+            cells.append(f"{forward:7.3f} / {backward:7.3f}")
+        partial_name = str(call.partial_dtype).removeprefix("torch.")
+        log(f"  {call.site:<16} {call.sources} {call.queries}  {partial_name:<8}  " + "   ".join(cells))
+    for name, total in totals.items():
+        metrics[f"ms_per_step.{name}"] = total
+    metrics["retained"] = totals["kernel"] / totals["plain"]
+    log("  per step: " + ", ".join(f"{name} {total:.1f} ms" for name, total in totals.items()))
 
 
 def test_tile_and_warp_sweep(metrics: dict):
-    """Forward and backward milliseconds and register spills of the kernel path per tile and warp count, the inputs
-    to the choice of ``_TILE`` and ``_WARPS``. A configuration that fails to build is recorded, not raised; one that
-    builds must still agree with the matmul form."""
-    for label, sources, queries, width, sliced in SWEEP_CALLS:
-        inputs = _timing_inputs(MINI_ROWS, sources, queries, width, torch.bfloat16, sliced)
-        stock = _timed_call(matmul_form, *inputs)
-        log(f"  {label}: matmul {stock[0]:.3f} / {stock[1]:.3f} ms")
-        for tile in SWEEP_TILES:
+    """Backward milliseconds of the kernel path per row block and warp count at Mini's widest calls, the inputs to
+    the choice of ``_BLOCK_ROWS`` and ``_WARPS``. A configuration that fails to build is recorded, not raised; one that
+    builds must keep autograd's gradients bit for bit."""
+    for call in SWEEP_CALLS:
+        inputs = _mini_inputs(call)
+        with knob("0"):
+            plain = _timed_call(inputs)
+        label = f"{call.site} n={call.sources} q={call.queries}"
+        log(f"  {label}: plain autograd backward {plain[1]:.3f} ms")
+        for block_rows in SWEEP_BLOCK_ROWS:
             for warps in SWEEP_WARPS:
-                key = f"sweep.{label}.tile{tile}.warps{warps}"
+                key = f"sweep.{label}.rows{block_rows}.warps{warps}"
                 _clear_kernel_caches()
-                with mock.patch.object(kernels, "_TILE", tile), mock.patch.object(kernels, "_WARPS", warps):
+                with (
+                    mock.patch.object(kernels, "_BLOCK_ROWS", block_rows),
+                    mock.patch.object(kernels, "_WARPS", warps),
+                ):
                     try:
-                        gap = _gradient_gap(inputs)
-                        forward, backward = _timed_call(kernel_form, *inputs)
+                        agrees = _agrees(inputs)
+                        with knob("1"):
+                            backward = _timed_call(inputs)[1]
                     except OutOfResources as error:
                         metrics[f"{key}.error"] = str(error)
-                        log(f"    tile {tile:5d} warps {warps}: failed to build ({error})")
+                        log(f"    rows {block_rows:2d} warps {warps}: failed to build ({error})")
                         continue
-                assert gap < FLOORS[torch.bfloat16], f"{key}: the gradient is {gap:.2e} off the matmul form"
-                metrics[f"{key}.fwd"], metrics[f"{key}.bwd"], metrics[f"{key}.spills"] = forward, backward, _spills()
-                log(
-                    f"    tile {tile:5d} warps {warps}: {forward:.3f} / {backward:.3f} ms, "
-                    f"{metrics[f'{key}.spills']} spilled registers"
-                )
+                assert agrees, f"{key}: the gradients are off autograd's"
+                metrics[f"{key}.bwd"] = backward
+                log(f"    rows {block_rows:2d} warps {warps}: {backward:.3f} ms")
     _clear_kernel_caches()
 
 
@@ -663,6 +718,7 @@ def run(ctx) -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--part", choices=("checks", "timing"), default="checks")
     args = parser.parse_args()
+    # Full fp32, as model loading pins it for a run and the Hopper rule requires.
     torch.backends.cuda.matmul.allow_tf32 = False
     checks: dict[str, bool] = {}
     metrics: dict = {}
@@ -670,18 +726,14 @@ def run(ctx) -> dict:
         record_check(checks, "mini_call_sites_timed", lambda: test_mini_call_sites_timed(metrics))
         record_check(checks, "tile_and_warp_sweep", lambda: test_tile_and_warp_sweep(metrics))
         return {"checks": checks, "metrics": metrics}
-    record_check(checks, "g1_matches_fp64", test_kernels_match_fp64_no_worse_than_the_matmul_form)
-    record_check(checks, "g1_small_final_residual", test_small_final_residual_matches_fp64)
-    record_check(checks, "g1_lengths_and_batches", test_every_length_and_batch_matches_fp64)
-    record_check(checks, "g1_negative_controls", test_negative_controls_miss_the_bound)
-    record_check(checks, "g2_views_bitwise", test_views_and_copies_agree_bitwise)
-    record_check(checks, "g3_zero_states", test_zero_states_stay_finite_and_match_fp64)
-    record_check(checks, "g4_one_used_query", test_one_used_query_matches_fp64)
-    record_check(checks, "g5_saved_and_peak", lambda: test_the_kernels_save_only_their_inputs_and_peak_lower(metrics))
-    record_check(checks, "g6_no_compile_after_warm_up", test_no_compile_after_the_warm_up)
-    record_check(checks, "g6_removed_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
-    record_check(checks, "g6_finalizing_mini_warms", test_finalizing_mini_leaves_nothing_to_compile_in_a_step)
-    record_check(checks, "g7_batch_invariant", test_a_token_reads_the_same_in_any_batch_and_repeats_bitwise)
+    record_check(checks, "p3_cublas_outer_products", test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do)
+    record_check(checks, "one_source_in_cublas", test_one_source_keeps_its_outer_products_in_cublas)
+    record_check(checks, "launches_are_torch_forms", test_each_launch_is_its_torch_form_bit_for_bit)
+    record_check(checks, "restrided_cast_copy_caught", test_a_cast_copy_in_contiguous_strides_is_caught)
+    record_check(checks, "misaligned_operands", test_misaligned_operands_are_copied_and_misaligned_outputs_refused)
+    record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
+    record_check(checks, "removed_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
+    record_check(checks, "finalizing_mini_warms", test_finalizing_mini_leaves_nothing_to_compile_in_a_step)
     record_check(checks, "predicate_on_cuda", test_the_predicate_admits_frozen_cuda_calls_only)
     return {"checks": checks, "metrics": metrics}
 

@@ -1,9 +1,10 @@
 """References of the block attention residual: the eager form Inkling 2's patched residual runs, at fp32 (the matmul
-form whose backward the kernel replaces) or fp64 (the oracle), and the closed form the backward kernel of
-``halo/kernels/block_attention_residual.py`` computes, with its backward written out for ``gradcheck``."""
+form) or fp64 (the oracle), and each launch of ``halo/kernels/block_attention_residual.py`` as torch ops, which the CPU
+tests run in its place and the GPU test holds it to bit for bit."""
 
 import torch
-from torch.autograd.function import once_differentiable
+
+from halo.kernels.block_attention_residual import OuterProductFactors
 
 
 def eager_attention_residual(
@@ -17,54 +18,43 @@ def eager_attention_residual(
     return weights.transpose(-1, -2) @ normed
 
 
-def _weights(sources: torch.Tensor, query: torch.Tensor, eps: float):
-    """Per token: ``rstd`` ``[..., n]``, ``dots = x @ query.T`` and the softmax across the sources, ``[..., n, q]``."""
-    rstd = torch.rsqrt(sources.square().mean(-1) + eps)
-    dots = sources @ query.T
-    scale = sources.shape[-1] ** -0.5
-    return rstd, dots, (dots * (scale * rstd).unsqueeze(-1)).softmax(dim=-2)
+def outer_normed_gradient(factors: OuterProductFactors, shape: torch.Size) -> torch.Tensor:
+    """A lone query's normalized-source gradient at ``[..., n, H]`` ``shape`` from its factors: each outer product
+    rounded once with any zero made +0, the rounding of cuBLAS's K=1 kernels on Hopper, then their sum."""
+    weights, grad_rows, logit_grads, query = factors
+    n_sources, width = shape[-2:]
+    tokens = grad_rows.numel() // width
+    from_output = weights.reshape(tokens, n_sources, 1) * grad_rows.reshape(tokens, 1, width) + 0.0
+    from_logits = logit_grads.reshape(tokens, n_sources, 1) * query.reshape(1, 1, width) + 0.0
+    return (from_output + from_logits).view(shape)
 
 
-class ClosedFormAttentionResidual(torch.autograd.Function):
-    """The closed form in fp64: ``out_k = sum_j w_jk r_j x_j`` with ``w = softmax_j(r_j x_j . q_k / sqrt(H))``, its
-    backward written out as the kernel computes it, no autograd inside."""
-
-    @staticmethod
-    def forward(ctx, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float) -> torch.Tensor:
-        sources = torch.cat([blocks.double(), partial.double().unsqueeze(-2)], dim=-2)
-        query64 = query.double()
-        rstd, _, weights = _weights(sources, query64, eps)
-        ctx.save_for_backward(sources, query64)
-        ctx.eps = eps
-        ctx.dtypes = (blocks.dtype, partial.dtype, query.dtype)
-        return (weights * rstd.unsqueeze(-1)).transpose(-1, -2) @ sources
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        sources, query = ctx.saved_tensors
-        block_dtype, partial_dtype, query_dtype = ctx.dtypes
-        width = sources.shape[-1]
-        scale = width**-0.5
-        grad = grad_out.double()
-        rstd, dots, weights = _weights(sources, query, ctx.eps)
-        grad_dots = sources @ grad.transpose(-1, -2)
-        weight_grads = rstd.unsqueeze(-1) * grad_dots
-        logit_grads = weights * (weight_grads - (weights * weight_grads).sum(-2, keepdim=True))
-        norm_term = rstd**3 / width * ((weights * grad_dots).sum(-1) + scale * (logit_grads * dots).sum(-1))
-        query_mix = logit_grads * (scale * rstd).unsqueeze(-1)
-        dsources = (weights * rstd.unsqueeze(-1)) @ grad + query_mix @ query - norm_term.unsqueeze(-1) * sources
-        dquery = (query_mix.transpose(-1, -2) @ sources).reshape(-1, *query.shape).sum(0)
-        return (
-            dsources[..., :-1, :].to(block_dtype),
-            dsources[..., -1, :].to(partial_dtype),
-            dquery.to(query_dtype),
-            None,
-        )
+def torch_norm_gradient_products(stacked, normed_grad, logits_term=None):
+    """``norm_gradient_products`` as torch ops, overwriting what it overwrites: the output's term with the sum and the
+    logits' term with the products."""
+    if isinstance(normed_grad, OuterProductFactors):
+        return outer_normed_gradient(normed_grad, stacked.shape) * stacked
+    normed_grad = normed_grad.view(stacked.shape).add_(logits_term.view(stacked.shape))
+    return torch.mul(normed_grad, stacked, out=logits_term.view(stacked.shape))
 
 
-def closed_form_attention_residual(
-    blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float
-) -> torch.Tensor:
-    """``[..., q, H]`` fp64 for ``[..., m, H]`` ``blocks``, ``[..., H]`` ``partial`` and a ``[q, H]`` ``query``."""
-    return ClosedFormAttentionResidual.apply(blocks, partial, query, eps)
+def torch_source_gradients(
+    stacked, normed_grad, rstd, square_grads, *, block_dtype, partial_dtype, need_blocks, need_partial
+):
+    """``source_gradients`` as torch ops in autograd's order: the product's gradient plus the square's, the cast of
+    the cat's ``.float()`` undone, and cat's backward narrowing, a source of another dtype taking a cast copy."""
+    if isinstance(normed_grad, OuterProductFactors):
+        normed_grad = outer_normed_gradient(normed_grad, stacked.shape)
+    grad = normed_grad.view(stacked.shape) * rstd + square_grads * (stacked * 2.0)
+    grad = grad.to(torch.promote_types(block_dtype, partial_dtype))
+    n_sources = stacked.shape[-2]
+    dblocks = grad.narrow(-2, 0, n_sources - 1).to(block_dtype) if need_blocks else None
+    dpartial = grad.narrow(-2, n_sources - 1, 1).squeeze(-2).to(partial_dtype) if need_partial else None
+    return dblocks, dpartial
+
+
+# Each launch function of ``halo.kernels.block_attention_residual`` the family module calls, and its torch form.
+TORCH_LAUNCH_FORMS = {
+    "norm_gradient_products": torch_norm_gradient_products,
+    "source_gradients": torch_source_gradients,
+}

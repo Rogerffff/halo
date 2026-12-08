@@ -136,7 +136,7 @@ changes.
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/models/families/inkling2.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/softcapped_glu.py`, `halo/models/families/inkling2_softcapped_glu.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
-| `halo/kernels/rounded_arithmetic.py` | `agent-docs/models/inkling2.md` |
+| `halo/kernels/rounded_arithmetic.py`, `halo/kernels/unweighted_rms_norm.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/block_attention_residual.py`, `halo/models/families/inkling2_block_residual.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/tanh_gated_mix.py`, `halo/models/families/inkling2_message_gate.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/head_vector_norm.py`, `halo/models/families/inkling2_head_norm.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
