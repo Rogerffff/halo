@@ -2,10 +2,14 @@
 """Inkling 2's short convolution patches on CPU: which static convolution calls take the causal depthwise convolution
 kernel and which run upstream's forward (silently when expected, once on rank 0 when not, alike in either grad mode),
 the knob, the packed-row path the kernel never takes, the warm-up and its status line, and what the kernel refuses.
-The kernel itself runs in ``tests/gpu/kernels/test_causal_depthwise_conv.py``."""
+Upstream's ``causal_conv1d_fn`` captures a stand-in causal-conv1d, as on a host with the package; the kernel itself
+runs in ``tests/gpu/kernels/test_causal_depthwise_conv.py``."""
 
+import functools
 import logging
 import math
+import sys
+import types
 from contextlib import contextmanager
 
 import pytest
@@ -14,8 +18,10 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch import nn
+from transformers.integrations import hub_kernels
 
 from halo.kernels import causal_depthwise_conv as kernels
+from halo.kernels import hub_kernel_dispatch
 from halo.kernels.rounded_arithmetic import fp32_reciprocal
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_short_convolution as family
@@ -38,6 +44,15 @@ FAMILIES = (
 )
 CUDA0 = torch.device("cuda", 0)
 BF16, FP32 = torch.bfloat16, torch.float32
+
+
+def _package_kernel(x, weight, bias=None, seq_idx=None, activation=None):
+    raise AssertionError("a CPU call reached the stand-in for causal-conv1d's CUDA kernel")
+
+
+# causal-conv1d as upstream's capture finds it at decoration; the device dispatch keeps CPU calls off its kernel.
+CAUSAL_CONV1D = types.ModuleType("causal_conv1d")
+CAUSAL_CONV1D.causal_conv1d_fn = _package_kernel
 
 
 class _ShardedWeight(nn.Parameter):
@@ -68,12 +83,26 @@ class _PrefillCache:
         return hidden_states
 
 
+def _capture(monkeypatch, modeling, package) -> None:
+    """Decorate ``modeling``'s ``causal_conv1d_fn`` again through the factory, as its import does, with ``package``
+    standing for causal-conv1d (``None``: not installed)."""
+    with monkeypatch.context() as during_import:
+        during_import.setitem(sys.modules, "causal_conv1d", package)
+        capture = hub_kernels.use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")(
+            modeling.causal_conv1d_fn.__wrapped__
+        )
+    monkeypatch.setattr(modeling, "causal_conv1d_fn", capture)
+
+
 @pytest.fixture(autouse=True)
 def _patched(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
     monkeypatch.setattr(family, "_warned_fallbacks", set())
+    monkeypatch.setattr(hub_kernel_dispatch, "_package_kernel_functions", set())
     monkeypatch.setenv(KNOB, "1")
     apply_inkling2_patches()
+    for modeling in (inkling2_modeling, inkling2_loop_modeling):
+        _capture(monkeypatch, modeling, CAUSAL_CONV1D)
 
 
 @pytest.fixture
@@ -268,6 +297,48 @@ def test_unexpected_fallbacks_run_upstream_and_warn_once(kernel_calls, caplog, b
     _assert_upstream_result(out, module, upstream, *args, **kwargs)
     warnings = _warnings(caplog)
     assert len(warnings) == 1 and reason in warnings[0], warnings
+
+
+def _package_missing(monkeypatch, modeling):
+    _capture(monkeypatch, modeling, None)
+
+
+def _wrapped_capture(monkeypatch, modeling):
+    capture = modeling.causal_conv1d_fn
+    monkeypatch.setattr(modeling, "causal_conv1d_fn", functools.wraps(capture)(lambda *a, **k: capture(*a, **k)))
+
+
+def _exporting(monkeypatch, modeling):
+    monkeypatch.setattr(hub_kernels, "is_torchdynamo_exporting", lambda: True)
+
+
+UPSTREAM_ON_TORCH = (
+    pytest.param(_package_missing, id="causal-conv1d not installed"),
+    pytest.param(_wrapped_capture, id="a wrapper the factory did not return"),
+    pytest.param(_exporting, id="torch.export trace"),
+)
+
+
+@pytest.mark.parametrize("on_torch", UPSTREAM_ON_TORCH)
+@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+def test_a_call_upstream_runs_on_torchs_conv1d_runs_upstream_and_warns_once(
+    kernel_calls, caplog, monkeypatch, on_torch, cls, upstream
+):
+    """The kernel reproduces causal-conv1d's bits. Red if a call reached it where upstream's ``causal_conv1d_fn`` runs
+    torch's conv1d (or the capture behind it cannot be read), or the reason went unlogged or logged per call; the
+    premise is that the same call takes the kernel where upstream runs the package."""
+    calls, sentinel = kernel_calls
+    module = _convolution(cls)
+    x = _hidden()
+    assert module(x) is sentinel, "premise: the call takes the kernel where upstream runs causal-conv1d"
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger=family.__name__):
+        on_torch(patch, sys.modules[cls.__module__])
+        out = module(x)
+        module(x)
+        _assert_upstream_result(out, module, upstream, x)
+    assert len(calls) == 1
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and "causal_conv1d_fn that runs torch's conv1d" in warnings[0], warnings
 
 
 CHANNEL_LAST_LAYOUTS = (
@@ -469,16 +540,23 @@ def test_the_warmup_compiles_each_variant_the_convolutions_can_meet(monkeypatch,
     assert len(lines) == 1 and "causal depthwise convolution kernel" in lines[0] and "5 warm-up calls" in lines[0]
 
 
-@pytest.mark.parametrize("case", ["HALO_SHORT_CONVOLUTION_KERNELS=0", "no CUDA device", "no convolution"])
+@pytest.mark.parametrize(
+    "case",
+    ["HALO_SHORT_CONVOLUTION_KERNELS=0", "no CUDA device", "causal_conv1d_fn runs torch's conv1d", "no convolution"],
+)
 def test_the_warmup_does_nothing_off_or_without_a_convolution(monkeypatch, caplog, case):
-    """Red if a switched-off kernel compiled, or the load said nothing about why it is off; a model without a static
-    convolution is another family's, about which the line stays silent."""
+    """Red if a kernel no call can take compiled (switched off, no CUDA device, or upstream's convolution on torch's
+    conv1d), or the load said nothing about why it is off; a model without a static convolution is another family's,
+    about which the line stays silent."""
     warmed = _record_warmups(monkeypatch)
     model = _convolutions()
     if case == "HALO_SHORT_CONVOLUTION_KERNELS=0":
         monkeypatch.setenv(KNOB, "0")
     elif case == "no CUDA device":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    elif case == "causal_conv1d_fn runs torch's conv1d":
+        for modeling in (inkling2_modeling, inkling2_loop_modeling):
+            _capture(monkeypatch, modeling, None)
     else:
         model = nn.Linear(2, 2)
     with caplog.at_level(logging.INFO, logger=family.__name__):
@@ -489,6 +567,20 @@ def test_the_warmup_does_nothing_off_or_without_a_convolution(monkeypatch, caplo
         assert lines == []
     else:
         assert len(lines) == 1 and "upstream's forward" in lines[0] and case in lines[0], lines
+
+
+def test_the_warmup_skips_the_convolutions_whose_upstream_runs_torchs_conv1d(monkeypatch, caplog):
+    """Mini's upstream on torch's conv1d: only Small's convolutions are warmed, its 64-channel four-tap variants. Red
+    if the warm-up compiled for a convolution whose calls run upstream's forward, or skipped every convolution for
+    one such module."""
+    warmed = _record_warmups(monkeypatch)
+    _capture(monkeypatch, inkling2_loop_modeling, None)
+    with caplog.at_level(logging.INFO, logger=family.__name__):
+        family.warm_short_convolutions(_convolutions())
+    expected = [(CUDA0, x, w, 4, 64) for x in (BF16, FP32) for w in (BF16, FP32)]
+    assert sorted(warmed, key=str) == sorted(expected, key=str)
+    lines = _status_lines(caplog)
+    assert len(lines) == 1 and "4 warm-up calls" in lines[0], lines
 
 
 def _grad_dependent_reason(original):

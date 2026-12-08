@@ -3,7 +3,7 @@
 premises its bit-for-bit claim rests on (causal-conv1d's fast-math tap chains at two to four taps, the other order of
 its channel-first kernel, the scalar division), then output and input gradient bit for bit over the shape list, input
 and weight dtypes, padding masks, data down to subnormals, both backward paths of the package and the layouts a call
-can meet; compiles after the warm-up, saved bytes, time, the injected faults the comparison must see, packed rows."""
+can meet; compiles after the warm-up, saved bytes, time, injected faults, packed rows, upstream on torch's conv1d."""
 
 import math
 import os
@@ -520,6 +520,36 @@ def test_packed_rows_keep_the_existing_path(metrics: dict) -> None:
     log(f"  packed path: {record}")
 
 
+def test_calls_upstream_runs_on_torch_conv1d_run_upstream(metrics: dict) -> None:
+    """Where upstream's ``causal_conv1d_fn`` runs torch's conv1d (the modeling module holding the torch body, as its
+    capture does without causal-conv1d, or a ``torch.export`` trace), a call runs upstream's forward bit for bit; the
+    same call with the package captured takes the kernel. Red if the kernel took one. How many of the kernel's bits
+    differ from torch's conv1d there is recorded."""
+    module = _convolution(CLASSES[1], _weight(1024, 4, FP32, 81))
+    x, grad = _data((2, 129, 1024), BF16, "normal", 82), _data((2, 129, 1024), BF16, "normal", 83)
+    mask = _mask("right", 2, 129, 84)
+    failures = _bitwise_case("package captured", module, x, grad, mask, metrics)
+    kernel = _kernel_vjp(x, module.conv1d.weight.squeeze(1), mask, grad)
+    torch_body = inkling2_loop_modeling.causal_conv1d_fn.__wrapped__
+    cases = {
+        "torch body captured": mock.patch.object(inkling2_loop_modeling, "causal_conv1d_fn", torch_body),
+        "torch.export trace": mock.patch(
+            "transformers.integrations.hub_kernels.is_torchdynamo_exporting", return_value=True
+        ),
+    }
+    differing = {}
+    for name, on_torch in cases.items():
+        with on_torch:
+            failures += _bitwise_case(name, module, x, grad, mask, metrics, on_kernel=False)
+            upstream, _ = _vjp(module, x, grad, mask, "0")
+        differing[name] = {
+            output: int((~bits_equal(a, b)).sum()) for output, a, b in zip(("y", "dx"), kernel, upstream, strict=True)
+        }
+    metrics["torch_conv1d_upstream.kernel_bits_differing"] = differing
+    log(f"  kernel bits off upstream on torch's conv1d: {differing}")
+    _assert_none(failures)
+
+
 def test_the_graph_keeps_no_activation(metrics: dict) -> None:
     """The kernel's backward keeps only the weight and the mask; upstream keeps causal-conv1d's fp32 input. Red if the
     Function saved the input or an intermediate."""
@@ -626,6 +656,9 @@ def run(ctx) -> dict:
     record_check(checks, "views_and_layouts", lambda: test_views_and_layouts_bit_for_bit(metrics))
     record_check(checks, "fault_controls", lambda: test_injected_faults_fail_the_comparison(metrics))
     record_check(checks, "packed_rows", lambda: test_packed_rows_keep_the_existing_path(metrics))
+    record_check(
+        checks, "torch_conv1d_upstream", lambda: test_calls_upstream_runs_on_torch_conv1d_run_upstream(metrics)
+    )
     record_check(checks, "saved_bytes", lambda: test_the_graph_keeps_no_activation(metrics))
     record_check(checks, "faster_than_upstream", lambda: test_the_kernel_takes_less_time_than_upstream(metrics))
     record_check(

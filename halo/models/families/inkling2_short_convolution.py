@@ -6,6 +6,7 @@ its document's start, and the load-time warm-up of the kernel variants a model's
 from __future__ import annotations
 
 import math
+import sys
 import time
 
 import torch
@@ -23,6 +24,7 @@ from halo.kernels.causal_depthwise_conv import (
     causal_depthwise_conv,
     warm_causal_depthwise_conv_kernels,
 )
+from halo.kernels.hub_kernel_dispatch import uses_package_kernel
 from halo.log import info_logger, warn_once
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
@@ -96,13 +98,25 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _upstream_runs_the_package(module: nn.Module) -> bool:
+    """Whether upstream's forward of ``module`` convolves on causal-conv1d's kernel: the ``causal_conv1d_fn`` of its
+    modeling module, which that forward calls, captured the package."""
+    return uses_package_kernel(getattr(sys.modules[type(module).__module__], "causal_conv1d_fn", None))
+
+
 def _unfusable_reason(
     module: nn.Module, hidden_states: torch.Tensor, cache, conv_mask: torch.Tensor | None, kwargs: dict
 ) -> str | None:
     """Why the kernel cannot run this call, or ``None``: the expected fallbacks first, so a CPU or decoding run logs
-    nothing, then the module's structure, then the call's tensors."""
+    nothing, then upstream's convolution, the module's structure and the call's tensors."""
     if cache is not None or not hidden_states.is_cuda or hidden_states.numel() == 0 or hidden_states.dim() != 3:
         return _EXPECTED_FALLBACK
+    # The kernel reproduces causal-conv1d's bits, not those of torch's conv1d, which upstream runs without it.
+    if not _upstream_runs_the_package(module):
+        return (
+            "an upstream causal_conv1d_fn that runs torch's conv1d or cannot be read (causal-conv1d missing or not "
+            "captured at import, a wrapper over the capture, or a torch.export trace)"
+        )
     convolution = module.conv1d
     if type(convolution) is not nn.Conv1d:
         return f"a conv1d of type {type(convolution).__name__} where the kernel reads torch's Conv1d weight"
@@ -163,14 +177,14 @@ def _log_fallback(reason: str) -> None:
 def is_short_convolution_fusable(
     module: nn.Module, hidden_states: torch.Tensor, cache, conv_mask: torch.Tensor | None, kwargs: dict
 ) -> bool:
-    """Whether static convolution ``module``'s call on ``hidden_states`` runs on the kernel: the knob is on, the call
-    has no KV cache and no ``seq_idx`` and runs outside autocast, its input is CUDA bf16 or fp32 with unit-stride
-    channels and tokens further apart, the layout on which causal-conv1d runs its channel-last kernel, any
-    ``conv_mask`` is an int64 ``[batch, tokens]``, and the weight a frozen plain bias-free parameter of 2 to 4 taps
-    without an accelerate hook. Upstream reads ``conv1d``'s weight without calling the module, so no other hook on it
-    fires on either path. It reads the weight's own ``requires_grad``, never the grad mode, so a reentrant
-    checkpoint's no-grad pass and its recompute take one path. A CUDA call the knob would take but that cannot run
-    logs its reason once on rank 0."""
+    """Whether static convolution ``module``'s call on ``hidden_states`` runs on the kernel: the knob is on, upstream's
+    ``causal_conv1d_fn`` runs causal-conv1d's kernel, the call has no KV cache and no ``seq_idx`` and runs outside
+    autocast, its input is CUDA bf16 or fp32 with unit-stride channels and tokens further apart, the layout on which
+    causal-conv1d runs its channel-last kernel, any ``conv_mask`` is an int64 ``[batch, tokens]``, and the weight a
+    frozen plain bias-free parameter of 2 to 4 taps without an accelerate hook. Upstream reads ``conv1d``'s weight
+    without calling the module, so no other hook on it fires on either path. It reads the weight's own
+    ``requires_grad``, never the grad mode, so a reentrant checkpoint's no-grad pass and its recompute take one path. A
+    CUDA call the knob would take but that cannot run logs its reason once on rank 0."""
     if not uses_short_convolution_kernels():
         return False
     reason = _unfusable_reason(module, hidden_states, cache, conv_mask, kwargs)
@@ -270,6 +284,8 @@ def short_convolution_variants(model: nn.Module) -> set[tuple[torch.dtype, torch
     for module in model.modules():
         if not isinstance(module, _CONVOLUTION_CLASSES) or type(module.conv1d) is not nn.Conv1d:
             continue
+        if not _upstream_runs_the_package(module):
+            continue
         weight = module.conv1d.weight
         if weight.shape[-1] not in SUPPORTED_KERNEL_SIZES:
             continue
@@ -289,13 +305,20 @@ def warm_short_convolutions(model: nn.Module) -> None:
     """Compile on the current CUDA device the kernel variants each static short convolution of ``model`` can meet,
     wherever the convolutions sit (meta included), so no step compiles one. Rank-local, no collective. Rank 0 logs
     whether the convolutions take the kernel and, if not, why."""
-    if not any(isinstance(module, _CONVOLUTION_CLASSES) for module in model.modules()):
+    convolutions = [module for module in model.modules() if isinstance(module, _CONVOLUTION_CLASSES)]
+    if not convolutions:
         return
     if not uses_short_convolution_kernels():
         _log_status("run upstream's forward: HALO_SHORT_CONVOLUTION_KERNELS=0")
         return
     if not torch.cuda.is_available():
         _log_status("run upstream's forward: no CUDA device")
+        return
+    if not any(_upstream_runs_the_package(module) for module in convolutions):
+        _log_status(
+            "run upstream's forward: its causal_conv1d_fn runs torch's conv1d, not causal-conv1d's kernel (install "
+            "causal-conv1d)"
+        )
         return
     device = torch.device("cuda", torch.cuda.current_device())
     variants = short_convolution_variants(model)

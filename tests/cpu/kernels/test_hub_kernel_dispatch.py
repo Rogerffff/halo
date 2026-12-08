@@ -1,6 +1,8 @@
 """Device-aware kernel dispatch: transformers 5.24's fallback captures the CUDA-only package, so without the shim
-every CPU forward of a conv/linear-attention family raises ``Expected x.is_cuda()``."""
+every CPU forward of a conv/linear-attention family raises ``Expected x.is_cuda()``; and which functions a CUDA call
+runs on their package's kernel."""
 
+import functools
 import os
 import subprocess
 import sys
@@ -141,6 +143,22 @@ def test_torch_capture_with_the_package_installed_warns(caplog, monkeypatch):
     assert any("captured the torch fallback" in r.message for r in caplog.records), (
         "no warning for a torch capture with the package installed — the fallback is silent again"
     )
+
+
+def test_uses_package_kernel_reads_upstreams_capture_and_export_check(monkeypatch):
+    """True for a function the factory returned with upstream's capture holding the package's implementation, outside
+    a ``torch.export`` trace, under which upstream's wrapper takes the torch body. Red if it trusted a torch capture, a
+    wrapper or the torch body itself, or a call under export."""
+    ensure_device_aware_kernel_dispatch()
+    # math stands for an installed package: upstream's capture resolves its sqrt.
+    captured = hub_kernels.use_kernel_func_from_hub_with_fallback("sqrt", "math")(lambda x: x)
+    on_torch = hub_kernels.use_kernel_func_from_hub_with_fallback("sqrt", "definitely_not_a_real_package")(lambda x: x)
+    assert hub_kernel_dispatch.uses_package_kernel(captured)
+    assert not hub_kernel_dispatch.uses_package_kernel(on_torch)
+    assert not hub_kernel_dispatch.uses_package_kernel(functools.wraps(captured)(lambda x: captured(x)))
+    assert not hub_kernel_dispatch.uses_package_kernel(captured.__wrapped__)
+    monkeypatch.setattr(hub_kernels, "is_torchdynamo_exporting", lambda: True)
+    assert not hub_kernel_dispatch.uses_package_kernel(captured)
 
 
 def test_a_kernel_package_that_fails_its_own_import_raises(tmp_path, monkeypatch):

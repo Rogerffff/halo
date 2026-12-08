@@ -1,6 +1,7 @@
 """Repair of transformers' ``use_kernel_func_from_hub_with_fallback``: route each call by its first tensor's device
-(upstream calls the CUDA-only package on CPU too), and import the mapped submodule chain ahead of upstream, which turns
-any failure of that import into a silent capture of the ~10x slower torch body."""
+(upstream calls the CUDA-only package on CPU too), import the mapped submodule chain ahead of upstream, which turns any
+failure of that import into a silent capture of the ~10x slower torch body, and record which functions captured their
+package's kernel (``uses_package_kernel``)."""
 
 import functools
 import importlib
@@ -23,6 +24,8 @@ _PATCHED_FLAG = "_halo_device_aware_kernel_dispatch"
 # function that factory returns shares.
 _CAPTURE_PROBE = "_halo_hub_kernel_capture_probe"
 _warned_torch_captures: set[tuple[str, str]] = set()
+# The functions the factory returned whose upstream capture holds their package's implementation.
+_package_kernel_functions: set[types.FunctionType] = set()
 
 
 def _segmented_conv1d(torch_function, hidden_states, *args, **kwargs):
@@ -107,12 +110,12 @@ def _capture_fell_back(dispatched, torch_function) -> bool | None:
     return None
 
 
-def _warn_if_torch_captured(dispatched, torch_function, func_name: str, package: str) -> None:
+def _warn_if_torch_captured(fell_back: bool | None, func_name: str, package: str) -> None:
     try:
         installed = importlib.util.find_spec(package) is not None
     except (ImportError, ValueError):
         installed = False
-    if installed and _capture_fell_back(dispatched, torch_function):
+    if installed and fell_back:
         warn_once(
             logger,
             _warned_torch_captures,
@@ -140,6 +143,14 @@ def _redecorate_earlier_captures(original_factory, factory) -> None:
             setattr(module, name, redecorated[value])
 
 
+def uses_package_kernel(function) -> bool:
+    """Whether a CUDA call of ``function`` runs its package's kernel: the factory returned it with upstream's capture
+    holding the package's implementation, and no ``torch.export`` trace is running, under which upstream's wrapper
+    takes the torch body. False for any other callable, a wrapper around such a function included, and for a capture
+    whose closure it could not read."""
+    return function in _package_kernel_functions and not hub_kernels.is_torchdynamo_exporting()
+
+
 def ensure_device_aware_kernel_dispatch() -> None:
     if getattr(hub_kernels, _PATCHED_FLAG, False):
         return
@@ -151,7 +162,8 @@ def ensure_device_aware_kernel_dispatch() -> None:
 
         def decorator(torch_function):
             dispatched = original_decorator(torch_function)
-            _warn_if_torch_captured(dispatched, torch_function, func_name, package)
+            fell_back = _capture_fell_back(dispatched, torch_function)
+            _warn_if_torch_captured(fell_back, func_name, package)
 
             fixup = _CPU_FALLBACK_FIXUPS.get(func_name)
 
@@ -164,6 +176,8 @@ def ensure_device_aware_kernel_dispatch() -> None:
                     return torch_function(*args, **kwargs)
                 return dispatched(*args, **kwargs)
 
+            if fell_back is False:
+                _package_kernel_functions.add(device_aware)
             return device_aware
 
         return decorator
