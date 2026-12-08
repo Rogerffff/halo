@@ -93,7 +93,7 @@ RNG API, algorithm or per-split seed would swap the training corpus under an unc
 | DPO | `scripts/training/preference/dpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
 | SMPO | `scripts/training/preference/smpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
 | KTO | `scripts/training/preference/kto.py` | `prompt`, `completion`, `label`, or text `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]`/`str`, bool; a pair's `chosen`/`rejected` `List[Dict]` or `str` | `completion_field`, `label_field` |
-| Offline GRPO | `scripts/training/grpo/offline.py` | `prompt`, `completions`, `rewards` | `List[Dict]`, `List[List[Dict]]`, `List[float]` | hardcoded |
+| Offline GRPO | `scripts/training/grpo/offline.py` | `prompt`, `completions`, `rewards` (+ optional `images`) | `List[Dict]`, `List[List[Dict]]`, `List[float]` | `images_field` |
 | Classification | `scripts/training/classification.py` | `prompt` or `text_field`, `label` | `List[Dict]` or `str`, `str`/`List[str]` | `text_field` (label hardcoded) |
 | Reward Model | `scripts/training/reward/reward_model.py` | `chosen`, `rejected` (+ optional `prompt`, `images`) | all `List[Dict]` | `images_field` |
 
@@ -207,7 +207,7 @@ The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`),
 
 The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
 
-Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
+Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's text templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
 
 The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
 
@@ -317,6 +317,7 @@ Reference-model shapes for vision rows: [DPO → Vision-language](../training-me
 - Variable group sizes allowed (1 to 1000+ completions per prompt).
 - Provide one reward per completion. A length mismatch raises `ValueError` naming the offending row.
 - Each group's rewards become group-relative advantages via `advantage_method`.
+- On a multimodal checkpoint, image parts in `prompt` or an `images` column make an image run; images in a completion raise ([Offline GRPO → Images](../training-methods/grpo/offline.md#images)).
 
 Config in `OfflineGRPOConfig` (`halo/configs/grpo_offline.py`); defaults: [Offline GRPO → Configuration](../training-methods/grpo/offline.md#configuration).
 
@@ -527,8 +528,21 @@ Bundled templates live under `jinja-templates/<family>/`: stripped training temp
 (`*-instruct.jinja` single-turn, `*-multiturn.jinja`/`*-chat.jinja` multi-turn) plus verbatim
 upstream `*-native.jinja` templates (system messages, tools, thinking) for Qwen3, Qwen3.5/3.6,
 GLM and Ling. GPT-OSS has `gpt-oss-harmony.jinja`, upstream's with [two deviations](../models/gpt-oss.md#chat-template),
-and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Pin a native
+and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Gemma 4 26B-A4B and
+31B have `gemma4-chat.jinja`, their hub template with the closed thought channel its generation prompt writes in every
+model turn; E2B and E4B keep their stock template
+([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
+
+A reply rendered for training has to start with the generation prompt the template writes before one, or every trained
+reply follows a prefix the served model never answers after. The row setups of SFT (text, tree and VLM rows), teacher
+and self-distillation, DPO, SMPO and KTO pairs, offline GRPO and both bakes probe the template that renders their rows
+with one user turn and one reply under the template's defaults, and warn once per template on rank 0, naming both
+texts (`warn_if_reply_misses_generation_prompt`, `halo/data/chat_render.py`). The Gemma 4 26B-A4B and 31B hub
+template parts there with thinking off, its default. The hub templates of GLM-4.7 and Nemotron 3.5 part with thinking
+on, their default, where a reply carrying no reasoning renders the thinking-off form, and Ring's under either value.
+It warns rather than refuses: the probe renders under the template's defaults, and a run that trains the form of
+another switch value is right when it is served under that value.
 
 The template lands on the tokenizer and, for a VLM run, on its processor as well
 (`adopt_tokenizer_chat_template`): a processor renders and saves with a `chat_template` of its own,
@@ -583,6 +597,9 @@ appends a trailing `<|im_end|>` instead of prepending BOS.
   the same terminator sequence (Zaya), which strips the duplicate.
 - They are always stripped from generation prompts (`for_generation=True`), so a prompt never ends
   with a turn terminator.
+- An `offset_mapping` it returns indexes the text it was given: the prepended BOS spans the stripped
+  BOS text, so a [cross-tokenizer](../training-methods/distillation/teacher-distillation.md#cross-tokenizer)
+  teacher-distillation row covers every byte of the render.
 
 This seam covers SFT (runtime and offline), classification, reward-model scoring (`encode_for_scoring`),
 teacher/self-distillation, and generation-eval prompts. The SMPO, text DPO and offline-GRPO prompt paths use
