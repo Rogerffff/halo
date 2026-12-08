@@ -1,13 +1,13 @@
 #!/usr/bin/env python
-"""The tiny Inkling 2 and Inkling-2-Mini models in bf16 with the head-vector norms on Halo's kernels against the same
-models with ``HALO_INKLING2_NORM_KERNELS=0``. On rows of one document every query, key, value and relative-state norm
-call runs on the kernels; on a packed row exactly the calls whose input is contiguous and 16-byte aligned do, each call
-site's layouts and paths recorded. Each call returns upstream's output and input gradient for the operands and
-cotangent it met there; the loss, the logits and every parameter gradient are equal (``torch.equal``) on eager
-attention and ``inkling2_relative_flex``, under both checkpointing modes, on packed, padded and short rows, on the
-composite with the LoRA row's adapters, under FSDP2 and in cached greedy decoding; a trained scale runs upstream's
-forward, logged once. A planted fault turns each comparison red, and each rests on the premise that two knob-off steps
-repeat bit for bit."""
+"""The tiny Inkling-2-Mini model in bf16 with the head-vector norms on Halo's kernels against the same model with
+``HALO_INKLING2_NORM_KERNELS=0``. On rows of one document every query, key, value and relative-state norm call runs on
+the kernels; on a packed row exactly the calls whose input is contiguous and 16-byte aligned do, each call site's
+layouts and paths recorded. Each call returns upstream's output and input gradient for the operands and cotangent it
+met there; the loss, the logits and every parameter gradient are equal (``torch.equal``) on eager attention and
+``inkling2_relative_flex``, under both checkpointing modes, on packed, padded and short rows, on the composite with
+the LoRA row's adapters, under FSDP2 and in cached greedy decoding; a trained scale runs upstream's forward, logged
+once. A planted fault turns each comparison red, and each rests on the premise that two knob-off steps repeat bit for
+bit. The tiny Inkling 2 (Small) model, on the same rows and modes, calls no kernel and keeps the knob-off bits."""
 
 import contextlib
 import copy
@@ -37,7 +37,9 @@ DEV = "cuda"
 BF16 = torch.bfloat16
 KNOB = "HALO_INKLING2_NORM_KERNELS"
 LORA_ROW = REPO_ROOT / "examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"
-TEXT_FAMILIES = ("inkling2_text", "inkling2_loop_text")
+# The text models whose norms take the kernels, and Inkling-2-Small's, whose norms never do.
+KERNEL_FAMILIES = ("inkling2_loop_text",)
+SMALL = "inkling2_text"
 # Past the tiny models' 16-token window and relative extent, and short of inkling2_relative_flex's 129-token minimum row,
 # to which a shorter row is padded.
 LENGTH = 48
@@ -318,7 +320,7 @@ def check_every_call_is_upstream_in_situ(metrics: dict) -> None:
     layouts and paths of each call site in ``metrics``. Red if a call in the model departs from upstream even where the
     model-level sums hide it; the control's nudged clip must differ."""
     found = []
-    for name in TEXT_FAMILIES:
+    for name in KERNEL_FAMILIES:
         for attention, rows, packed in (
             ("eager", (2, LENGTH), False),
             (INKLING2_RELATIVE_FLEX, (1, 2 * LENGTH), True),
@@ -339,8 +341,8 @@ def check_every_call_is_upstream_in_situ(metrics: dict) -> None:
 
 
 def check_eager_and_flex_steps_are_equal() -> None:
-    """Both text models on eager attention and on ``inkling2_relative_flex``."""
-    for name in TEXT_FAMILIES:
+    """Mini's text model on eager attention and on ``inkling2_relative_flex``."""
+    for name in KERNEL_FAMILIES:
         for attention in ("eager", INKLING2_RELATIVE_FLEX):
             model = _model(name, attention=attention)
             _compare_knobs(f"{name} {attention}", model, _batch(model.config))
@@ -349,7 +351,7 @@ def check_eager_and_flex_steps_are_equal() -> None:
 def check_packed_padded_and_short_rows(metrics: dict) -> None:
     """On both attentions: a packed row (positions restarting, so each document's log scale restarts), a left-padded
     batch, and short and odd-length rows, every one shorter than ``inkling2_relative_flex``'s 129-token minimum."""
-    for name in TEXT_FAMILIES:
+    for name in KERNEL_FAMILIES:
         for attention in ("eager", INKLING2_RELATIVE_FLEX):
             model = _model(name, attention=attention)
             packed = _batch(model.config, (1, 2 * LENGTH), packed=True)
@@ -362,7 +364,7 @@ def check_packed_padded_and_short_rows(metrics: dict) -> None:
 def check_checkpointing(reentrant: bool) -> None:
     """Under gradient checkpointing each layer's norms run again in the recompute (after a no-grad pass when
     reentrant): twice the calls, the same bits."""
-    for name in TEXT_FAMILIES:
+    for name in KERNEL_FAMILIES:
         model = _model(name)
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
         model.train()
@@ -405,26 +407,28 @@ def check_fsdp2() -> None:
         _compare_knobs(f"fsdp2 reshard={reshard}", sharded, batch)
 
 
+def _generate(model, prompt: torch.Tensor, knob: str, fault=None) -> tuple:
+    """Greedy decoding with the KV cache under no-grad: the tokens, the per-step logits and the kernel calls."""
+    with mock.patch.dict(os.environ, {KNOB: knob}), _kernel_calls(fault) as calls, torch.no_grad():
+        out = model.generate(
+            input_ids=prompt,
+            attention_mask=torch.ones_like(prompt),
+            max_new_tokens=8,
+            do_sample=False,
+            output_logits=True,
+            return_dict_in_generate=True,
+        )
+    return out.sequences, torch.stack(out.logits), calls()
+
+
 def check_cached_decoding() -> None:
     """Greedy decoding with the KV cache under no-grad: every norm call of the prefill and of each one-token step on
     the kernels, the tokens and per-step logits the knob-off ones bit for bit; the nudged clip must move the logits."""
-    for name in TEXT_FAMILIES:
+    for name in KERNEL_FAMILIES:
         model = _model(name).eval()
         prompt = _batch(model.config, (2, 9))["input_ids"]
-
-        def generate(knob: str, fault=None, model=model, prompt=prompt):
-            with mock.patch.dict(os.environ, {KNOB: knob}), _kernel_calls(fault) as calls, torch.no_grad():
-                out = model.generate(
-                    input_ids=prompt,
-                    attention_mask=torch.ones_like(prompt),
-                    max_new_tokens=8,
-                    do_sample=False,
-                    output_logits=True,
-                    return_dict_in_generate=True,
-                )
-            return out.sequences, torch.stack(out.logits), calls()
-
-        off, again, on, planted = generate("0"), generate("0"), generate("1"), generate("1", _nudged_clip)
+        off, again = _generate(model, prompt, "0"), _generate(model, prompt, "0")
+        on, planted = _generate(model, prompt, "1"), _generate(model, prompt, "1", _nudged_clip)
         assert torch.equal(again[0], off[0]) and torch.equal(again[1], off[1]), f"{name}: premise: decoding repeats"
         assert torch.equal(on[0], off[0]), f"{name}: decoded tokens differ"
         assert torch.equal(on[1], off[1]), f"{name}: per-step logits differ"
@@ -451,6 +455,38 @@ def check_a_trained_scale_runs_upstreams_forward() -> None:
     assert len(trained) == 1, f"the fallback was logged {len(trained)} times: {messages}"
 
 
+def check_smalls_norms_reach_no_kernel() -> None:
+    """Tiny Inkling-2-Small on the rows and modes on which Mini's norms take the kernels: eager attention and
+    ``inkling2_relative_flex`` on a row of one document, a packed row and a padded batch, both checkpointing modes, and
+    cached greedy decoding. With the knob on no call enters a kernel entry point, and the loss, logits and every
+    gradient, and the decoded tokens and per-step logits, are the knob-off ones bit for bit. Red when one of Small's
+    norms takes the kernels, whose calls Mini's checks count under the same instruments."""
+    cases = []
+    for attention in ("eager", INKLING2_RELATIVE_FLEX):
+        model = _model(SMALL, attention=attention)
+        cases += [
+            (f"{attention} one document", model, _batch(model.config)),
+            (f"{attention} packed", model, _batch(model.config, (1, 2 * LENGTH), packed=True)),
+            (f"{attention} padded", model, _batch(model.config, padded=True)),
+        ]
+    for reentrant in (True, False):
+        model = _model(SMALL)
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        model.train()
+        cases.append((f"reentrant={reentrant}", model, _batch(model.config)))
+    nothing = {"clip": 0, "rms": 0}
+    for label, model, batch in cases:
+        off, on = _step(model, batch, "0"), _step(model, batch, "1")
+        differences = _differences(on, off)
+        assert not differences, f"Small {label}: the knob moved the step in {differences[:5]}"
+        assert on["calls"] == nothing, f"Small {label}: {on['calls']} norm calls on the kernels"
+    model = _model(SMALL).eval()
+    prompt = _batch(model.config, (2, 9))["input_ids"]
+    off, on = _generate(model, prompt, "0"), _generate(model, prompt, "1")
+    assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1]), "Small: decoding moved with the knob on"
+    assert on[2] == nothing, f"Small decoding: {on[2]} norm calls on the kernels"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_head_norm", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -466,6 +502,7 @@ def run(ctx) -> dict:
     record_check(checks, "fsdp2", check_fsdp2)
     record_check(checks, "cached_decoding", check_cached_decoding)
     record_check(checks, "trained_scale_upstream", check_a_trained_scale_runs_upstreams_forward)
+    record_check(checks, "small_reaches_no_kernel", check_smalls_norms_reach_no_kernel)
     return {"checks": checks, "metrics": metrics}
 
 

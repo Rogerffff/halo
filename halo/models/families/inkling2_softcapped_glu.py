@@ -1,6 +1,6 @@
-"""Inkling 2's and Inkling-2-Mini's softcapped SwiGLU on the Triton kernel of ``halo/kernels/softcapped_glu.py``,
-behind ``HALO_SOFTCAPPED_GLU`` and ``HALO_FUSED_GLU``. Which calls the kernel serves (``is_softcapped_glu_fusable``;
-any other runs upstream's forward, the reference), and the load-time warm-up of the kernel's one variant."""
+"""Inkling-2-Mini's softcapped SwiGLU on the Triton kernel of ``halo/kernels/softcapped_glu.py``, behind
+``HALO_SOFTCAPPED_GLU`` and ``HALO_FUSED_GLU``. Which calls the kernel serves (``is_softcapped_glu_fusable``; any other
+runs upstream's forward, the reference), and the load-time warm-up of the kernel's one variant."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import logging
 import time
 
 import torch
-import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch import nn
 
@@ -24,11 +23,8 @@ logger = logging.getLogger(__name__)
 
 # The reason of a call off CUDA, empty or in another dtype than bf16: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or not bf16"
-_SOFTCAPPED_SWIGLU_CLASSES = (
-    inkling2_modeling.Inkling2SoftcappedSwiGLU,
-    inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
-)
-_SOFTCAP_CLASSES = (inkling2_modeling.Inkling2Softcap, inkling2_loop_modeling.Inkling2LoopSoftcap)
+_SOFTCAPPED_SWIGLU_CLASSES = (inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,)
+_SOFTCAP_CLASSES = (inkling2_loop_modeling.Inkling2LoopSoftcap,)
 _warned_fallbacks: set[str] = set()
 
 
@@ -111,9 +107,10 @@ def _inactive_reason() -> str | None:
 
 
 def warm_softcapped_swiglu(model: nn.Module) -> None:
-    """Compile the kernel for a model holding the activation, on the current CUDA device at the config's expert width,
-    and say on rank 0 whether the kernel serves it. Only bf16 compiles: the one dtype the kernel takes, which a weight
-    stored or configured in fp32 still reaches through FSDP2's compute dtype or autocast. Rank-local, no collective."""
+    """Compile the kernel for a model holding Inkling-2-Mini's activation, on the current CUDA device at the config's
+    expert width, and say on rank 0 whether the kernel serves it; any other model does nothing. Only bf16 compiles: the
+    one dtype the kernel takes, which a weight stored or configured in fp32 still reaches through FSDP2's compute dtype
+    or autocast. Rank-local, no collective."""
     if not any(isinstance(module, _SOFTCAPPED_SWIGLU_CLASSES) for module in model.modules()):
         return
     reason = _inactive_reason()

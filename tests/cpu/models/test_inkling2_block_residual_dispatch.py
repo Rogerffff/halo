@@ -1,8 +1,8 @@
-"""Dispatch of Inkling 2's attention residuals onto the block attention residual kernel's backward: the knob, each
-reason a call keeps plain autograd and which reasons log, the patched forwards bitwise unchanged on CPU, the kernel
-path's forward and its hand-off to the kernel, the warm-up's registration and the layouts and dtypes it warms, and the
-fp64 closed form the kernel implements against autograd. The kernel itself runs in
-``tests/gpu/kernels/test_block_attention_residual_kernels.py``."""
+"""Dispatch of Inkling-2-Mini's attention residuals onto the block attention residual kernel's backward: the knob,
+each reason a call keeps plain autograd and which reasons log, the patched forwards bitwise unchanged on CPU, the
+kernel path's forward and its hand-off to the kernel, Inkling-2-Small's residual left on the matmul form, the warm-up's
+registration and the layouts and dtypes it warms, and the fp64 closed form the kernel implements against autograd. The
+kernel itself runs in ``tests/gpu/kernels/test_block_attention_residual_kernels.py``."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -10,8 +10,12 @@ from unittest import mock
 import pytest
 import torch
 from torch import nn
-from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual, Inkling2UnweightedRMSNorm
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageAttentionResidual
+from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopBlockAttentionResidual,
+    Inkling2LoopMessageAttentionResidual,
+    Inkling2LoopUnweightedRMSNorm,
+)
 
 from halo.kernels.block_attention_residual import MAX_QUERIES, MAX_SOURCES
 from halo.model_loading import finalization
@@ -21,6 +25,7 @@ from halo.models.families import inkling2
 from halo.models.families import inkling2_block_residual as family
 from halo.models.families.inkling2 import (
     _block_attention_residual_forward,
+    _block_attention_residual_kernel_forward,
     _message_attention_residual_forward,
     apply_inkling2_patches,
 )
@@ -49,9 +54,11 @@ def _fresh_fallback_log(monkeypatch):
     monkeypatch.setenv(KNOB, "1")
 
 
-def _block_residual(queries: int) -> nn.Module:
+def _block_residual(queries: int, cls: type = Inkling2LoopBlockAttentionResidual) -> nn.Module:
+    """A frozen decoder residual of ``cls``, Inkling-2-Mini's unless named; one seed per query count, so Small's and
+    Mini's of one count hold the same queries."""
     torch.manual_seed(queries)
-    module = Inkling2BlockAttentionResidual(SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager"), queries)
+    module = cls(SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager"), queries)
     nn.init.normal_(module.query)
     return module.requires_grad_(False)
 
@@ -204,12 +211,20 @@ def _scored(forward, module, blocks, partial, *extra):
     return outputs.detach(), blocks.grad, partial.grad
 
 
+# Inkling-2-Small's residual runs the baseline's matmul form, Inkling-2-Mini's the kernel path where a call allows.
+_FORWARDS = (
+    pytest.param(Inkling2BlockAttentionResidual, _block_attention_residual_forward, id="small"),
+    pytest.param(Inkling2LoopBlockAttentionResidual, _block_attention_residual_kernel_forward, id="mini"),
+)
+
+
+@pytest.mark.parametrize(("cls", "forward"), _FORWARDS)
 @pytest.mark.parametrize("trained", [False, True])
 @pytest.mark.parametrize(("queries", "sources"), [(1, 1), (1, 2), (3, 9)])
-def test_on_cpu_the_block_residual_is_the_matmul_form_bitwise(monkeypatch, trained, queries, sources):
+def test_on_cpu_the_block_residual_is_the_matmul_form_bitwise(monkeypatch, trained, queries, sources, cls, forward):
     """C1. Knob on or off, a CPU call runs the matmul form bit for bit and never the kernel path, logging nothing. Red
     when the dispatch raises, logs or changes a value on CPU."""
-    module = _block_residual(queries).requires_grad_(trained)
+    module = _block_residual(queries, cls).requires_grad_(trained)
     blocks, partial, _ = _call(sources, queries, cuda=False)
     results = {}
     with (
@@ -218,7 +233,7 @@ def test_on_cpu_the_block_residual_is_the_matmul_form_bitwise(monkeypatch, train
     ):
         for value in ("1", "0"):
             monkeypatch.setenv(KNOB, value)
-            results[value] = _scored(_block_attention_residual_forward, module, blocks, partial)
+            results[value] = _scored(forward, module, blocks, partial)
     expected = eager_attention_residual(blocks, partial, module.query.detach().view(-1, HIDDEN), module.norm.eps)
     assert torch.equal(results["1"][0], expected)
     assert all(torch.equal(on, off) for on, off in zip(results["1"], results["0"], strict=True))
@@ -236,6 +251,31 @@ def test_on_cpu_the_message_read_is_the_matmul_form_bitwise(monkeypatch):
     expected = eager_attention_residual(blocks, partial, module.query[1].detach(), module.norm.eps)
     assert torch.equal(results["1"][0], expected)
     assert all(torch.equal(on, off) for on, off in zip(results["1"], results["0"], strict=True))
+
+
+def test_smalls_residual_keeps_the_matmul_form_on_a_call_minis_takes_to_the_kernel():
+    """Inkling-2-Small's decoder residual runs the baseline's matmul form: on a call that Inkling-2-Mini's residual of
+    the same queries hands the kernel path (every check passing), Small's consults neither the predicate nor the
+    kernel path and returns the matmul form's values. Red when Small's class takes Mini's forward; Mini's call is the
+    control that the call is one the kernel path takes."""
+    apply_inkling2_patches()
+    small, mini = _block_residual(3, Inkling2BlockAttentionResidual), _block_residual(3)
+    blocks, partial, _ = _call(4, 3, cuda=False)
+    with (
+        mock.patch.object(family, "_unfusable_reason", return_value=None),
+        mock.patch.object(
+            inkling2, "is_attention_residual_fusable", wraps=family.is_attention_residual_fusable
+        ) as fusable,
+        mock.patch.object(
+            inkling2, "attend_with_kernel_backward", wraps=family.attention_residual_matmul_form
+        ) as kernel_path,
+    ):
+        small_out = torch.stack(small(blocks, partial), dim=-2)
+        assert (fusable.call_count, kernel_path.call_count) == (0, 0)
+        mini_out = torch.stack(mini(blocks, partial), dim=-2)
+        assert (fusable.call_count, kernel_path.call_count) == (1, 1)
+    expected = family.attention_residual_matmul_form(small, blocks, partial)
+    assert torch.equal(small_out, expected) and torch.equal(mini_out, expected)
 
 
 def _module_and_queries(module):
@@ -298,7 +338,7 @@ def _plain_and_fused(module: nn.Module, sources: int, backward) -> tuple[tuple, 
     """The plain path's and the kernel path's outputs and input gradients for one call, ``backward`` standing in for
     the kernel, on blocks sliced from a wider stack as the message read hands them."""
     message = isinstance(module, Inkling2LoopMessageAttentionResidual)
-    forward = _message_attention_residual_forward if message else _block_attention_residual_forward
+    forward = _message_attention_residual_forward if message else _block_attention_residual_kernel_forward
     extra = (1,) if message else ()
     stack, partial, _ = _call(sources + 1, 1, cuda=False)
 
@@ -349,7 +389,7 @@ def _scaled_gradient(index: int):
 
 def _default_eps_backward(grad_out, blocks, partial, query, eps):
     """The closed form at the norm's default eps, whatever eps the call hands it."""
-    return _closed_form_backward(grad_out, blocks, partial, query, Inkling2UnweightedRMSNorm().eps)
+    return _closed_form_backward(grad_out, blocks, partial, query, Inkling2LoopUnweightedRMSNorm().eps)
 
 
 @pytest.mark.parametrize(
@@ -419,12 +459,13 @@ def _most_sources(text: dict) -> int:
 
 @pytest.mark.parametrize(
     ("name", "text", "queries"),
-    [("inkling2_text", TINY_INKLING2_TEXT, {1, 3}), ("inkling2_loop_text", TINY_INKLING2_LOOP_TEXT, {1, 3, 4})],
+    [("inkling2_text", TINY_INKLING2_TEXT, set()), ("inkling2_loop_text", TINY_INKLING2_LOOP_TEXT, {1, 3, 4})],
 )
 def test_the_layouts_are_read_off_the_config_and_queries(name, text, queries):
-    """One layout per query count at the config's width and the final residual's sources, in the query's dtype and,
-    where the config names one, the config's; a model on the meta device reads the same."""
-    eps = Inkling2UnweightedRMSNorm().eps
+    """One layout per query count of Inkling-2-Mini's residuals at the config's width and the final residual's sources,
+    in the query's dtype and, where the config names one, the config's; a model on the meta device reads the same.
+    Inkling-2-Small's residuals run the matmul form, so its model has none: red when the warm-up reads them."""
+    eps = Inkling2LoopUnweightedRMSNorm().eps
     model = _tiny(name)
     expected = {(torch.float32, text["hidden_size"], q, eps, _most_sources(text)) for q in queries}
     assert family.attention_residual_layouts(model) == expected
@@ -475,7 +516,7 @@ def test_finalizing_warms_every_layout_in_every_dtype_it_can_meet(
     with logged_messages(family.logger) as messages:
         finalize_loaded_model(model)
     width, sources = TINY_INKLING2_LOOP_TEXT["hidden_size"], _most_sources(TINY_INKLING2_LOOP_TEXT)
-    eps = Inkling2UnweightedRMSNorm().eps
+    eps = Inkling2LoopUnweightedRMSNorm().eps
     expected = [(CUDA, *dtypes, width, q, eps, sources) for q in (1, 3, 4) for dtypes in dtype_calls]
     assert sorted(warmed, key=str) == sorted(expected, key=str)
     assert any(f"{len(expected)} warm-up calls" in message for message in messages), messages
@@ -503,9 +544,13 @@ def test_a_run_off_the_kernels_warms_nothing_and_says_why(warmed, monkeypatch, k
     assert len(messages) == 1 and status in messages[0], messages
 
 
-def test_a_model_without_residuals_warms_and_logs_nothing(warmed):
+@pytest.mark.parametrize("name", ["another family", "inkling2_text"])
+def test_a_model_without_minis_residuals_warms_and_logs_nothing(warmed, name):
+    """Another family's model, and Inkling-2-Small's, whose residuals run the matmul form: no compile and no status
+    line. Red for Small when the warm-up reads its residuals, as it does Mini's above."""
+    model = nn.Linear(2, 2) if name == "another family" else _tiny(name)
     with logged_messages(family.logger) as messages:
-        family.warm_attention_residuals(nn.Linear(2, 2))
+        family.warm_attention_residuals(model)
     assert warmed == [] and messages == []
 
 

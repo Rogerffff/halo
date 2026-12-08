@@ -1,7 +1,7 @@
-"""Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form both run, and behind
-``HALO_ATTENTION_RESIDUAL_KERNELS`` the same forward with its backward on the kernel of
+"""Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
+Mini's alone, behind ``HALO_ATTENTION_RESIDUAL_KERNELS``, the same forward with its backward on the kernel of
 ``halo/kernels/block_attention_residual.py``: which calls the kernel can serve (``is_attention_residual_fusable``; any
-other keeps plain autograd), and the load-time warm-up of the variants a model's residuals can meet."""
+other keeps plain autograd), and the load-time warm-up of the variants Mini's residuals can meet."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import math
 import time
 
 import torch
-import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch import nn
 from torch.autograd.function import once_differentiable
@@ -28,9 +27,8 @@ from halo.runtime.ranks import is_global_main_process
 logger = info_logger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_NORM_CLASSES = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+_NORM_CLASSES = (inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,)
 _RESIDUAL_CLASSES = (
-    inkling2_modeling.Inkling2BlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
 )
@@ -185,8 +183,8 @@ def _most_sources(config) -> int:
 
 
 def attention_residual_layouts(model: nn.Module) -> set[tuple]:
-    """``(dtype, hidden size, queries, norm eps, most sources)`` of each attention residual of ``model`` (the decoder
-    layers', the final one and Inkling-2-Mini's message read), read off its config and its query's shape on any device,
+    """``(dtype, hidden size, queries, norm eps, most sources)`` of each Inkling-2-Mini attention residual of ``model``
+    (the decoder layers', the final one and the message read), read off its config and its query's shape on any device,
     meta included: a row in the query's dtype and, where the config names one, a row in the config's."""
     layouts = set()
     for module in model.modules():
@@ -214,9 +212,9 @@ def _log_status(status: str) -> None:
 
 
 def warm_attention_residuals(model: nn.Module) -> None:
-    """Compile on the current CUDA device the backward kernel variants each attention residual of ``model`` can meet,
-    wherever the residuals sit (meta included), so no step compiles one. Rank-local, no collective. Rank 0 logs whether
-    the residuals take the kernel and, if not, why."""
+    """Compile on the current CUDA device the backward kernel variants each Inkling-2-Mini attention residual of
+    ``model`` can meet, wherever the residuals sit (meta included), so no step compiles one; a model without one does
+    nothing. Rank-local, no collective. Rank 0 logs whether the residuals take the kernel and, if not, why."""
     layouts = attention_residual_layouts(model)
     if not layouts:
         return

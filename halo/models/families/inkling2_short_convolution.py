@@ -1,7 +1,7 @@
-"""Inkling 2's short convolutions: the static convolution of a row holding one document on the kernel of
+"""Inkling 2's short convolutions: the static and dynamic convolutions of a packed row with each tap stopped at its
+document's start, on every release; Inkling-2-Mini's static convolution of a row holding one document on the kernel of
 ``halo/kernels/causal_depthwise_conv.py`` behind ``HALO_SHORT_CONVOLUTION_KERNELS`` (``is_short_convolution_fusable``;
-any other call runs upstream's forward), the static and dynamic convolutions of a packed row with each tap stopped at
-its document's start, and the load-time warm-up of the kernel variants a model's convolutions can meet."""
+any other call runs upstream's forward), and the load-time warm-up of the kernel variants Mini's convolutions meet."""
 
 from __future__ import annotations
 
@@ -37,10 +37,7 @@ logger = info_logger(__name__)
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
-_CONVOLUTION_CLASSES = (
-    inkling2_modeling.Inkling2ShortConvolution,
-    inkling2_loop_modeling.Inkling2LoopShortConvolution,
-)
+_CONVOLUTION_CLASSES = (inkling2_loop_modeling.Inkling2LoopShortConvolution,)
 # The reason of a call off CUDA, empty, under a KV cache or of a shape upstream rejects: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty, cached or misshapen input"
 _warned_fallbacks: set[str] = set()
@@ -194,20 +191,38 @@ def is_short_convolution_fusable(
     return False
 
 
-def build_short_convolution_forward(upstream):
+def build_short_convolution_kernel_forward(upstream):
+    """Inkling-2-Mini's static convolution of a row holding one document: on the kernel where
+    ``is_short_convolution_fusable`` admits the call, else ``upstream``."""
+
+    def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if is_short_convolution_fusable(self, hidden_states, cache, conv_mask, kwargs):
+            return causal_depthwise_conv(
+                hidden_states, self.conv1d.weight.squeeze(1), conv_mask, math.sqrt(self.conv_kernel_size + 1)
+            )
+        return upstream(
+            self,
+            hidden_states,
+            dynamic_input,
+            cache=cache,
+            conv_mask=conv_mask,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+
+    return forward
+
+
+def build_short_convolution_forward(single_document):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs on the kernel where ``is_short_convolution_fusable`` admits the call, else the upstream
-    forward."""
+    one document runs ``single_document``: upstream's forward, or on Inkling-2-Mini
+    :func:`build_short_convolution_kernel_forward`'s."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
-            if is_short_convolution_fusable(self, hidden_states, cache, conv_mask, kwargs):
-                return causal_depthwise_conv(
-                    hidden_states, self.conv1d.weight.squeeze(1), conv_mask, math.sqrt(self.conv_kernel_size + 1)
-                )
-            return upstream(
+            return single_document(
                 self,
                 hidden_states,
                 dynamic_input,
@@ -278,8 +293,8 @@ def _run_dtypes(weight_dtype: torch.dtype) -> set[torch.dtype]:
 
 
 def short_convolution_variants(model: nn.Module) -> set[tuple[torch.dtype, torch.dtype, int, int]]:
-    """``(input dtype, weight dtype, taps, channels)`` of each kernel variant the static short convolutions of
-    ``model`` can launch, read off their weights on any device, meta included."""
+    """``(input dtype, weight dtype, taps, channels)`` of each kernel variant Inkling-2-Mini's static short
+    convolutions in ``model`` can launch, read off their weights on any device, meta included."""
     variants = set()
     for module in model.modules():
         if not isinstance(module, _CONVOLUTION_CLASSES) or type(module.conv1d) is not nn.Conv1d:
@@ -302,9 +317,9 @@ def _log_status(status: str) -> None:
 
 
 def warm_short_convolutions(model: nn.Module) -> None:
-    """Compile on the current CUDA device the kernel variants each static short convolution of ``model`` can meet,
-    wherever the convolutions sit (meta included), so no step compiles one. Rank-local, no collective. Rank 0 logs
-    whether the convolutions take the kernel and, if not, why."""
+    """Compile on the current CUDA device the kernel variants each of Inkling-2-Mini's static short convolutions in
+    ``model`` can meet, wherever the convolutions sit (meta included), so no step compiles one; a model without one
+    does nothing. Rank-local, no collective. Rank 0 logs whether the convolutions take the kernel and, if not, why."""
     convolutions = [module for module in model.modules() if isinstance(module, _CONVOLUTION_CLASSES)]
     if not convolutions:
         return

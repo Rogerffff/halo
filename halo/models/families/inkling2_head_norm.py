@@ -1,7 +1,7 @@
-"""Inkling 2's and Inkling-2-Mini's head-vector norms (the query, key and relative-bias L2 clips and the value RMS norm)
-on the kernels of ``halo/kernels/head_vector_norm.py``, behind ``HALO_INKLING2_NORM_KERNELS``: which calls the kernels
-serve (``is_head_norm_fusable``; any other runs upstream's forward, the reference), the patched forwards, and the
-load-time warm-up of each head width."""
+"""Inkling-2-Mini's head-vector norms (the query, key and relative-bias L2 clips and the value RMS norm) on the kernels
+of ``halo/kernels/head_vector_norm.py``, behind ``HALO_INKLING2_NORM_KERNELS``: which calls the kernels serve
+(``is_head_norm_fusable``; any other runs upstream's forward, the reference), the patched forwards, the decoder layer's
+mark on its value norm, and the load-time warm-up of each head width."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import functools
 import time
 
 import torch
-import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch import nn
 
@@ -33,17 +32,14 @@ logger = info_logger(__name__)
 # The reason of a call off CUDA, empty, not bf16, of a shape upstream rejects, or on an RMS norm not marked as a
 # head-vector norm: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty, not bf16, misshapen or not a head-vector norm"
-# Set on each value projection's RMS norm by the decoder layer's forward: upstream's class also normalizes the block
-# residuals' sources and the message gate's inputs, whose widths the warm-up does not cover.
+# Set on each value projection's RMS norm by ``build_value_norm_marking_forward``: upstream's class also normalizes the
+# block residuals' sources and the message gate's inputs, whose widths the warm-up does not cover.
 HEAD_VECTOR_NORM_ATTR = "normalizes_head_vectors"
-_L2_CLIP_CLASSES = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
-_SCALED_L2_CLIP_CLASSES = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
-_LOG_SCALED_L2_CLIP_CLASSES = (
-    inkling2_modeling.Inkling2LogScaledL2Clip,
-    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
-)
-_LOG_SCALE_CLASSES = (inkling2_modeling.Inkling2LogScale, inkling2_loop_modeling.Inkling2LoopLogScale)
-_RMS_NORM_CLASSES = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+_L2_CLIP_CLASSES = (inkling2_loop_modeling.Inkling2LoopL2Clip,)
+_SCALED_L2_CLIP_CLASSES = (inkling2_loop_modeling.Inkling2LoopScaledL2Clip,)
+_LOG_SCALED_L2_CLIP_CLASSES = (inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,)
+_LOG_SCALE_CLASSES = (inkling2_loop_modeling.Inkling2LoopLogScale,)
+_RMS_NORM_CLASSES = (inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,)
 _warned_fallbacks: set[str] = set()
 
 
@@ -196,6 +192,19 @@ def build_rms_norm_forward(upstream):
     return forward
 
 
+def build_value_norm_marking_forward(upstream):
+    """A decoder layer's forward that marks its value projection's RMS norm with ``HEAD_VECTOR_NORM_ATTR``, as it
+    always normalizes head vectors, then runs ``upstream``. Set per call, so a gradient-checkpoint recompute sets it
+    too."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        setattr(self.self_attn.v_proj.norm, HEAD_VECTOR_NORM_ATTR, True)
+        return upstream(self, *args, **kwargs)
+
+    return forward
+
+
 # Per upstream class, by its name past the family prefix: the parameters its forward takes and the builder of the
 # patched forward.
 HEAD_NORM_FORWARDS = (
@@ -215,9 +224,10 @@ def _inactive_reason() -> str | None:
 
 
 def warm_head_norms(model: nn.Module) -> None:
-    """Compile the kernels for a model holding the clips, on the current CUDA device at each head width the config
-    names (query and key, sliding and full, and the relative states), and say on rank 0 whether the kernels serve it.
-    A width that is no power of two compiles nothing: its calls run upstream's forward. Rank-local, no collective."""
+    """Compile the kernels for a model holding Inkling-2-Mini's clips, on the current CUDA device at each head width
+    the config names (query and key, sliding and full, and the relative states), and say on rank 0 whether the kernels
+    serve it; any other model does nothing. A width that is no power of two compiles nothing: its calls run upstream's
+    forward. Rank-local, no collective."""
     clips = _L2_CLIP_CLASSES + _SCALED_L2_CLIP_CLASSES + _LOG_SCALED_L2_CLIP_CLASSES
     if not any(isinstance(module, clips) for module in model.modules()):
         return

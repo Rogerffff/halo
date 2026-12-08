@@ -14,7 +14,10 @@ from typing import NamedTuple
 from unittest import mock
 
 import torch
-from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual, Inkling2UnweightedRMSNorm
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopBlockAttentionResidual,
+    Inkling2LoopUnweightedRMSNorm,
+)
 from triton.runtime.errors import OutOfResources
 
 from halo.kernels import block_attention_residual as kernels
@@ -115,7 +118,7 @@ def knob(value: str):
 
 def kernel_form(blocks, partial, query):
     """The family's kernel path on a frozen residual holding ``query``, with upstream's norm at ``EPS``."""
-    residual = SimpleNamespace(norm=Inkling2UnweightedRMSNorm(EPS), query=query)
+    residual = SimpleNamespace(norm=Inkling2LoopUnweightedRMSNorm(EPS), query=query)
     return attend_with_kernel_backward(residual, blocks, partial)
 
 
@@ -534,10 +537,11 @@ def test_a_token_reads_the_same_in_any_batch_and_repeats_bitwise():
 
 
 def test_the_predicate_admits_frozen_cuda_calls_only():
-    """The family predicate on real CUDA tensors: a frozen bf16 residual takes the kernel backward, and autocast, a
-    trained query or the knob off keep plain autograd. Red when a device or dtype check misreads a CUDA tensor."""
+    """The family predicate on real CUDA tensors: Inkling-2-Mini's frozen bf16 residual takes the kernel backward, and
+    autocast, a trained query or the knob off keep plain autograd. Red when a device or dtype check misreads a CUDA
+    tensor."""
     config = SimpleNamespace(hidden_size=1000, _attn_implementation="eager")
-    module = Inkling2BlockAttentionResidual(config, num_queries=3).to(DEV, torch.bfloat16).requires_grad_(False)
+    module = Inkling2LoopBlockAttentionResidual(config, num_queries=3).to(DEV, torch.bfloat16).requires_grad_(False)
     blocks, partial, _, _ = _case((2, 37), 4, 3, 1000, DTYPE_COMBOS[1])
     query = module.query.view(-1, 1000)
     with knob("1"):

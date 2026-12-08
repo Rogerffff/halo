@@ -6,6 +6,7 @@ import importlib.util
 import pytest
 import torch
 import torch.nn as nn
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2TopKRouter
 
@@ -57,12 +58,20 @@ def test_the_patch_routes_a_run_dtype_weight_in_fp32():
 
 
 def test_apply_installs_the_patch_once(monkeypatch):
-    # Restores the class's forward on teardown, so the patch does not outlive the test.
+    # The upstream router makes the next application patch Inkling 2's module again, over what an earlier test may have
+    # installed. Every forward the module defines and its relative distance are restored on teardown with the router's,
+    # so no second wrapping outlives the test.
+    monkeypatch.setattr(inkling2_modeling, "get_relative_distance", inkling2_modeling.get_relative_distance)
+    for owner in vars(inkling2_modeling).values():
+        if isinstance(owner, type) and owner.__module__ == inkling2_modeling.__name__ and "forward" in vars(owner):
+            monkeypatch.setattr(owner, "forward", vars(owner)["forward"])
     monkeypatch.setattr(Inkling2TopKRouter, "forward", UPSTREAM_ROUTER_FORWARD)
     apply_inkling2_patches()
     assert Inkling2TopKRouter.forward is _router_forward
+    relative_distance = inkling2_modeling.get_relative_distance
     apply_inkling2_patches()
     assert Inkling2TopKRouter.forward is _router_forward
+    assert inkling2_modeling.get_relative_distance is relative_distance
 
 
 if __name__ == "__main__":

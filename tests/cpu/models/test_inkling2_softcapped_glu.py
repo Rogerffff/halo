@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Inkling 2's softcapped SwiGLU patch on CPU: which calls take the kernel and which run upstream's forward
+"""Inkling-2-Mini's softcapped SwiGLU patch on CPU: which calls take the kernel and which run upstream's forward
 (silently when expected, once on rank 0 when not, alike under autocast and either grad mode), both knobs, the warm-up
-and its status line, the EP layer latching the patched forward, and the references the GPU test reads. The kernel
-itself runs in ``tests/gpu/kernels/test_softcapped_glu.py``."""
+and its status line, the EP layer latching the patched forward, Inkling-2-Small's activation left on upstream's
+forward, and the references the GPU test reads. The kernel itself runs in
+``tests/gpu/kernels/test_softcapped_glu.py``."""
 
 import functools
 import logging
@@ -20,11 +21,7 @@ from halo.kernels import fused_glu
 from halo.kernels import softcapped_glu as kernels
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_softcapped_glu as family
-from halo.models.families.inkling2 import (
-    UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD,
-    UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD,
-    apply_inkling2_patches,
-)
+from halo.models.families.inkling2 import UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD, apply_inkling2_patches
 from tests.common.fake_cuda import CudaLike
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -34,10 +31,8 @@ from tests.cpu.models.softcapped_glu_reference import ClosedSoftcappedSwiGLU, bi
 KNOB = "HALO_SOFTCAPPED_GLU"
 # Off the releases' 4 and 25, so a kernel call carrying the config's defaults instead of the module's bounds shows.
 GATE_CAP, UP_CAP = 3.0, 7.5
-FAMILIES = (
-    pytest.param(
-        inkling2_modeling.Inkling2SoftcappedSwiGLU, Inkling2TextConfig, UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD, id="small"
-    ),
+# Inkling-2-Mini's activation alone takes the kernel; Inkling-2-Small's runs upstream's forward, never patched.
+KERNEL_FAMILIES = (
     pytest.param(
         inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
         Inkling2LoopTextConfig,
@@ -123,7 +118,7 @@ def _status_lines(caplog) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_a_cuda_bf16_call_runs_the_kernel_on_the_modules_bounds(kernel_calls, cls, config_cls, upstream):
     """Red without the patch: upstream's forward never calls the kernel."""
     calls, sentinel = kernel_calls
@@ -146,7 +141,7 @@ EXPECTED_FALLBACKS = (
 
 
 @pytest.mark.parametrize("build", EXPECTED_FALLBACKS)
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_expected_fallbacks_run_upstream_silently(kernel_calls, caplog, build, cls, config_cls, upstream):
     """Red if the predicate let one of these through (a kernel call) or logged it (a warning in every CPU run)."""
     calls, _ = kernel_calls
@@ -193,7 +188,7 @@ UNEXPECTED_FALLBACKS = (
 
 
 @pytest.mark.parametrize(("build", "reason"), UNEXPECTED_FALLBACKS)
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_unexpected_fallbacks_run_upstream_and_warn_once(
     kernel_calls, caplog, build, reason, cls, config_cls, upstream
 ):
@@ -212,7 +207,7 @@ def test_unexpected_fallbacks_run_upstream_and_warn_once(
 
 
 @pytest.mark.parametrize("knob", ["HALO_SOFTCAPPED_GLU=0", "HALO_FUSED_GLU=0"])
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_either_knob_off_runs_upstream(kernel_calls, caplog, monkeypatch, knob, cls, config_cls, upstream):
     """Red if a knob stopped reaching the dispatch: this CUDA bf16 call takes the kernel with both on."""
     calls, _ = kernel_calls
@@ -236,7 +231,7 @@ def test_the_family_patches_register_the_warmup_once():
     assert kernel_warmups._warmups.count(family.warm_softcapped_swiglu) == 1
 
 
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_the_warmup_compiles_once_on_the_current_device_at_the_config_width(
     monkeypatch, caplog, cls, config_cls, upstream
 ):
@@ -274,7 +269,7 @@ def test_the_warmup_does_nothing_off_or_without_the_activation(monkeypatch, capl
         assert len(lines) == 1 and "upstream's forward" in lines[0] and case in lines[0], lines
 
 
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_the_predicate_takes_a_call_under_an_autocast_to_the_operand_dtype(
     kernel_calls, caplog, monkeypatch, cls, config_cls, upstream
 ):
@@ -305,7 +300,7 @@ def _grad_dependent_reason(original):
     return reason
 
 
-@pytest.mark.parametrize(("cls", "config_cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
 def test_the_dispatch_is_the_same_with_and_without_grad(kernel_calls, monkeypatch, cls, config_cls, upstream):
     """A reentrant checkpoint runs a layer's first pass under ``no_grad`` and its recompute with grad: both must take
     one path, or the recompute's activations differ from the ones the forward used. Red if the dispatch read grad
@@ -329,24 +324,24 @@ def test_the_dispatch_is_the_same_with_and_without_grad(kernel_calls, monkeypatc
     assert taken(_operands) == [False, True]
 
 
-@pytest.mark.parametrize(
-    ("name", "upstream"),
-    [
-        ("inkling2_text", UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD),
-        ("inkling2_loop_text", UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD),
-    ],
-)
-def test_the_ep_layer_latches_the_patched_forward(kernel_calls, monkeypatch, name, upstream):
-    """The patches apply before the model and its EP layers are built, so each layer's combine latch is the patched
-    forward: on CPU it runs upstream bit for bit, on a CUDA bf16 call the kernel. Red if the latch kept upstream's
-    forward (no kernel call, as the control's latch shows) or the patch moved the CPU result. The warm-up finds the
-    activation inside the layers."""
-    calls, sentinel = kernel_calls
+def _ep_layers(name: str) -> tuple[torch.nn.Module, list]:
+    """A tiny ``name`` model with its MoE blocks replaced by EP layers, built after the patches as a run builds
+    them."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES[name])
     excite_fused_paths(model)
     apply_ep_layers(model, single_process_ep_config())
-    layers = [layer for _, layer in named_ep_layers(model)]
+    return model, [layer for _, layer in named_ep_layers(model)]
+
+
+def test_the_ep_layer_latches_the_patched_forward(kernel_calls, monkeypatch):
+    """The patches apply before the model and its EP layers are built, so each of Inkling-2-Mini's layers latches the
+    patched forward as its combine: on CPU it runs upstream bit for bit, on a CUDA bf16 call the kernel. Red if the
+    latch kept upstream's forward (no kernel call, as the control's latch shows) or the patch moved the CPU result.
+    The warm-up finds the activation inside the layers."""
+    calls, sentinel = kernel_calls
+    upstream = UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD
+    model, layers = _ep_layers("inkling2_loop_text")
     assert layers and model.config.moe_intermediate_size != WARM_WIDTH
     for layer in layers:
         latched = layer._fused_glu_mul.__func__
@@ -360,6 +355,48 @@ def test_the_ep_layer_latches_the_patched_forward(kernel_calls, monkeypatch, nam
     warmed = _record_warmups(monkeypatch)
     family.warm_softcapped_swiglu(model)
     assert warmed == [(CUDA0, torch.bfloat16, model.config.moe_intermediate_size)]
+
+
+def test_smalls_activation_runs_upstream_on_a_call_minis_takes_to_the_kernel(kernel_calls, caplog, monkeypatch):
+    """Inkling-2-Small's activation keeps upstream's forward: on a CUDA bf16 call that Mini's activation of the same
+    bounds takes to the kernel, Small's consults neither the predicate nor the kernel and logs nothing. Red when the
+    patches reach Small's class; Mini's call is the control."""
+    calls, sentinel = kernel_calls
+    checked = []
+    predicate = family.is_softcapped_glu_fusable
+    monkeypatch.setattr(family, "is_softcapped_glu_fusable", lambda *a: checked.append(a) or predicate(*a))
+    small = _module(inkling2_modeling.Inkling2SoftcappedSwiGLU, Inkling2TextConfig)
+    mini = _module(inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU, Inkling2LoopTextConfig)
+    gate, up = _operands()
+    with caplog.at_level(logging.WARNING, logger=family.__name__):
+        out = small(gate, up)
+        assert len(calls) == len(checked) == 0
+        assert mini(gate, up) is sentinel
+        assert len(calls) == len(checked) == 1
+    upstream = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
+    assert not hasattr(upstream, "__wrapped__"), "Small's class carries a patched forward"
+    _assert_upstream_result(out, small, upstream, gate, up)
+    assert _warnings(caplog) == []
+
+
+def test_smalls_ep_layers_latch_upstreams_forward_and_warm_nothing(kernel_calls, monkeypatch, caplog):
+    """Each of Inkling-2-Small's EP layers latches upstream's forward, never the kernel's, and the warm-up compiles
+    nothing and says nothing for the model. Red when the patches reach Small's class, whose latch would then send a
+    CUDA bf16 combine to the kernel; Mini's layers above are the control."""
+    calls, _ = kernel_calls
+    model, layers = _ep_layers("inkling2_text")
+    assert layers
+    upstream = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
+    assert not hasattr(upstream, "__wrapped__") and upstream.__module__ == inkling2_modeling.__name__
+    for layer in layers:
+        assert layer._fused_glu_mul.__func__ is upstream
+        gate, up = _operands()
+        assert bits_equal(_plain(layer._glu_combine(gate, up)), upstream(layer.act_fn, _plain(gate), _plain(up))).all()
+    assert calls == []
+    warmed = _record_warmups(monkeypatch)
+    with caplog.at_level(logging.INFO, logger=family.__name__):
+        family.warm_softcapped_swiglu(model)
+    assert warmed == [] and _status_lines(caplog) == []
 
 
 def _swapped_bounds(gate, up, gate_cap, up_cap):

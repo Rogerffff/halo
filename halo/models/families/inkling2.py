@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype (the gates on the tanh-gated mix kernels where a call allows), the compact relative logits
-``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document (a static
-one's other rows on Halo's kernel), the block and message attention residuals as plain matmuls (their backward on
-Halo's kernel where a call allows), and the softcapped SwiGLU and head-vector norms on Halo's kernels."""
+gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
+stop at the start of each packed document, and the block and message attention residuals as plain matmuls. Mini's
+copies alone run on Halo's kernels where a call allows: the residuals' backward, the message gates, a static
+convolution's rows holding one document, the softcapped SwiGLU and the head-vector norms."""
 
 from __future__ import annotations
 
@@ -22,7 +22,11 @@ from halo.models.families.inkling2_block_residual import (
     is_attention_residual_fusable,
     warm_attention_residuals,
 )
-from halo.models.families.inkling2_head_norm import HEAD_NORM_FORWARDS, HEAD_VECTOR_NORM_ATTR, warm_head_norms
+from halo.models.families.inkling2_head_norm import (
+    HEAD_NORM_FORWARDS,
+    build_value_norm_marking_forward,
+    warm_head_norms,
+)
 from halo.models.families.inkling2_message_gate import (
     fused_message_gate_forward,
     is_message_gate_fusable,
@@ -31,6 +35,7 @@ from halo.models.families.inkling2_message_gate import (
 from halo.models.families.inkling2_short_convolution import (
     build_dynamic_short_convolution_forward,
     build_short_convolution_forward,
+    build_short_convolution_kernel_forward,
     warm_short_convolutions,
 )
 from halo.models.families.inkling2_softcapped_glu import build_softcapped_swiglu_forward, warm_softcapped_swiglu
@@ -46,13 +51,11 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
-UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
-UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
 UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
+UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
 UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopShortConvolution.forward
 UPSTREAM_HEAD_NORM_FORWARDS = {
-    f"{prefix}{name}": getattr(modeling, f"{prefix}{name}").forward
-    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+    f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
     for name, _, _ in HEAD_NORM_FORWARDS
 }
 
@@ -70,16 +73,21 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states as two matmuls and a softmax over the blocks, whose
-    backward runs on the block attention residual kernel where ``is_attention_residual_fusable`` admits the call. Under
-    SDPA the memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times
-    this peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the
-    same two matmuls."""
+    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
+    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
+    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
+    matmuls."""
+    return attention_residual_matmul_form(self, block_states, partial_block_states).unbind(-2)
+
+
+def _block_attention_residual_kernel_forward(self, block_states, partial_block_states):
+    """Inkling-2-Mini's: :func:`_block_attention_residual_forward`, its backward on the block attention residual kernel
+    where ``is_attention_residual_fusable`` admits the call."""
     if is_attention_residual_fusable(self, block_states, partial_block_states, attention_residual_queries(self)):
         attended = attend_with_kernel_backward(self, block_states, partial_block_states)
         # A lone query's squeeze hands its gradient back as a view, where unbind's backward would stack a copy.
         return (attended.squeeze(-2),) if attended.shape[-2] == 1 else attended.unbind(-2)
-    return attention_residual_matmul_form(self, block_states, partial_block_states).unbind(-2)
+    return _block_attention_residual_forward(self, block_states, partial_block_states)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -153,8 +161,7 @@ def _relative_position_bias_forward(upstream):
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer.
-    Also marks the value projection's RMS norm as one over head vectors, which it always is."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -163,7 +170,6 @@ def _decoder_layer_forward(upstream):
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
-        setattr(attention.v_proj.norm, HEAD_VECTOR_NORM_ATTR, True)
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = (
             attention.k_proj.sconv,
@@ -183,94 +189,104 @@ def _decoder_layer_forward(upstream):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+_DECODER_LAYERS = ("SlidingDecoderLayer", "FullDecoderLayer")
+_LOOP_DECODER_LAYERS = ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer")
 
 
-def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
-    """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
+def _baseline_forwards(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> dict:
+    """Per class name past ``prefix`` (``Inkling2``, ``Inkling2Loop``), the forward every Inkling 2 release runs, each
+    upstream forward it replaces checked first."""
 
     def cls(name: str):
         return getattr(modeling, f"{prefix}{name}")
 
-    router = cls("TopKRouter")
-    if router.forward is _router_forward:
-        return
-    upstream = {
-        "relative_distance": modeling.get_relative_distance,
-        "relative_position_bias": cls("RelativePositionBias").forward,
-        "short_convolution": cls("ShortConvolution").forward,
-        "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
-        "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
-    }
-    verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
+    verify_upstream_parameters(cls("TopKRouter").forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
-        upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
-    )
-    verify_upstream_parameters(
-        upstream["relative_position_bias"],
+        cls("RelativePositionBias").forward,
         ("self", "hidden_states", "relative_distance", "position_ids"),
         "_relative_position_bias_forward",
     )
     verify_upstream_parameters(
-        upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "build_short_convolution_forward"
+        cls("ShortConvolution").forward, _CONVOLUTION_PARAMETERS, "build_short_convolution_forward"
     )
     verify_upstream_parameters(
-        upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "build_dynamic_short_convolution_forward"
+        cls("DynamicShortConvolution").forward, _CONVOLUTION_PARAMETERS, "build_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    return {
+        "TopKRouter": _router_forward,
+        "BlockAttentionResidual": _block_attention_residual_forward,
+        "RelativePositionBias": _relative_position_bias_forward(cls("RelativePositionBias").forward),
+        "ShortConvolution": build_short_convolution_forward(cls("ShortConvolution").forward),
+        "DynamicShortConvolution": build_dynamic_short_convolution_forward(cls("DynamicShortConvolution").forward),
+        **{name: _decoder_layer_forward(cls(name).forward) for name in decoder_layers},
+    }
+
+
+def _mini_kernel_forwards(baseline: dict) -> dict:
+    """Per class name past ``Inkling2Loop``, Inkling-2-Mini's forwards on Halo's kernels where a call allows, each
+    running the ``baseline`` forward or upstream's on any other call, each upstream forward it replaces checked
+    first."""
+
+    def cls(name: str):
+        return getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
+
     verify_upstream_parameters(
-        upstream["softcapped_swiglu"], ("self", "gate", "up"), "build_softcapped_swiglu_forward"
+        cls("MessageAttentionResidual").forward,
+        ("self", "block_states", "partial_block_states", "loop_layer_idx"),
+        "_message_attention_residual_forward",
+    )
+    verify_upstream_parameters(
+        cls("MessageGate").forward, ("self", "hidden_states", "message"), "_message_gate_forward"
+    )
+    verify_upstream_parameters(
+        cls("SoftcappedSwiGLU").forward, ("self", "gate", "up"), "build_softcapped_swiglu_forward"
     )
     for name, parameters, build in HEAD_NORM_FORWARDS:
         verify_upstream_parameters(cls(name).forward, parameters, build.__name__)
-    patch_layer_forward(router, _router_forward)
-    modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
-    patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
-    patch_layer_forward(
-        cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
+    return {
+        "BlockAttentionResidual": _block_attention_residual_kernel_forward,
+        "MessageAttentionResidual": _message_attention_residual_forward,
+        "MessageGate": _message_gate_forward,
+        "ShortConvolution": build_short_convolution_forward(
+            build_short_convolution_kernel_forward(cls("ShortConvolution").forward)
+        ),
+        "SoftcappedSwiGLU": build_softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward),
+        **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS},
+        **{name: build_value_norm_marking_forward(baseline[name]) for name in _DECODER_LAYERS + _LOOP_DECODER_LAYERS},
+    }
+
+
+def _patch_module(modeling, prefix: str, forwards: dict) -> None:
+    """``modeling``'s uncached relative distance and each class ``forwards`` names past ``prefix``, replaced."""
+    verify_upstream_parameters(
+        modeling.get_relative_distance, ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
-    patch_layer_forward(cls("ShortConvolution"), build_short_convolution_forward(upstream["short_convolution"]))
-    patch_layer_forward(
-        cls("DynamicShortConvolution"), build_dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
-    )
-    patch_layer_forward(cls("SoftcappedSwiGLU"), build_softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
-    for name, _, build in HEAD_NORM_FORWARDS:
-        patch_layer_forward(cls(name), build(cls(name).forward))
-    for name in decoder_layers:
-        layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    modeling.get_relative_distance = _relative_distance_forward(modeling.get_relative_distance)
+    for name, forward in forwards.items():
+        patch_layer_forward(getattr(modeling, f"{prefix}{name}"), forward)
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of the attention
-    residual, message gate, softcapped SwiGLU, short convolution and head-vector norm kernels registered."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once: the baseline forwards on both, Mini's kernel
+    forwards over them on Mini alone, and the load-time warm-ups of Mini's kernels registered."""
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_softcapped_swiglu)
     register_kernel_warmup(warm_short_convolutions)
     register_kernel_warmup(warm_head_norms)
-    _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
-    message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
-    message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
-    if message_residual.forward is not _message_attention_residual_forward:
-        verify_upstream_parameters(
-            message_residual.forward,
-            ("self", "block_states", "partial_block_states", "loop_layer_idx"),
-            "_message_attention_residual_forward",
+    if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
+        _patch_module(
+            inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)
         )
-        verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
-    _patch_module(
-        inkling2_loop_modeling,
-        "Inkling2Loop",
-        ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
-    )
-    if message_residual.forward is not _message_attention_residual_forward:
-        patch_layer_forward(message_residual, _message_attention_residual_forward)
-        patch_layer_forward(message_gate, _message_gate_forward)
+    if inkling2_loop_modeling.Inkling2LoopTopKRouter.forward is not _router_forward:
+        baseline = _baseline_forwards(inkling2_loop_modeling, "Inkling2Loop", _DECODER_LAYERS + _LOOP_DECODER_LAYERS)
+        _patch_module(inkling2_loop_modeling, "Inkling2Loop", baseline | _mini_kernel_forwards(baseline))
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
-    for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
+    for name in _LOOP_DECODER_LAYERS:
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)

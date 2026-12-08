@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Inkling 2's short convolution patches on CPU: which static convolution calls take the causal depthwise convolution
-kernel and which run upstream's forward (silently when expected, once on rank 0 when not, alike in either grad mode),
-the knob, the packed-row path the kernel never takes, the warm-up and its status line, and what the kernel refuses.
+"""Inkling 2's short convolution patches on CPU: which of Inkling-2-Mini's static convolution calls take the causal
+depthwise convolution kernel and which run upstream's forward (silently when expected, once on rank 0 when not, alike
+in either grad mode), Inkling-2-Small's left on upstream's, the knob, the packed-row path either release runs and the
+kernel never takes, the warm-up and its status line, and what the kernel refuses.
 Upstream's ``causal_conv1d_fn`` captures a stand-in causal-conv1d, as on a host with the package; the kernel itself
 runs in ``tests/gpu/kernels/test_causal_depthwise_conv.py``."""
 
@@ -38,10 +39,12 @@ CHANNELS = 32
 BATCH, TOKENS = 2, 7
 SMALL = inkling2_modeling.Inkling2ShortConvolution
 MINI = inkling2_loop_modeling.Inkling2LoopShortConvolution
+# Both releases stop a packed row's taps at its documents; Inkling-2-Mini's alone take the kernel.
 FAMILIES = (
     pytest.param(SMALL, UPSTREAM_SHORT_CONVOLUTION_FORWARD, id="small"),
     pytest.param(MINI, UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD, id="mini"),
 )
+KERNEL_FAMILIES = FAMILIES[1:]
 CUDA0 = torch.device("cuda", 0)
 BF16, FP32 = torch.bfloat16, torch.float32
 
@@ -61,6 +64,11 @@ class _ShardedWeight(nn.Parameter):
 
 class _WrappedConv(nn.Conv1d):
     """A Conv1d subclass, as a wrapper replacing the module would be."""
+
+
+class _ForeignConvolution(MINI):
+    """Mini's convolution under a modeling module that captured no ``causal_conv1d_fn``, as a remote-code copy's may
+    not, so its upstream runs torch's conv1d."""
 
 
 class _AccelerateHook:
@@ -119,7 +127,7 @@ def kernel_calls(monkeypatch):
     return calls, sentinel
 
 
-def _convolution(cls=SMALL, channels=CHANNELS, taps=4, *, seed=0) -> nn.Module:
+def _convolution(cls=MINI, channels=CHANNELS, taps=4, *, seed=0) -> nn.Module:
     """A frozen static convolution, as under LoRA, whose taps are well off upstream's 0.02 init."""
     torch.manual_seed(seed)
     module = cls(channels, taps, layer_idx=0, conv_idx=0)
@@ -163,7 +171,7 @@ def _status_lines(caplog) -> list[str]:
 
 @pytest.mark.parametrize("weight_dtype", [FP32, BF16], ids=["fp32 weight", "bf16 weight"])
 @pytest.mark.parametrize("masked", [False, True], ids=["no mask", "padding mask"])
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_a_frozen_cuda_call_runs_the_kernel_on_the_modules_weight_and_divisor(
     kernel_calls, weight_dtype, masked, cls, upstream
 ):
@@ -180,6 +188,27 @@ def test_a_frozen_cuda_call_runs_the_kernel_on_the_modules_weight_and_divisor(
     assert divisor == 2.0
 
 
+def test_smalls_static_convolution_runs_upstream_on_a_call_minis_takes_to_the_kernel(
+    kernel_calls, caplog, monkeypatch
+):
+    """Inkling-2-Small's static convolution of a row holding one document runs upstream's forward: on a frozen CUDA
+    bf16 call that Mini's convolution of the same weight takes to the kernel, Small's consults neither the predicate
+    nor the kernel and logs nothing. Red when Small's class takes Mini's forward; Mini's call is the control."""
+    calls, sentinel = kernel_calls
+    checked = []
+    predicate = family.is_short_convolution_fusable
+    monkeypatch.setattr(family, "is_short_convolution_fusable", lambda *a: checked.append(a) or predicate(*a))
+    small, mini = _convolution(SMALL), _convolution(MINI)
+    x = _hidden()
+    with caplog.at_level(logging.WARNING, logger=family.__name__):
+        out = small(x, conv_mask=_padding())
+        assert len(calls) == len(checked) == 0
+        assert mini(x, conv_mask=_padding()) is sentinel
+        assert len(calls) == len(checked) == 1
+    _assert_upstream_result(out, small, UPSTREAM_SHORT_CONVOLUTION_FORWARD, x, conv_mask=_padding())
+    assert _warnings(caplog) == []
+
+
 EXPECTED_FALLBACKS = (
     pytest.param(lambda: ((_hidden(cuda=False),), {}), id="cpu"),
     pytest.param(lambda: ((_hidden(batch=0),), {}), id="empty"),
@@ -188,7 +217,7 @@ EXPECTED_FALLBACKS = (
 
 
 @pytest.mark.parametrize("build", EXPECTED_FALLBACKS)
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_expected_fallbacks_run_upstream_silently(kernel_calls, caplog, build, cls, upstream):
     """Red if the predicate let one of these through (a kernel call) or logged it (a warning in every CPU run and
     every decoding step)."""
@@ -282,7 +311,7 @@ UNEXPECTED_FALLBACKS = (
 
 
 @pytest.mark.parametrize(("build", "reason"), UNEXPECTED_FALLBACKS)
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_unexpected_fallbacks_run_upstream_and_warn_once(kernel_calls, caplog, build, reason, cls, upstream):
     """Red if the kernel took a call it would get wrong (it computes no weight gradient, reads no seq_idx, adds no
     bias, fires no hook and takes two to four taps of a plain Conv1d weight, a bf16 or fp32 input on which upstream
@@ -320,7 +349,7 @@ UPSTREAM_ON_TORCH = (
 
 
 @pytest.mark.parametrize("on_torch", UPSTREAM_ON_TORCH)
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_a_call_upstream_runs_on_torchs_conv1d_runs_upstream_and_warns_once(
     kernel_calls, caplog, monkeypatch, on_torch, cls, upstream
 ):
@@ -349,7 +378,7 @@ CHANNEL_LAST_LAYOUTS = (
 
 
 @pytest.mark.parametrize("build", CHANNEL_LAST_LAYOUTS)
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_inputs_upstream_runs_on_the_channel_last_kernel_take_the_kernel(kernel_calls, build, cls, upstream):
     """Control for the layout fallbacks: red if the predicate refused an input of more than one channel at unit
     stride with tokens further apart, on which upstream runs causal-conv1d's channel-last kernel."""
@@ -369,7 +398,7 @@ def _cuda_autocast():
         torch.set_autocast_enabled("cuda", False)
 
 
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_a_call_under_autocast_runs_upstream_and_warns_once(kernel_calls, caplog, cls, upstream):
     """Where causal-conv1d is absent, upstream's convolution is torch's conv1d, which autocast runs in its dtype. Red
     if the predicate ignored autocast; the premise is that the same call outside it takes the kernel."""
@@ -386,7 +415,7 @@ def test_a_call_under_autocast_runs_upstream_and_warns_once(kernel_calls, caplog
     assert module(x) is sentinel and len(calls) == 1
 
 
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_hooks_fire_alike_on_either_path(kernel_calls, monkeypatch, cls, upstream):
     """Upstream reads ``conv1d``'s weight without calling the module, so a hook on ``conv1d`` fires on neither path
     and one on the convolution fires on both: the predicate checks accelerate's hook alone, which upstream's forward
@@ -412,7 +441,7 @@ def test_hooks_fire_alike_on_either_path(kernel_calls, monkeypatch, cls, upstrea
     assert fired == {"conv1d": 0, "convolution": 2}
 
 
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_the_knob_off_runs_upstream(kernel_calls, caplog, monkeypatch, cls, upstream):
     """Red if the knob stopped reaching the dispatch: this call takes the kernel with it on."""
     calls, _ = kernel_calls
@@ -512,14 +541,16 @@ def _record_warmups(monkeypatch) -> list[tuple]:
 
 
 def _convolutions() -> nn.Module:
-    """Convolutions as a model holds them: the release's fp32 pin at two widths sharing one variant set, a bf16 one of
-    three taps, and one of five taps the kernel does not take."""
+    """Convolutions as a model holds them: two at the release's fp32 pin sharing one variant set, a bf16 one of three
+    taps, one of five taps the kernel does not take, and Inkling-2-Small's of another width, which runs upstream's
+    forward and so compiles nothing."""
     return nn.ModuleList(
         [
-            _convolution(SMALL, channels=64),
             _convolution(MINI, channels=64),
+            _convolution(MINI, channels=64, seed=1),
             _convolution(MINI, channels=48, taps=3).to(BF16),
-            _convolution(SMALL, channels=80, taps=5),
+            _convolution(MINI, channels=80, taps=5),
+            _convolution(SMALL, channels=96),
         ]
     )
 
@@ -527,8 +558,9 @@ def _convolutions() -> nn.Module:
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 def test_the_warmup_compiles_each_variant_the_convolutions_can_meet(monkeypatch, caplog, device):
     """An fp32 weight meets bf16 and fp32 inputs, and under FSDP2's mixed precision a bf16 unsharded weight; a bf16
-    weight meets bf16 only. Red if a variant a step can launch went unwarmed, a variant was warmed per module or for
-    taps the kernel refuses, the warm-up read weights it cannot on meta, or the load said nothing."""
+    weight meets bf16 only. Red if a variant a step can launch went unwarmed, a variant was warmed per module, for taps
+    the kernel refuses or for Inkling-2-Small's convolution, the warm-up read weights it cannot on meta, or the load
+    said nothing."""
     warmed = _record_warmups(monkeypatch)
     with torch.device(device):
         model = _convolutions()
@@ -570,17 +602,30 @@ def test_the_warmup_does_nothing_off_or_without_a_convolution(monkeypatch, caplo
 
 
 def test_the_warmup_skips_the_convolutions_whose_upstream_runs_torchs_conv1d(monkeypatch, caplog):
-    """Mini's upstream on torch's conv1d: only Small's convolutions are warmed, its 64-channel four-tap variants. Red
-    if the warm-up compiled for a convolution whose calls run upstream's forward, or skipped every convolution for
-    one such module."""
+    """A convolution whose modeling module runs torch's conv1d beside Mini's own: only Mini's are warmed, the
+    foreign one's 112-channel variants left out. Red if the warm-up compiled for a convolution whose calls run
+    upstream's forward, or skipped every convolution for one such module."""
     warmed = _record_warmups(monkeypatch)
-    _capture(monkeypatch, inkling2_loop_modeling, None)
+    model = nn.ModuleList([*_convolutions(), _convolution(_ForeignConvolution, channels=112)])
     with caplog.at_level(logging.INFO, logger=family.__name__):
-        family.warm_short_convolutions(_convolutions())
-    expected = [(CUDA0, x, w, 4, 64) for x in (BF16, FP32) for w in (BF16, FP32)]
+        family.warm_short_convolutions(model)
+    expected = [(CUDA0, x, w, 4, 64) for x in (BF16, FP32) for w in (BF16, FP32)] + [(CUDA0, BF16, BF16, 3, 48)]
     assert sorted(warmed, key=str) == sorted(expected, key=str)
     lines = _status_lines(caplog)
-    assert len(lines) == 1 and "4 warm-up calls" in lines[0], lines
+    assert len(lines) == 1 and "5 warm-up calls" in lines[0], lines
+
+
+def test_a_model_holding_smalls_convolutions_alone_warms_and_logs_nothing(monkeypatch, caplog):
+    """Inkling-2-Small's static convolutions run upstream's forward, so a model of them compiles nothing and says
+    nothing, as another family's. Red if the warm-up read them; Mini's of the same widths are the control that these
+    convolutions warm on Mini."""
+    warmed = _record_warmups(monkeypatch)
+    widths = ((64, 4), (48, 3))
+    with caplog.at_level(logging.INFO, logger=family.__name__):
+        family.warm_short_convolutions(nn.ModuleList([_convolution(SMALL, c, t) for c, t in widths]))
+        assert warmed == [] and _status_lines(caplog) == []
+        family.warm_short_convolutions(nn.ModuleList([_convolution(MINI, c, t) for c, t in widths]))
+    assert warmed and len(_status_lines(caplog)) == 1
 
 
 def _grad_dependent_reason(original):
@@ -590,7 +635,7 @@ def _grad_dependent_reason(original):
     return reason
 
 
-@pytest.mark.parametrize(("cls", "upstream"), FAMILIES)
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
 def test_the_dispatch_is_the_same_with_and_without_grad(kernel_calls, monkeypatch, cls, upstream):
     """A reentrant checkpoint runs a layer's first pass under ``no_grad`` and its recompute with grad: both must take
     one path, or the recompute's activations differ from the ones the forward used. Red if the dispatch read grad

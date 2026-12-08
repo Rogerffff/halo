@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
 residual, 8,192 tokens, one and three queries: the matmul forward matches upstream's residual and peaks no higher, and
-with the query frozen the kernel path keeps its values bit for bit, its backward on the kernel, in no more memory. Then
-tiny Inkling-2-Mini end to end: the LoRA row's trainable set on the kernel, a trained query on plain autograd,
-decoding, row shapes, checkpointing and FSDP2, each with a planted fault."""
+with the query frozen Small's residual keeps it and plain autograd. At Inkling-2-Mini's width (2304) over its four
+finished blocks, with the query frozen, the kernel path keeps the matmul form's values bit for bit, its backward on the
+kernel, in no more memory. Then tiny Inkling-2-Mini end to end: the LoRA row's trainable set on the kernel, a trained
+query on plain autograd, decoding, row shapes, checkpointing and FSDP2, each with a planted fault; and tiny
+Inkling-2-Small, whose residuals reach no kernel and keep the knob-off step's bits."""
 
 import copy
 import os
@@ -18,11 +20,17 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopBlockAttentionResidual
 
 from halo.kernels.block_attention_residual import block_attention_residual_backward
 from halo.models.families import inkling2 as inkling2_family
 from halo.models.families import inkling2_block_residual
-from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
+from halo.models.families.inkling2 import (
+    UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
+    _block_attention_residual_forward,
+    _block_attention_residual_kernel_forward,
+    apply_inkling2_patches,
+)
 from halo.models.families.inkling2_block_residual import attend_with_kernel_backward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, worst_relative_l2
@@ -33,6 +41,8 @@ from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 DEV = "cuda"
 HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
+# Inkling-2-Mini's width and the finished blocks of its final residual, one per six of its 24 layers.
+MINI_HIDDEN, MINI_BLOCKS = 2304, 4
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 LORA_ROW = REPO_ROOT / "examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"
 # The two residual backwards differ by fp32 summation order (about 1e-6); a planted fault moves these by far more.
@@ -67,19 +77,24 @@ def _scored(forward, module, block_states, partial, probe):
     return outputs.detach(), (block_states.grad.float(), partial.grad.clone()), seconds, peak
 
 
-def _wide_residual(num_queries: int, *, frozen: bool):
-    """Small's widest residual, its inputs (the finished blocks in the run dtype, the partial block in fp32) and a
-    probe."""
-    config = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager")
-    module = Inkling2BlockAttentionResidual(config, num_queries=num_queries).to(DEV)
+def _wide_residual(num_queries: int, *, frozen: bool, mini: bool = False):
+    """Small's widest residual, or Mini's, its inputs (the finished blocks in the run dtype, the partial block in fp32)
+    and a probe."""
+    cls, hidden, blocks = (
+        (Inkling2LoopBlockAttentionResidual, MINI_HIDDEN, MINI_BLOCKS)
+        if mini
+        else (Inkling2BlockAttentionResidual, HIDDEN, BLOCKS)
+    )
+    config = SimpleNamespace(hidden_size=hidden, _attn_implementation="eager")
+    module = cls(config, num_queries=num_queries).to(DEV)
     generator = torch.Generator(device=DEV).manual_seed(num_queries)
     torch.nn.init.normal_(module.query, std=1.0, generator=generator)
     module.requires_grad_(not frozen)
     block_states = torch.randn(
-        1, TOKENS, BLOCKS, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=generator
+        1, TOKENS, blocks, hidden, device=DEV, dtype=torch.bfloat16, generator=generator
     ).requires_grad_()
-    partial = torch.randn(1, TOKENS, HIDDEN, device=DEV, generator=generator).requires_grad_()
-    probe = torch.randn(num_queries, 1, TOKENS, HIDDEN, device=DEV, generator=generator)
+    partial = torch.randn(1, TOKENS, hidden, device=DEV, generator=generator).requires_grad_()
+    probe = torch.randn(num_queries, 1, TOKENS, hidden, device=DEV, generator=generator)
     return module, block_states, partial, probe
 
 
@@ -114,16 +129,16 @@ def _zero_query_backward(grad_out, blocks, partial, query, eps):
 
 
 def check_a_frozen_query_keeps_its_values_and_runs_its_backward_on_the_kernel(num_queries: int) -> None:
-    """M7. With the query frozen the kernel path's outputs are the matmul form's bit for bit, its gradients match
-    upstream's and it peaks no higher than the matmul form. Red when the frozen residual leaves the kernel (no backward
-    launched), a forward value moves, a gradient drifts or the peak rises; the planted zero query in the backward must
-    break the gradients' agreement."""
-    module, block_states, partial, probe = _wide_residual(num_queries, frozen=True)
+    """M7. Mini's widest residual with the query frozen: the kernel path's outputs are the matmul form's bit for bit,
+    its gradients match upstream's and it peaks no higher than the matmul form. Red when the frozen residual leaves the
+    kernel (no backward launched), a forward value moves, a gradient drifts or the peak rises; the planted zero query
+    in the backward must break the gradients' agreement. Upstream's Inkling 2 forward is Mini's line for line."""
+    module, block_states, partial, probe = _wide_residual(num_queries, frozen=True, mini=True)
     runs = {}
     for name, forward, mode in (
         ("upstream", UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, "0"),
-        ("matmul", _block_attention_residual_forward, "0"),
-        ("kernel", _block_attention_residual_forward, "1"),
+        ("matmul", _block_attention_residual_kernel_forward, "0"),
+        ("kernel", _block_attention_residual_kernel_forward, "1"),
     ):
         with knob(mode), kernel_backwards() as launches:
             _scored(forward, module, block_states, partial, probe)
@@ -140,8 +155,23 @@ def check_a_frozen_query_keeps_its_values_and_runs_its_backward_on_the_kernel(nu
     torch.testing.assert_close(kernel[1][1], upstream[1][1], rtol=1e-4, atol=1e-4)
     assert kernel[3] <= matmul[3], f"the kernel path peaks at {kernel[3]:.2f} GiB, the matmul form at {matmul[3]:.2f}"
     with knob("1"), kernel_backwards(_zero_query_backward):
-        planted = _scored(_block_attention_residual_forward, module, block_states, partial, probe)
+        planted = _scored(_block_attention_residual_kernel_forward, module, block_states, partial, probe)
     assert fro_rel_err(planted[1][0], upstream[1][0]) > 1e-2, "control: a zero query in the backward matched upstream"
+
+
+def check_smalls_frozen_residual_keeps_plain_autograd(num_queries: int) -> None:
+    """Small's widest residual with the query frozen, called through its class: with the knob on it launches no kernel
+    backward, and its outputs and input gradients are the knob-off call's bit for bit. Red when Small's class takes the
+    kernel path, whose backward M7 counts under the same instrument."""
+    module, block_states, partial, probe = _wide_residual(num_queries, frozen=True)
+    runs = {}
+    for mode in ("0", "1"):
+        with knob(mode), kernel_backwards() as launches:
+            runs[mode] = _scored(torch.nn.Module.__call__, module, block_states, partial, probe)
+        assert launches.call_count == 0, f"knob {mode}: {launches.call_count} kernel backwards on Small's residual"
+    on, off = runs["1"], runs["0"]
+    assert torch.equal(on[0], off[0]), "the knob moved an output of Small's residual"
+    assert all(torch.equal(a, b) for a, b in zip(on[1], off[1], strict=True)), "the knob moved an input gradient"
 
 
 def expected_kernel_backwards(text_config) -> int:
@@ -362,8 +392,53 @@ def check_fsdp2_matches_a_plain_run():
     _assert_fault_is_caught(_loss_and_grads(sharded, batch, "1", fault=_zero_query_backward), stock, "fsdp2")
 
 
+def _small_step(model, batch: dict, mode: str) -> tuple:
+    """Loss, logits, every gradient and the calls into the kernel path (its entry and its backward) of one step under
+    the knob at ``mode``."""
+    model.zero_grad(set_to_none=True)
+    with (
+        knob(mode),
+        kernel_backwards() as launches,
+        mock.patch.object(
+            inkling2_family, "attend_with_kernel_backward", wraps=attend_with_kernel_backward
+        ) as entries,
+    ):
+        out = model(**batch, use_cache=False)
+        out.loss.backward()
+    grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+    return out.loss.detach(), out.logits.detach(), grads, entries.call_count + launches.call_count
+
+
+def check_smalls_residuals_reach_no_kernel():
+    """M9. Tiny Inkling-2-Small in fp32 with its queries frozen, the trainable set on which Mini's residuals take the
+    kernel: on a row of one document, a packed row and under both checkpointing modes, with the knob on no residual
+    call enters the kernel path or launches its backward, and the loss, logits and every gradient are the knob-off
+    step's bit for bit. Red when one of Small's residuals takes the kernel path, whose calls M1 to M8 count on Mini
+    under the same instruments."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"])
+    excite_fused_paths(model)
+    model.to(DEV)
+    for name, param in model.named_parameters():
+        param.requires_grad_(not name.endswith(".query"))
+    cases = {"one document": _batch(model.config), "packed": _batch(model.config, (1, 74), packed=True)}
+    for reentrant in (None, True, False):
+        if reentrant is not None:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+            model.train()
+        for rows, batch in cases.items():
+            label = f"{rows}, " + ("no checkpointing" if reentrant is None else f"reentrant={reentrant}")
+            off, on = _small_step(model, batch, "0"), _small_step(model, batch, "1")
+            assert on[3] == off[3] == 0, f"{label}: the kernel path ran {on[3]} times on Small"
+            assert on[2] and on[2].keys() == off[2].keys(), f"{label}: {sorted(on[2].keys() ^ off[2].keys())}"
+            assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1]), f"{label}: the loss or logits moved"
+            differ = [name for name, grad in off[2].items() if not torch.equal(on[2][name], grad)]
+            assert not differ, f"{label}: {len(differ)} gradients moved, first {differ[:3]}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
+    apply_inkling2_patches()
     checks: dict[str, bool] = {}
     record_check(checks, "one_query", lambda: check_matches_upstream_in_no_more_memory(1))
     record_check(checks, "three_queries", lambda: check_matches_upstream_in_no_more_memory(3))
@@ -373,6 +448,9 @@ def run(ctx) -> dict:
     frozen = check_a_frozen_query_keeps_its_values_and_runs_its_backward_on_the_kernel
     record_check(checks, "frozen_one_query", lambda: frozen(1))
     record_check(checks, "frozen_three_queries", lambda: frozen(3))
+    small_frozen = check_smalls_frozen_residual_keeps_plain_autograd
+    record_check(checks, "small_frozen_one_query", lambda: small_frozen(1))
+    record_check(checks, "small_frozen_three_queries", lambda: small_frozen(3))
     record_check(checks, "lora_row_on_kernels", check_the_lora_row_runs_on_the_kernels)
     record_check(checks, "trained_query_matmul", check_a_trained_query_keeps_the_matmul_form)
     record_check(checks, "cached_decoding", check_decoding_with_a_cache_matches)
@@ -384,6 +462,7 @@ def run(ctx) -> dict:
             lambda: check_checkpointing_matches_the_plain_backward(reentrant),
         )
     record_check(checks, "fsdp2", check_fsdp2_matches_a_plain_run)
+    record_check(checks, "small_reaches_no_kernel", check_smalls_residuals_reach_no_kernel)
     return {"checks": checks}
 
 

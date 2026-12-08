@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""Inkling 2's static short convolutions on the causal depthwise convolution kernel in tiny bf16 models: the LoRA
-row's step on both families equal bit for bit to the knob-off step on both of causal-conv1d's backward paths, one
-forward launch per call and one backward launch per call recording a gradient; trained weights and autocast on
-upstream's path; row shapes, padding, packed rows, checkpointing, FSDP2 and decoding. Each check where the kernel
-runs has a planted fault the comparison must see."""
+"""Inkling-2-Mini's static short convolutions on the causal depthwise convolution kernel in tiny bf16 models: the
+LoRA row's step equal bit for bit to the knob-off step on both of causal-conv1d's backward paths, one forward launch
+per call and one backward launch per call recording a gradient; trained weights and autocast on upstream's path; row
+shapes, padding, packed rows, checkpointing, FSDP2 and decoding. Each check where the kernel runs has a planted fault
+the comparison must see. Inkling-2-Small's LoRA row launches no kernel and keeps the knob-off bits."""
 
 import copy
 import os
@@ -214,16 +214,30 @@ def _compare_on_off(
     return on, off
 
 
-def check_the_lora_row_runs_on_the_kernel(name: str):
-    """Both of causal-conv1d's backward paths: every static convolution call of the LoRA row's step launches the
+def check_the_lora_row_runs_on_the_kernel():
+    """Both of causal-conv1d's backward paths: every static convolution call of Mini's LoRA row's step launches the
     kernel once forward and, recording a gradient, once backward; loss, logits and every adapter gradient are the
     knob-off step's bit for bit. Red when dispatch is lost (counts), a value moves, or the planted reversed taps go
     unseen."""
-    model = _row_lora_model(name)
+    model = _row_lora_model("mini")
     batch = _batch(_text_config(model))
     for package_path in ("0", "1"):
-        on, _ = _compare_on_off(model, batch, f"{name} lora row path={package_path}", package_path=package_path)
+        on, _ = _compare_on_off(model, batch, f"mini lora row path={package_path}", package_path=package_path)
         assert any("lora_B" in n and g.abs().sum() > 0 for n, g in on[2].items()), "no adapter gradient"
+
+
+def check_smalls_lora_row_reaches_no_kernel():
+    """Small's LoRA row, its taps frozen as Mini's are where they take the kernel, on both of causal-conv1d's backward
+    paths and on rows carrying their positions: its static convolutions run and launch no kernel, and loss, logits and
+    every adapter gradient are the knob-off step's bit for bit. Red when Small's convolution takes the kernel, whose
+    launches Mini's LoRA row counts under the same instrument."""
+    model = _row_lora_model("small")
+    text_config = _text_config(model)
+    cases = {f"path={path}": (_batch(text_config), path) for path in ("0", "1")}
+    cases["rows with their positions"] = (_batch(text_config, (3, 37), positions=True), "1")
+    for label, (batch, package_path) in cases.items():
+        on, _ = _compare_on_off(model, batch, f"small lora row {label}", package_path=package_path, on_kernel=False)
+        assert on[3]["calls"] > 0, f"small lora row {label}: no static convolution ran"
 
 
 def check_a_trained_weight_runs_upstream():
@@ -343,8 +357,8 @@ def run(ctx) -> dict:
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}
-    for name in FAMILIES:
-        record_check(checks, f"lora_row[{name}]", lambda name=name: check_the_lora_row_runs_on_the_kernel(name))
+    record_check(checks, "lora_row[mini]", check_the_lora_row_runs_on_the_kernel)
+    record_check(checks, "small_reaches_no_kernel", check_smalls_lora_row_reaches_no_kernel)
     record_check(checks, "trained_weight_upstream", check_a_trained_weight_runs_upstream)
     record_check(checks, "autocast_upstream", lambda: check_autocast_runs_upstream(metrics))
     record_check(checks, "row_shapes_padding_packing", check_row_shapes_padding_and_packed_rows)

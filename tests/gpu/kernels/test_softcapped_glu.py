@@ -3,8 +3,8 @@
 rests on, each checked alone (libdevice, every bf16 intermediate, tanh_backward's form, scalar division, extreme
 values); then output and both gradients bit for bit on realistic and exhaustive inputs, the shape list, views and
 separate storage, the error against fp64, saved bytes and time, compiles after the warm-up, repeatability, the
-dispatch, and the tiny models on the main row's EP layer: one launch per MoE call each way, upstream's bits at every
-call."""
+dispatch, and the tiny Inkling-2-Mini model on the main row's EP layer: one launch per MoE call each way, upstream's
+bits at every call. Inkling-2-Small's class and its tiny model's EP layers launch no kernel."""
 
 import functools
 import hashlib
@@ -34,11 +34,7 @@ from halo.kernels.softcapped_glu import (
 )
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models.families import inkling2_softcapped_glu as family
-from halo.models.families.inkling2 import (
-    UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD,
-    UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD,
-    apply_inkling2_patches,
-)
+from halo.models.families.inkling2 import UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD, apply_inkling2_patches
 from halo.models.moe.config_fields import require_expert_count
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -88,7 +84,9 @@ TIMING_WARMUPS, TIMING_REPEATS = 3, 20
 _TERMS = ("t", "sg", "s", "p", "tu", "su")
 _PROBE_BLOCK = 1024
 _FP32_SWEEP_CHUNK = 1 << 26
-EP_FAMILIES = ("inkling2_text", "inkling2_loop_text")
+# The tiny model whose EP layers take the kernel, and Inkling-2-Small's, whose EP layers keep upstream's activation.
+EP_FAMILIES = ("inkling2_loop_text",)
+EP_SMALL = "inkling2_text"
 EP_BATCH, EP_SEQ = 2, 64
 _KERNEL_FUNCTIONS = (kernels._softcapped_glu_fwd_kernel, kernels._softcapped_glu_bwd_kernel)
 
@@ -624,27 +622,23 @@ def test_a_one_rounding_change_fails_the_bitwise_comparison(metrics: dict) -> No
 
 
 def test_the_patched_modules_dispatch_on_cuda(metrics: dict) -> None:
-    """Both families' patched modules run a CUDA bf16 call on the kernel with their own bounds and return upstream's
-    bits; with the knob off they run upstream without it. Red if the patch did not reach a family's class."""
+    """Inkling-2-Mini's patched module runs a CUDA bf16 call on the kernel with its own bounds and returns upstream's
+    bits; with the knob off it runs upstream without it. Inkling-2-Small's module, which keeps upstream's forward, runs
+    the same call without the kernel. Red if the patch did not reach Mini's class or reached Small's."""
     gate, up, grad = realistic_inputs(129, MINI_WIDTH, BF16, 71, device=DEVICE)
-    failures = []
-    for cls, config_cls, upstream in (
-        (inkling2_modeling.Inkling2SoftcappedSwiGLU, Inkling2TextConfig, UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD),
-        (
-            inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
-            Inkling2LoopTextConfig,
-            UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD,
-        ),
-    ):
-        module = cls(config_cls())
-        with mock.patch.object(family, "softcapped_glu", wraps=softcapped_glu) as kernel:
-            got = vjp(module, gate, up, grad, packed=True)
-        assert kernel.call_count == 1, f"{cls.__name__}: the kernel ran {kernel.call_count} times"
-        want = vjp(functools.partial(upstream, module), gate, up, grad, packed=True)
-        failures += _compare(cls.__name__, got, want, {"gate": gate, "up": up, "grad": grad}, metrics)
-        with mock.patch.dict(os.environ, {KNOB: "0"}), mock.patch.object(family, "softcapped_glu") as kernel:
-            vjp(module, gate, up, grad, packed=True)
-        assert kernel.call_count == 0, f"{cls.__name__}: the kernel ran with {KNOB}=0"
+    module = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU(Inkling2LoopTextConfig())
+    with mock.patch.object(family, "softcapped_glu", wraps=softcapped_glu) as kernel:
+        got = vjp(module, gate, up, grad, packed=True)
+    assert kernel.call_count == 1, f"Inkling2LoopSoftcappedSwiGLU: the kernel ran {kernel.call_count} times"
+    want = vjp(functools.partial(UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD, module), gate, up, grad, packed=True)
+    failures = _compare("Inkling2LoopSoftcappedSwiGLU", got, want, {"gate": gate, "up": up, "grad": grad}, metrics)
+    with mock.patch.dict(os.environ, {KNOB: "0"}), mock.patch.object(family, "softcapped_glu") as kernel:
+        vjp(module, gate, up, grad, packed=True)
+    assert kernel.call_count == 0, f"Inkling2LoopSoftcappedSwiGLU: the kernel ran with {KNOB}=0"
+    small = inkling2_modeling.Inkling2SoftcappedSwiGLU(Inkling2TextConfig())
+    with mock.patch.object(family, "softcapped_glu", wraps=softcapped_glu) as kernel:
+        vjp(small, gate, up, grad, packed=True)
+    assert kernel.call_count == 0, f"Inkling2SoftcappedSwiGLU: the kernel ran {kernel.call_count} times"
     _assert_none(failures)
 
 
@@ -809,6 +803,32 @@ def test_the_ep_grouped_path_is_upstream_bit_for_bit(metrics: dict) -> None:
     _assert_none(failures)
 
 
+def test_smalls_ep_layers_keep_upstreams_activation(metrics: dict) -> None:
+    """Inkling-2-Small's tiny model on the main row's EP layer: every MoE-layer call runs upstream's activation and
+    launches the kernel neither way, and with the knob on the logits and gradients are the knob-off model's bit for bit
+    wherever two knob-off steps match each other. Red when Small's EP layers latch the kernel's forward, whose launches
+    the Mini checks count under the same instrument."""
+    model = _ep_model(EP_SMALL)
+    input_ids = _ep_input_ids(model)
+    _model_step(model, input_ids)
+    counts = _counted_step(model, input_ids)
+    on = _model_step(model, input_ids)
+    with mock.patch.dict(os.environ, {KNOB: "0"}):
+        off, off_again = _model_step(model, input_ids), _model_step(model, input_ids)
+    layers = len(named_ep_layers(model))
+    entry = {
+        "on": counts,
+        "knob_off_steps_repeat": _steps_equal(off, off_again),
+        "on_equals_off": _steps_equal(on, off),
+    }
+    metrics[f"ep_small.{EP_SMALL}"] = entry
+    log(f"  {EP_SMALL}: {entry} over {layers} EP layers")
+    assert counts["moe_calls"] >= layers > 0, (counts, layers)
+    assert counts["forward"] == counts["backward"] == 0, f"Small's EP layers launched the kernel: {counts}"
+    if entry["knob_off_steps_repeat"]:
+        assert entry["on_equals_off"], "Small's logits or gradients moved with the knob on"
+
+
 @gpu_test_main(exact_world_size=1, prefix="softcapped_glu", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -845,6 +865,7 @@ def run(ctx) -> dict:
         checks, "ep_launches", lambda: test_the_ep_grouped_path_launches_the_kernel_once_per_moe_call(metrics)
     )
     record_check(checks, "ep_bitwise", lambda: test_the_ep_grouped_path_is_upstream_bit_for_bit(metrics))
+    record_check(checks, "ep_small_upstream", lambda: test_smalls_ep_layers_keep_upstreams_activation(metrics))
     return {"checks": checks, "metrics": metrics}
 
 

@@ -89,15 +89,14 @@ the default.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
-  - `HALO_SOFTCAPPED_GLU=0`: the softcapped SwiGLU of Inkling 2 and
-    Inkling-2-Mini.
+  - `HALO_SOFTCAPPED_GLU=0`: the softcapped SwiGLU of Inkling-2-Mini.
   - `HALO_ATTENTION_RESIDUAL_KERNELS=0`: the backward of the attention residuals of
-    Inkling 2 and Inkling-2-Mini.
+    Inkling-2-Mini.
   - `HALO_INKLING2_MESSAGE_GATE_KERNELS=0`: the message gates of Inkling-2-Mini.
   - `HALO_INKLING2_NORM_KERNELS=0`: the query, key, value and relative-state norms
-    of Inkling 2 and Inkling-2-Mini.
-  - `HALO_SHORT_CONVOLUTION_KERNELS=0`: the static short convolutions of Inkling 2
-    and Inkling-2-Mini.
+    of Inkling-2-Mini.
+  - `HALO_SHORT_CONVOLUTION_KERNELS=0`: the static short convolutions of
+    Inkling-2-Mini.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Inkling 2's head-vector norm patch on CPU: which calls take the kernels and which run upstream's forward (silently
-when expected, once on rank 0 when not, alike in either grad mode), the knob, the marking of the value norms, the
-warm-up and its status line, a tiny model routed through the op-by-op mirror against upstream, the mirror itself
+"""Inkling-2-Mini's head-vector norm patch on CPU: which calls take the kernels and which run upstream's forward
+(silently when expected, once on rank 0 when not, alike in either grad mode), the knob, the marking of the value norms,
+Inkling-2-Small's norms left on upstream's forward, the warm-up and its status line, a tiny model routed through the
+op-by-op mirror against upstream, the mirror itself
 against upstream's autograd, and the kernels' host side: the backward layouts they write, taken from upstream's ops
 on meta tensors, against upstream's on CPU, and the operands they refuse. The kernels run in
 ``tests/gpu/kernels/test_head_vector_norm.py``."""
@@ -49,10 +50,9 @@ KNOB = "HALO_INKLING2_NORM_KERNELS"
 # Off the releases' 22.6 and 8, so a kernel call carrying the config's threshold instead of the module's shows.
 THRESHOLD, EPS = 3.5, 1e-5
 HEADS, WIDTH = 3, 16
-FAMILIES = (
-    (inkling2_modeling, "Inkling2", Inkling2TextConfig),
-    (inkling2_loop_modeling, "Inkling2Loop", Inkling2LoopTextConfig),
-)
+# Inkling-2-Mini's norms alone take the kernels; Inkling-2-Small's run upstream's forward, never patched.
+FAMILIES = ((inkling2_loop_modeling, "Inkling2Loop", Inkling2LoopTextConfig),)
+SMALL = (inkling2_modeling, "Inkling2", Inkling2TextConfig)
 CLASS_NAMES = ("L2Clip", "ScaledL2Clip", "LogScaledL2Clip", "UnweightedRMSNorm")
 CLASSES = [
     pytest.param(modeling, prefix, config_cls, name, id=f"{prefix}{name}")
@@ -401,30 +401,42 @@ def test_the_dispatch_is_the_same_with_and_without_grad(kernel_calls, monkeypatc
     assert taken(_input) == [False, True]
 
 
-def test_the_family_patches_wrap_every_head_norm_class_and_register_the_warmup_once():
-    """Red if a class kept upstream's forward, or the warm-up went unregistered or registered on a first call only."""
+def test_the_family_patches_wrap_minis_head_norm_classes_alone_and_register_the_warmup_once():
+    """Red if one of Inkling-2-Mini's classes kept upstream's forward, one of Inkling-2-Small's took a wrapper, or the
+    warm-up went unregistered or registered on a first call only."""
     apply_inkling2_patches()
     for modeling, prefix, _ in FAMILIES:
         for name in CLASS_NAMES:
             forward = getattr(modeling, f"{prefix}{name}").forward
             upstream = UPSTREAM_HEAD_NORM_FORWARDS[f"{prefix}{name}"]
             assert forward is not upstream and forward.__wrapped__ is upstream
+    modeling, prefix, _ = SMALL
+    for name in (*CLASS_NAMES, "LogScale"):
+        forward = getattr(modeling, f"{prefix}{name}").forward
+        assert not hasattr(forward, "__wrapped__") and forward.__module__ == modeling.__name__, name
     assert kernel_warmups._warmups.count(family.warm_head_norms) == 1
 
 
-@pytest.mark.parametrize("name", ["inkling2_text", "inkling2_loop_text"])
-def test_a_layer_forward_marks_each_value_norm_and_no_other_rms_norm(name):
-    """Only the value projections' RMS norms are head-vector norms; the block residuals' and message gates' are not.
-    Red if the decoder layer stopped marking, or marked a norm of another width."""
+@pytest.mark.parametrize(
+    ("name", "rms_norm_cls", "marks"),
+    [
+        ("inkling2_text", inkling2_modeling.Inkling2UnweightedRMSNorm, False),
+        ("inkling2_loop_text", inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm, True),
+    ],
+)
+def test_a_layer_forward_marks_each_of_minis_value_norms_and_no_other_rms_norm(name, rms_norm_cls, marks):
+    """Only Inkling-2-Mini's value projections' RMS norms are head-vector norms; the block residuals' and message
+    gates' are not, and Inkling-2-Small's layers mark none. Red if Mini's decoder layer stopped marking, marked a norm
+    of another width, or Small's marked one."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES[name])
-    rms_norms = {m for m in model.modules() if isinstance(m, family._RMS_NORM_CLASSES)}
+    rms_norms = {m for m in model.modules() if isinstance(m, rms_norm_cls)}
     value_norms = {layer.self_attn.v_proj.norm for layer in model.model.layers}
     assert value_norms < rms_norms
     assert not any(getattr(m, family.HEAD_VECTOR_NORM_ATTR, False) for m in rms_norms)
     model(input_ids=torch.randint(0, 100, (1, 6)))
     marked = {m for m in rms_norms if getattr(m, family.HEAD_VECTOR_NORM_ATTR, False)}
-    assert marked == value_norms
+    assert marked == (value_norms if marks else set())
 
 
 def _record_warmups(monkeypatch) -> list[tuple]:
@@ -520,12 +532,12 @@ def _model_run(name: str, monkeypatch, knob: str):
     return logits.detach(), {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
 
 
-@pytest.mark.parametrize("name", ["inkling2_text", "inkling2_loop_text"])
-def test_a_cpu_model_on_the_mirror_matches_upstream_bit_for_bit(monkeypatch, name):
-    """Model level: every head-vector norm routed through the dispatch to the mirror of the kernels gives upstream's
-    logits and gradients bit for bit, four calls per layer call, some vectors clipped. Red if the wiring dropped a
-    norm (fewer calls), took an operand from elsewhere, or the mirror's autograd departed from upstream's; the control
-    mirror clips at a larger threshold and the logits move."""
+def test_a_cpu_model_on_the_mirror_matches_upstream_bit_for_bit(monkeypatch):
+    """Model level: every head-vector norm of Inkling-2-Mini routed through the dispatch to the mirror of the kernels
+    gives upstream's logits and gradients bit for bit, four calls per layer call, some vectors clipped. Red if the
+    wiring dropped a norm (fewer calls), took an operand from elsewhere, or the mirror's autograd departed from
+    upstream's; the control mirror clips at a larger threshold and the logits move."""
+    name = "inkling2_loop_text"
     off_logits, off_grads = _model_run(name, monkeypatch, "0")
     calls = _route_to_mirror(monkeypatch)
     on_logits, on_grads = _model_run(name, monkeypatch, "1")
@@ -541,6 +553,20 @@ def test_a_cpu_model_on_the_mirror_matches_upstream_bit_for_bit(monkeypatch, nam
     _route_to_mirror(monkeypatch, threshold_factor=1.5)
     control_logits, _ = _model_run(name, monkeypatch, "1")
     assert not torch.equal(control_logits, off_logits)
+
+
+def test_smalls_head_norms_never_reach_the_kernels(monkeypatch):
+    """Inkling-2-Small's head-vector norms run upstream's forward: routed as Mini's are above, every check passing and
+    the kernels replaced by the control's mirror that clips at a larger threshold, a Small model makes no kernel call
+    and gives the knob-off logits and gradients bit for bit. Red when the patches reach Small's classes: its calls
+    would then land on the mirror and move the logits."""
+    off_logits, off_grads = _model_run("inkling2_text", monkeypatch, "0")
+    calls = _route_to_mirror(monkeypatch, threshold_factor=1.5)
+    on_logits, on_grads = _model_run("inkling2_text", monkeypatch, "1")
+    assert calls == []
+    assert torch.equal(on_logits, off_logits)
+    assert on_grads and on_grads.keys() == off_grads.keys()
+    assert all(torch.equal(on_grads[n], off_grads[n]) for n in on_grads)
 
 
 def _tau(positions, batch_rows=1):

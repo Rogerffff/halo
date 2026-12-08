@@ -30,7 +30,7 @@ from halo.models.attention.layout import attention_layout, attention_layout_from
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
-    _block_attention_residual_forward,
+    _block_attention_residual_kernel_forward,
     _message_attention_residual_forward,
     _router_forward,
     apply_inkling2_patches,
@@ -83,7 +83,7 @@ def test_the_family_claims_minis_spellings_and_block():
 
 def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopTopKRouter.forward is _router_forward
-    assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
+    assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_kernel_forward
     assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
 

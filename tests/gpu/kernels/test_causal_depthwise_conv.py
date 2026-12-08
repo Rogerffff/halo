@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""The causal depthwise convolution kernel against upstream's Inkling 2 static short convolution on CUDA. First the
-premises its bit-for-bit claim rests on (causal-conv1d's fast-math tap chains at two to four taps, the other order of
-its channel-first kernel, the scalar division), then output and input gradient bit for bit over the shape list, input
-and weight dtypes, padding masks, data down to subnormals, both backward paths of the package and the layouts a call
-can meet; compiles after the warm-up, saved bytes, time, injected faults, packed rows, upstream on torch's conv1d."""
+"""The causal depthwise convolution kernel against upstream's Inkling-2-Mini static short convolution on CUDA. First
+the premises its bit-for-bit claim rests on (causal-conv1d's fast-math tap chains at two to four taps, the other order
+of its channel-first kernel, the scalar division), then output and input gradient bit for bit over the shape list,
+input and weight dtypes, padding masks, data down to subnormals, both backward paths of the package and the layouts a
+call can meet; compiles after the warm-up, saved bytes, time, injected faults, packed rows, upstream on torch's conv1d.
+Inkling-2-Small's convolution runs the shape list on upstream's forward with no kernel call."""
 
 import math
 import os
@@ -38,8 +39,10 @@ KNOB = "HALO_SHORT_CONVOLUTION_KERNELS"
 # causal-conv1d's backward reads this per call: "1" its deterministic path, "0" its default (atomic) one.
 PACKAGE_PATH_ENV = "CAUSAL_CONV1D_DETERMINISTIC"
 PACKAGE_PATHS = ("0", "1")
-CLASSES = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
-# The probe's widths: Inkling-2-Mini's key and value width and Inkling-2-Small's hidden width.
+# Inkling-2-Mini's static convolution, which takes the kernel, and Inkling-2-Small's, which keeps upstream's forward.
+MINI_CONVOLUTION = inkling2_loop_modeling.Inkling2LoopShortConvolution
+SMALL_CONVOLUTION = inkling2_modeling.Inkling2ShortConvolution
+# The probe's widths: Inkling-2-Mini's key and value width and its hidden width.
 WIDTHS = (1024, 2304)
 # Rows of 1 to 5 tokens hold fewer tokens than taps; 31 to 33 and 127 straddle the 32-token tile.
 SHAPES = tuple((b, n) for b in (1, 2, 3, 16) for n in (1, 2, 3, 4, 5, 31, 32, 33, 127, 1000)) + (
@@ -302,10 +305,11 @@ def test_premise_c_the_channel_first_input_gradient_chains_from_the_oldest_tap(m
 
 
 def test_the_shape_list_bit_for_bit(metrics: dict) -> None:
-    """Both families' modules, every shape at both widths, an fp32 weight (the release's pin) on bf16 input, with and
-    without a padding mask: the kernel's output and input gradient are upstream's."""
+    """Every shape at both widths, an fp32 weight (the release's pin) on bf16 input, with and without a padding mask:
+    Mini's module runs each call on the kernel, whose output and input gradient are upstream's, and Small's runs each
+    with the knob on and calls no kernel."""
     failures = []
-    for cls in CLASSES:
+    for cls in (MINI_CONVOLUTION, SMALL_CONVOLUTION):
         for width in WIDTHS:
             module = _convolution(cls, _weight(width, 4, FP32, width))
             for batch, tokens in SHAPES:
@@ -315,7 +319,8 @@ def test_the_shape_list_bit_for_bit(metrics: dict) -> None:
                     grad = _data((batch, tokens, width), BF16, "normal", seed + 1)
                     mask = _mask(mask_kind, batch, tokens, seed + 2)
                     label = f"{cls.__name__} {batch}x{tokens}x{width} mask={mask_kind}"
-                    failures += _bitwise_case(label, module, x, grad, mask, metrics)
+                    on_kernel = cls is MINI_CONVOLUTION
+                    failures += _bitwise_case(label, module, x, grad, mask, metrics, on_kernel=on_kernel)
     _assert_none(failures)
 
 
@@ -325,7 +330,7 @@ def _sweep(metrics: dict, package_path: str) -> list[str]:
         for x_dtype in (BF16, FP32):
             for weight_dtype in (BF16, FP32):
                 for width in SWEEP_WIDTHS:
-                    module = _convolution(CLASSES[1], _weight(width, taps, weight_dtype, taps * width))
+                    module = _convolution(MINI_CONVOLUTION, _weight(width, taps, weight_dtype, taps * width))
                     for batch, tokens in SWEEP_SHAPES:
                         for mask_kind in MASK_KINDS:
                             for kind in DATA_KINDS:
@@ -389,7 +394,7 @@ def test_views_and_layouts_bit_for_bit(metrics: dict) -> None:
     contiguous weight's. Red if the kernel read a layout through the wrong strides, or took the channel-major input,
     which upstream sums on causal-conv1d's channel-first kernel (premise C)."""
     failures = []
-    module = _convolution(CLASSES[1], _weight(1024, 4, FP32, 7))
+    module = _convolution(MINI_CONVOLUTION, _weight(1024, 4, FP32, 7))
     for name, (x, grad, mask) in _layouts(3, 129, 1024).items():
         on_kernel = name != "channel-major input"
         failures += _bitwise_case(name, module, x, grad, mask, metrics, on_kernel=on_kernel)
@@ -470,7 +475,7 @@ def _one_fp32_step_up(value: float) -> float:
 def test_injected_faults_fail_the_comparison(metrics: dict) -> None:
     """Control for every bit-for-bit check: the kernel handed reversed taps, no mask, or a divisor one fp32 step off
     (its reciprocal one rounding apart) differs from upstream on bf16 data. Premise A's control covers the flush."""
-    module = _convolution(CLASSES[1], _weight(1024, 4, FP32, 11))
+    module = _convolution(MINI_CONVOLUTION, _weight(1024, 4, FP32, 11))
     x, grad = _data((2, 4099, 1024), BF16, "normal", 12), _data((2, 4099, 1024), BF16, "normal", 13)
     mask = _mask("right", 2, 4099, 14)
     faults = {
@@ -492,7 +497,7 @@ def test_packed_rows_keep_the_existing_path(metrics: dict) -> None:
     """A packed row never reaches the kernel and gives the same bits with the knob on and off. Recorded for the
     follow-up that would take it: CUDA's ``index_add`` (the packed path's leak subtraction) flushes subnormal addends,
     as its atomic add does, and the deterministic path does not."""
-    module = _convolution(CLASSES[1], _weight(1024, 4, FP32, 21))
+    module = _convolution(MINI_CONVOLUTION, _weight(1024, 4, FP32, 21))
     documents = (3, 1, 2, 700, 1, 317)
     tokens = sum(documents)
     module.document_positions = torch.cat([torch.arange(n) for n in documents]).view(1, tokens).to(DEVICE)
@@ -525,7 +530,7 @@ def test_calls_upstream_runs_on_torch_conv1d_run_upstream(metrics: dict) -> None
     capture does without causal-conv1d, or a ``torch.export`` trace), a call runs upstream's forward bit for bit; the
     same call with the package captured takes the kernel. Red if the kernel took one. How many of the kernel's bits
     differ from torch's conv1d there is recorded."""
-    module = _convolution(CLASSES[1], _weight(1024, 4, FP32, 81))
+    module = _convolution(MINI_CONVOLUTION, _weight(1024, 4, FP32, 81))
     x, grad = _data((2, 129, 1024), BF16, "normal", 82), _data((2, 129, 1024), BF16, "normal", 83)
     mask = _mask("right", 2, 129, 84)
     failures = _bitwise_case("package captured", module, x, grad, mask, metrics)
@@ -553,7 +558,7 @@ def test_calls_upstream_runs_on_torch_conv1d_run_upstream(metrics: dict) -> None
 def test_the_graph_keeps_no_activation(metrics: dict) -> None:
     """The kernel's backward keeps only the weight and the mask; upstream keeps causal-conv1d's fp32 input. Red if the
     Function saved the input or an intermediate."""
-    module = _convolution(CLASSES[1], _weight(1024, 4, BF16, 41))
+    module = _convolution(MINI_CONVOLUTION, _weight(1024, 4, BF16, 41))
     x = _data((1, 4096, 1024), BF16, "normal", 42).requires_grad_()
     mask = _mask("right", 1, 4096, 43)
     saved = {}
@@ -584,7 +589,7 @@ def test_the_kernel_takes_less_time_than_upstream(metrics: dict) -> None:
     kernel lost to the path it replaces."""
     timings = {}
     for width in WIDTHS:
-        module = _convolution(CLASSES[1], _weight(width, 4, BF16, width))
+        module = _convolution(MINI_CONVOLUTION, _weight(width, 4, BF16, width))
         x = _data((1, TIMED_TOKENS, width), BF16, "normal", 51).requires_grad_()
         grad = _data((1, TIMED_TOKENS, width), BF16, "normal", 52)
         row = {}

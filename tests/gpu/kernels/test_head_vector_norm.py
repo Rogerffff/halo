@@ -5,7 +5,8 @@ suffices), the op-by-op mirror against upstream's autograd, and torch's reductio
 layout; then output and gradient, bits and layout, for the four norms over the shape list, Inkling-2-Mini's calls,
 every bf16 input, extreme cotangents and the kernels' input forms under every gradient layout; forward-only calls,
 repeatability, saved bytes and time, compiles after the warm-up, faults that must turn the comparison red, and the
-patched modules' dispatch, which leaves every other input form to upstream."""
+patched modules' dispatch, which leaves every other input form to upstream and Inkling-2-Small's classes to it
+whole."""
 
 import contextlib
 import os
@@ -83,10 +84,9 @@ FORMS = tuple(KERNEL_INPUT_FORMS)
 INPUT_FORMS = KERNEL_INPUT_FORMS | UPSTREAM_INPUT_FORMS
 # The form of every norm input on a row of one document: a view of a projection's or convolution's contiguous output.
 MODEL_FORM = "token-major view"
-FAMILIES = (
-    (inkling2_modeling, "Inkling2", Inkling2TextConfig),
-    (inkling2_loop_modeling, "Inkling2Loop", Inkling2LoopTextConfig),
-)
+# The norm classes of Inkling-2-Mini, which the patches send to the kernels, and of Inkling-2-Small, left upstream's.
+MINI_CLASSES = (inkling2_loop_modeling, "Inkling2Loop", Inkling2LoopTextConfig)
+SMALL_CLASSES = (inkling2_modeling, "Inkling2", Inkling2TextConfig)
 TIMING_WARMUPS, TIMING_REPEATS = 3, 20
 _PROBE_BLOCK = 1024
 _FP32_SWEEP_CHUNK = 1 << 26
@@ -849,38 +849,47 @@ def _kernel_calls():
 
 
 def test_the_patched_modules_dispatch_on_cuda(metrics: dict) -> None:
-    """Both families' four patched classes run a CUDA bf16 call on the kernels and return upstream's bits forward and
+    """Inkling-2-Mini's four patched classes run a CUDA bf16 call on the kernels and return upstream's bits forward and
     backward; with the knob off, or on an RMS norm not marked as a head-vector norm, they run upstream's forward
-    without them. Red if the patch missed a class or the dispatch refused a call it should take."""
+    without them. Inkling-2-Small's four classes, the RMS norm marked, run the same calls with the knob on and reach no
+    kernel. Red if the patch missed one of Mini's classes, reached one of Small's, or the dispatch refused a call it
+    should take."""
     x = _vectors(2, 37, 3, 128, seed=71)
     ops = _operands(x, seed=72, layout="head-major")
     threshold = _threshold(128)
     failures = []
-    for modeling, prefix, config_cls in FAMILIES:
-        config = config_cls(log_scaling_n_floor=N_FLOOR)
-        for name in CLASS_NAMES:
-            module = _norm_module(modeling, prefix, config, name, 3, 128, threshold)
-            patched = _module_call(module, type(module).__call__, ops.positions)
-            with _kernel_calls() as calls:
-                got = _vjp(patched, x, ops.grad)
-            assert calls() == 1, f"{prefix}{name}: {calls()} kernel calls"
-            upstream = _module_call(module, UPSTREAM_HEAD_NORM_FORWARDS[f"{prefix}{name}"], ops.positions)
-            failures += _compare(f"{prefix}{name}", got, _vjp(upstream, x, ops.grad), {"x": x}, metrics)
-            with mock.patch.dict(os.environ, {KNOB: "0"}), _kernel_calls() as calls:
-                _vjp(patched, x, ops.grad)
-            assert calls() == 0, f"{prefix}{name}: {calls()} kernel calls with {KNOB}=0"
-        unmarked = getattr(modeling, f"{prefix}UnweightedRMSNorm")(EPS)
+    modeling, prefix, config_cls = MINI_CLASSES
+    config = config_cls(log_scaling_n_floor=N_FLOOR)
+    for name in CLASS_NAMES:
+        module = _norm_module(modeling, prefix, config, name, 3, 128, threshold)
+        patched = _module_call(module, type(module).__call__, ops.positions)
         with _kernel_calls() as calls:
-            _vjp(unmarked, x, ops.grad)
-        assert calls() == 0, f"{prefix}UnweightedRMSNorm unmarked: {calls()} kernel calls"
+            got = _vjp(patched, x, ops.grad)
+        assert calls() == 1, f"{prefix}{name}: {calls()} kernel calls"
+        upstream = _module_call(module, UPSTREAM_HEAD_NORM_FORWARDS[f"{prefix}{name}"], ops.positions)
+        failures += _compare(f"{prefix}{name}", got, _vjp(upstream, x, ops.grad), {"x": x}, metrics)
+        with mock.patch.dict(os.environ, {KNOB: "0"}), _kernel_calls() as calls:
+            _vjp(patched, x, ops.grad)
+        assert calls() == 0, f"{prefix}{name}: {calls()} kernel calls with {KNOB}=0"
+    unmarked = getattr(modeling, f"{prefix}UnweightedRMSNorm")(EPS)
+    with _kernel_calls() as calls:
+        _vjp(unmarked, x, ops.grad)
+    assert calls() == 0, f"{prefix}UnweightedRMSNorm unmarked: {calls()} kernel calls"
+    modeling, prefix, config_cls = SMALL_CLASSES
+    config = config_cls(log_scaling_n_floor=N_FLOOR)
+    for name in CLASS_NAMES:
+        module = _norm_module(modeling, prefix, config, name, 3, 128, threshold)
+        with _kernel_calls() as calls:
+            _vjp(_module_call(module, type(module).__call__, ops.positions), x, ops.grad)
+        assert calls() == 0, f"{prefix}{name}: {calls()} kernel calls on Inkling-2-Small's class"
     _assert_none(failures)
 
 
 def test_other_input_forms_run_upstream(metrics: dict) -> None:
     """Each input form the kernels do not take (channel-major, as a packed row's sliding keys and values come;
-    head-major; strided; off alignment): the entry points refuse it, and both families' patched classes run upstream's
-    forward on it with no kernel launched, in upstream's bits forward and backward. Red if such an input reached the
-    kernels."""
+    head-major; strided; off alignment): the entry points refuse it, and Inkling-2-Mini's patched classes run
+    upstream's forward on it with no kernel launched, in upstream's bits forward and backward. Red if such an input
+    reached the kernels."""
     x = _vectors(2, 37, 3, 128, seed=73)
     ops = _operands(x, seed=74, layout="head-major")
     threshold = _threshold(128)
@@ -893,18 +902,18 @@ def test_other_input_forms_run_upstream(metrics: dict) -> None:
             except ValueError:
                 continue
             failures.append(f"{form} {kind}: the entry point took it")
-        for modeling, prefix, config_cls in FAMILIES:
-            config = config_cls(log_scaling_n_floor=N_FLOOR)
-            for name in CLASS_NAMES:
-                module = _norm_module(modeling, prefix, config, name, 3, 128, threshold)
-                patched = _module_call(module, type(module).__call__, ops.positions)
-                with _kernel_calls() as calls:
-                    got = _vjp(patched, x, ops.grad, form)
-                if calls():
-                    failures.append(f"{form} {prefix}{name}: {calls()} kernel calls")
-                upstream = _module_call(module, UPSTREAM_HEAD_NORM_FORWARDS[f"{prefix}{name}"], ops.positions)
-                want = _vjp(upstream, x, ops.grad, form)
-                failures += _compare(f"{form} {prefix}{name}", got, want, {"x": x}, metrics, layouts=True)
+        modeling, prefix, config_cls = MINI_CLASSES
+        config = config_cls(log_scaling_n_floor=N_FLOOR)
+        for name in CLASS_NAMES:
+            module = _norm_module(modeling, prefix, config, name, 3, 128, threshold)
+            patched = _module_call(module, type(module).__call__, ops.positions)
+            with _kernel_calls() as calls:
+                got = _vjp(patched, x, ops.grad, form)
+            if calls():
+                failures.append(f"{form} {prefix}{name}: {calls()} kernel calls")
+            upstream = _module_call(module, UPSTREAM_HEAD_NORM_FORWARDS[f"{prefix}{name}"], ops.positions)
+            want = _vjp(upstream, x, ops.grad, form)
+            failures += _compare(f"{form} {prefix}{name}", got, want, {"x": x}, metrics, layouts=True)
     _assert_none(failures)
 
 
