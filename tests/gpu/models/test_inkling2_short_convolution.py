@@ -23,10 +23,10 @@ from halo.kernels import causal_depthwise_conv as kernels
 from halo.models.families import inkling2_short_convolution as family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import excite_fused_paths
 from tests.common.rank_log import log
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 DEV = "cuda"
 BF16 = torch.bfloat16

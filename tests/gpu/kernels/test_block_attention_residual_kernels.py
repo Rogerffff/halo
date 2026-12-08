@@ -32,12 +32,12 @@ from halo.models.families.inkling2_block_residual import (
     is_attention_residual_fusable,
     warm_attention_residuals,
 )
-from tests.common.block_attention_residual_reference import eager_attention_residual
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import excite_fused_paths
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.block_attention_residual_reference import eager_attention_residual
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 DEV = "cuda"
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"

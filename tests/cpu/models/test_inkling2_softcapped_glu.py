@@ -26,14 +26,10 @@ from halo.models.families.inkling2 import (
     apply_inkling2_patches,
 )
 from tests.common.fake_cuda import CudaLike
-from tests.common.inkling2 import excite_fused_paths
 from tests.common.parallelism import single_process_ep_config
-from tests.common.softcapped_glu_reference import (
-    ClosedSoftcappedSwiGLU,
-    bits_equal,
-    realistic_inputs,
-)
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
+from tests.cpu.models.softcapped_glu_reference import ClosedSoftcappedSwiGLU, bits_equal, realistic_inputs
 
 KNOB = "HALO_SOFTCAPPED_GLU"
 # Off the releases' 4 and 25, so a kernel call carrying the config's defaults instead of the module's bounds shows.

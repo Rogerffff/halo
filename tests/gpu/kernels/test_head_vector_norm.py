@@ -34,7 +34,9 @@ from halo.kernels.rounded_arithmetic import add_rn, div_rn, fp32_reciprocal
 from halo.models.families import inkling2_head_norm as family
 from halo.models.families.inkling2 import UPSTREAM_HEAD_NORM_FORWARDS, apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.head_vector_norm_reference import (
+from tests.common.inkling2 import TINY_INKLING2_TEXT
+from tests.common.rank_log import log
+from tests.cpu.models.head_vector_norm_reference import (
     GRADIENT_LAYOUTS,
     KERNEL_INPUT_FORMS,
     NORM_KINDS,
@@ -50,9 +52,8 @@ from tests.common.head_vector_norm_reference import (
     mirror_rms_backward,
     off_alignment,
 )
-from tests.common.inkling2 import TINY_INKLING2_CLIPPING, TINY_INKLING2_TEXT
-from tests.common.rank_log import log
-from tests.common.softcapped_glu_reference import bf16_patterns, bits_equal, mismatch_report, saved_tensor_bytes
+from tests.cpu.models.inkling2_excitation import TINY_INKLING2_CLIPPING
+from tests.cpu.models.softcapped_glu_reference import bf16_patterns, bits_equal, mismatch_report, saved_tensor_bytes
 
 DEVICE = torch.device("cuda")
 BF16 = torch.bfloat16

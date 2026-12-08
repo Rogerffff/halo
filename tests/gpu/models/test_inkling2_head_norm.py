@@ -27,11 +27,11 @@ from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX,
 from halo.models.families import inkling2_head_norm as family
 from halo.models.families.inkling2 import UPSTREAM_HEAD_NORM_FORWARDS, apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import TINY_INKLING2_CLIPPING, excite_fused_paths
 from tests.common.rank_log import log, logged_messages
 from tests.common.repo import REPO_ROOT
-from tests.common.softcapped_glu_reference import mismatch_report
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import TINY_INKLING2_CLIPPING, excite_fused_paths
+from tests.cpu.models.softcapped_glu_reference import mismatch_report
 
 DEV = "cuda"
 BF16 = torch.bfloat16

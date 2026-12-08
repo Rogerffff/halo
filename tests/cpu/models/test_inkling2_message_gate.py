@@ -26,9 +26,11 @@ from halo.models.families.inkling2_message_gate import (
     warm_message_gate,
 )
 from tests.common.fake_cuda import CudaLike
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_fused_paths, tiny_inkling2_loop_config
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, tiny_inkling2_loop_config
 from tests.common.rank_log import logged_messages
-from tests.common.tanh_gated_mix_reference import (
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
+from tests.cpu.models.tanh_gated_mix_reference import (
     TORCH_LAUNCH_FORMS,
     autograd_norm_gradients,
     build_message_gate,
@@ -36,7 +38,6 @@ from tests.common.tanh_gated_mix_reference import (
     stock_message_gate_forward,
     stock_tanh_gated_mix,
 )
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNELS"
 # Not device 0, so a warm-up placed by the gates' device, or by a default, misses it.

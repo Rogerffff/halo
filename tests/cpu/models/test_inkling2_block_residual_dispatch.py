@@ -24,11 +24,14 @@ from halo.models.families.inkling2 import (
     _message_attention_residual_forward,
     apply_inkling2_patches,
 )
-from tests.common.block_attention_residual_reference import closed_form_attention_residual, eager_attention_residual
 from tests.common.fake_cuda import CudaLike
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.rank_log import logged_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.block_attention_residual_reference import (
+    closed_form_attention_residual,
+    eager_attention_residual,
+)
 
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 HIDDEN = 64

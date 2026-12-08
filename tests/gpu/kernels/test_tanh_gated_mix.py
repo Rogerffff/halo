@@ -31,10 +31,12 @@ from halo.models.families.inkling2_message_gate import (
     warm_message_gate,
 )
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_fused_paths
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log, logged_messages
-from tests.common.tanh_gated_mix_reference import (
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
+from tests.cpu.models.tanh_gated_mix_reference import (
     TORCH_LAUNCH_FORMS,
     autograd_norm_gradients,
     build_message_gate,
@@ -44,7 +46,6 @@ from tests.common.tanh_gated_mix_reference import (
     stock_unit_rms_concat,
     truth_message_gate,
 )
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 DEV = "cuda"
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNELS"

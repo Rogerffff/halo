@@ -30,7 +30,7 @@ from halo.models.families import inkling2_short_convolution as family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
-from tests.common.softcapped_glu_reference import bits_equal, mismatch_report, saved_tensor_bytes
+from tests.cpu.models.softcapped_glu_reference import bits_equal, mismatch_report, saved_tensor_bytes
 
 DEVICE = torch.device("cuda")
 BF16, FP32 = torch.bfloat16, torch.float32

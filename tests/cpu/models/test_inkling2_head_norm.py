@@ -19,9 +19,10 @@ from halo.kernels import head_vector_norm as kernels
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_head_norm as family
 from halo.models.families.inkling2 import UPSTREAM_HEAD_NORM_FORWARDS, apply_inkling2_patches
-from tests.common import head_vector_norm_reference as reference
 from tests.common.fake_cuda import CudaLike
-from tests.common.head_vector_norm_reference import (
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models import head_vector_norm_reference as reference
+from tests.cpu.models.head_vector_norm_reference import (
     CLIP_EPS,
     GRADIENT_LAYOUTS,
     KERNEL_INPUT_FORMS,
@@ -41,9 +42,8 @@ from tests.common.head_vector_norm_reference import (
     off_alignment,
     upstream_head_norm,
 )
-from tests.common.inkling2 import TINY_INKLING2_CLIPPING, excite_fused_paths
-from tests.common.softcapped_glu_reference import bits_equal
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import TINY_INKLING2_CLIPPING, excite_fused_paths
+from tests.cpu.models.softcapped_glu_reference import bits_equal
 
 KNOB = "HALO_INKLING2_NORM_KERNELS"
 # Off the releases' 22.6 and 8, so a kernel call carrying the config's threshold instead of the module's shows.

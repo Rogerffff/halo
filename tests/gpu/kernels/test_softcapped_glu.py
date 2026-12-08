@@ -41,11 +41,12 @@ from halo.models.families.inkling2 import (
 )
 from halo.models.moe.config_fields import require_expert_count
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import excite_fused_paths
 from tests.common.numerics import max_abs_rel_err
 from tests.common.parallelism import single_process_ep_config
 from tests.common.rank_log import log
-from tests.common.softcapped_glu_reference import (
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
+from tests.cpu.models.softcapped_glu_reference import (
     CPU_ORDER,
     CUDA_ORDER,
     bf16_patterns,
@@ -61,7 +62,6 @@ from tests.common.softcapped_glu_reference import (
     special_values,
     vjp,
 )
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 DEVICE = torch.device("cuda")
 BF16 = torch.bfloat16
