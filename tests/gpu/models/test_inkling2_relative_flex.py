@@ -4,15 +4,17 @@ batch whose rows outrun the sliding window and the relative extent and one of wh
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager;
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's;
-split rows give sliced rows' output and gradients in equal values, without their per-row backward, faster; one call
-over the batch gives per-row calls' output and gradients in equal values with nothing compiled past the warm-up, faster,
-its extra backward peak within the batch's fp32 relative-logit gradient, and within the relative-gradient budget when
-calls keep to it; calls capped to the 32-bit index range or the budget give one call's and per-row calls' values on
-the warmed graphs, where the same batches uncapped compile; and on Hopper the wider backward tiles give the narrower
-tiles' values on the warmed graphs."""
+at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's.
+On Inkling-2-Mini's layers, split rows give sliced rows' output and gradients in equal values, without their per-row
+backward, faster; one call over the batch gives per-row calls' output and gradients in equal values with nothing
+compiled past the warm-up, faster, its extra backward peak within the batch's fp32 relative-logit gradient, and within
+the relative-gradient budget when calls keep to it; calls capped to the 32-bit index range or the budget give one
+call's and per-row calls' values on the warmed graphs, where the same batches uncapped compile; and on Hopper the wider
+backward tiles give the narrower tiles' values on the warmed graphs. Inkling 2's layers make one call per batch row on
+the narrower tiles under every setting of the two flags, in the values of each row run alone."""
 
 import contextlib
+import functools
 import os
 import statistics
 import time
@@ -49,6 +51,9 @@ ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's and Inkling-2-Small's attention.
 MINI = (24, 8, 128, 1024)
 SMALL = (48, 8, 128, 1024)
+# The tiny models whose attention layers make the kernel calls of Inkling-2-Mini's and Inkling-2-Small's layers.
+MINI_FAMILY = "inkling2_loop_text"
+SMALL_FAMILY = "inkling2_text"
 WINDOW = 1024
 # Split rows step a 16-row call under this share of sliced rows' time. The sliced rows' backward is about half of it.
 SPLIT_TIME_RATIO = 0.85
@@ -222,7 +227,7 @@ def check_speed_and_memory() -> None:
 
 def check_bf16_against_fp64() -> None:
     """One full-attention call at Inkling-2-Small's head shape (48 query and 8 KV heads of 128, relative extent 1024),
-    2,048 tokens. The bf16 kernel call takes this GPU's tiles, which the fp32 tiny model does not reach."""
+    2,048 tokens. The bf16 kernel call takes ``_KERNEL_OPTIONS``, which the fp32 tiny model does not reach."""
     heads, kv_heads, head_dim, extent, length = 48, 8, 128, 1024, 2048
     generator = torch.Generator(device=DEV).manual_seed(4)
     shapes = {
@@ -275,10 +280,18 @@ def flag(name: str, value: str):
             os.environ[name] = previous
 
 
+@functools.cache
+def _attention_layer(family: str) -> torch.nn.Module:
+    """An attention layer of the tiny ``family`` model, the ``module`` of a kernel call, whose class decides the rows
+    and the tiles of the call."""
+    model = tiny_family_model(TINY_MOE_FAMILIES[family])
+    return next(module for module in model.modules() if isinstance(module, kernel._ATTENTION_CLASSES))
+
+
 class _Case(NamedTuple):
     """One attention call: ``padding`` is ``left``, ``right`` or ``row`` (a whole row of padding), ``documents`` packs
     one ``[1, length]`` row of positions every batch row shares, ``frozen`` names the inputs among ``qkvb`` that need no
-    gradient."""
+    gradient, ``family`` the tiny model whose attention layer makes the call."""
 
     heads: tuple[int, int, int, int]
     batch: int
@@ -289,6 +302,7 @@ class _Case(NamedTuple):
     documents: tuple[int, ...] | None = None
     zeros: bool = False
     frozen: str = ""
+    family: str = MINI_FAMILY
 
     def label(self) -> str:
         extras = [f"{name}={value}" for name, value in self._asdict().items() if name not in ("batch", "length")]
@@ -324,16 +338,27 @@ _SPLIT_CASES = (
     _Case(MINI, 1, 1500, documents=(700, 1, 799)),
     _Case(MINI, 1, 1000, None, documents=(1000,)),
     _Case(MINI, 3, 1024, zeros=True),
-    _Case(SMALL, 3, 1025),
-    _Case(SMALL, 16, 129, None),
     _Case(MINI, 2, 129, None, dtype=torch.float32),
     _Case(MINI, 3, 1000, dtype=torch.float32),
 )
 
 
-def _run_case(case: _Case) -> dict[str, torch.Tensor]:
+def _autograd_nodes(root) -> Counter:
+    seen, stack, names = set(), [root], Counter()
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        names[node.name()] += 1
+        stack.extend(function for function, _ in node.next_functions)
+    return names
+
+
+def _run_case(case: _Case, row: int | None = None, nodes: Counter | None = None) -> dict[str, torch.Tensor]:
     """The output and the input gradients of one call, its inputs laid out as the attention layers hand them over:
-    transposed views of ``[batch, length, heads, width]`` tensors."""
+    transposed views of ``[batch, length, heads, width]`` tensors. With ``row``, the call takes that batch row alone;
+    ``nodes`` gathers the autograd nodes behind the output."""
     heads, kv_heads, head_dim, extent = case.heads
     generator = torch.Generator(device=DEV).manual_seed(case.batch * 100_000 + case.length)
 
@@ -353,6 +378,7 @@ def _run_case(case: _Case) -> dict[str, torch.Tensor]:
     for letter, name in zip("qkvb", ("query", "key", "value", "relative"), strict=True):
         if letter in case.frozen:
             leaves[name].requires_grad_(False)
+    weights = torch.randn(batch, length, heads, head_dim, device=DEV, generator=generator)
     attention_mask = None
     if case.padding is not None:
         attention_mask = torch.ones(batch, length, dtype=torch.long, device=DEV)
@@ -366,8 +392,12 @@ def _run_case(case: _Case) -> dict[str, torch.Tensor]:
     position_ids = None
     if case.documents is not None:
         position_ids = torch.cat([torch.arange(n, device=DEV) for n in case.documents]).unsqueeze(0)
+    if row is not None:
+        leaves = {name: t[row : row + 1].detach().requires_grad_(t.requires_grad) for name, t in leaves.items()}
+        weights = weights[row : row + 1]
+        attention_mask = None if attention_mask is None else attention_mask[row : row + 1]
     out, _ = inkling2_relative_flex_attention(
-        _Layer(),
+        _attention_layer(case.family),
         leaves["query"].transpose(1, 2),
         leaves["key"].transpose(1, 2),
         leaves["value"].transpose(1, 2),
@@ -378,7 +408,8 @@ def _run_case(case: _Case) -> dict[str, torch.Tensor]:
         sinks=leaves["sinks"].transpose(1, 2).unsqueeze(-1),
         position_ids=position_ids,
     )
-    weights = torch.randn(out.shape, device=DEV, generator=generator)
+    if nodes is not None:
+        nodes.update(_autograd_nodes(out.grad_fn))
     (out.float() * weights).sum().backward()
     missing = [name for name, tensor in leaves.items() if tensor.requires_grad and tensor.grad is None]
     assert not missing, f"no gradient reached {missing}"
@@ -498,7 +529,7 @@ def check_split_rows_drop_the_sliced_backward(metrics: dict) -> None:
         for tensor in (query, key, value, relative, sinks):
             tensor.grad = None
         out, _ = inkling2_relative_flex_attention(
-            _Layer(),
+            _attention_layer(MINI_FAMILY),
             query.transpose(1, 2),
             key.transpose(1, 2),
             value.transpose(1, 2),
@@ -552,7 +583,7 @@ def check_split_rows_drop_the_sliced_backward(metrics: dict) -> None:
 
 
 # The micro-benchmark's 18 shapes; then batches of two to seven rows at lengths short of a tile, on and off its edge,
-# and past the window and the relative extent, on a sliding and a global layer; a whole row of padding; Inkling-2-Small.
+# and past the window and the relative extent, on a sliding and a global layer; a whole row of padding.
 _ONE_CALL_CASES = (
     *(
         _Case(MINI, batch, length, window)
@@ -576,21 +607,20 @@ _ONE_CALL_CASES = (
         for window in (WINDOW, None)
     ),
     _Case(MINI, 2, 129, padding="row"),
-    _Case(SMALL, 3, 1025),
-    _Case(SMALL, 16, 129, None),
 )
 
 
-def _warm(*geometries: tuple[int, int, int, int]) -> None:
-    """The load-time warm-up, for bf16 attention calls of these heads, widths and relative extents."""
-    calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5) for h, kv, d, e in geometries}
+def _warm(*geometries: tuple[int, int, int, int], mini: bool = True) -> None:
+    """The load-time warm-up, for bf16 attention calls of these heads, widths and relative extents on Inkling-2-Mini's
+    layers, or with ``mini`` off on Inkling 2's."""
+    calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5, mini) for h, kv, d, e in geometries}
     with mock.patch.object(kernel, "_warmup_calls", lambda model: calls):
         warm_inkling2_relative_flex_kernels(None, dtype=torch.bfloat16, device=torch.device(DEV))
 
 
 def check_one_call_matches_per_row_calls(metrics: dict) -> None:
-    """After the warm-up of Inkling-2-Mini's and Inkling-2-Small's attention, every case runs per-row calls (split
-    rows) and, with the relative-gradient budget lifted, one call under ``error_on_recompile``: one kernel call per
+    """After the warm-up of Inkling-2-Mini's attention, every case runs per-row calls (split rows) and, with the
+    relative-gradient budget lifted, one call under ``error_on_recompile``: one kernel call per
     forward, and the output and the five input gradients in equal values; elements that differ only in the sign of zero
     go to ``metrics``. Reverted to per-row calls, the one-call side makes a call per row. The controls: a call at a head
     width no warm-up compiled raises under the same patch, and the comparison fails one ulp."""
@@ -605,7 +635,7 @@ def check_one_call_matches_per_row_calls(metrics: dict) -> None:
 
     last, control = None, "no RecompileError"
     with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ROW_SPLIT, "1"):
-        _warm(MINI, SMALL)
+        _warm(MINI)
         with (
             mock.patch.object(kernel, "_compiled_flex", counted),
             mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
@@ -682,7 +712,7 @@ def check_one_call_speed_and_memory(metrics: dict) -> None:
             for tensor in (query, key, value, relative, sinks):
                 tensor.grad = None
             out, _ = inkling2_relative_flex_attention(
-                _Layer(),
+                _attention_layer(MINI_FAMILY),
                 query.transpose(1, 2),
                 key.transpose(1, 2),
                 value.transpose(1, 2),
@@ -780,13 +810,12 @@ def _index_range_of_two_rows(case: _Case) -> int:
 
 
 # Batches whose calls the relative-gradient budget sizes: two, five or one Inkling-2-Mini row of 1,024 to 4,096 tokens a
-# call at 512 MiB, short rows in one call, and Inkling-2-Small.
+# call at 512 MiB, and short rows in one call.
 _BUDGET_CASES = (
     _Case(MINI, 16, 1024),
     _Case(MINI, 8, 2048, None),
     _Case(MINI, 4, 4096),
     _Case(MINI, 7, 100),
-    _Case(SMALL, 5, 1024),
 )
 
 
@@ -803,8 +832,8 @@ def _budget_groups(case: _Case) -> list[int]:
 
 
 def check_capped_calls_stay_on_the_warmed_graphs(metrics: dict) -> None:
-    """After a fresh warm-up of Inkling-2-Mini's and Inkling-2-Small's attention, under ``error_on_recompile``. With the
-    relative-gradient budget lifted: with the index range cut to two rows a call, each case runs as two-row calls and a
+    """After a fresh warm-up of Inkling-2-Mini's attention, under ``error_on_recompile``. With the relative-gradient
+    budget lifted: with the index range cut to two rows a call, each case runs as two-row calls and a
     last call of one row or two, in the values of one call over the batch and of per-row calls; at the real range, a
     batch three rows past the cap at ``CAPPED_LENGTH`` runs as a call of the cap and one of three, in per-row calls'
     values, and two ``MASK_BOUND_LENGTH`` rows run apart. At the budget's value, each budget case runs in the calls it
@@ -860,7 +889,7 @@ def check_capped_calls_stay_on_the_warmed_graphs(metrics: dict) -> None:
     controls: dict[str, str] = {}
     torch._dynamo.reset()
     with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ROW_SPLIT, "1"), flag(ONE_CALL, "1"):
-        _warm(MINI, SMALL)
+        _warm(MINI)
         with (
             mock.patch.object(kernel, "_compiled_flex", counted),
             mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
@@ -895,8 +924,8 @@ def check_capped_calls_stay_on_the_warmed_graphs(metrics: dict) -> None:
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
-# One-row and several-row calls of Inkling-2-Mini's and Inkling-2-Small's attention at the budget: 16 rows of 1,024
-# tokens run as calls of five rows and a last of one.
+# One-row and several-row calls of Inkling-2-Mini's attention at the budget: 16 rows of 1,024 tokens run as calls of
+# five rows and a last of one.
 _TILE_CASES = (
     _Case(MINI, 16, 1024),
     _Case(MINI, 1, 8192, None),
@@ -905,19 +934,17 @@ _TILE_CASES = (
     _Case(MINI, 3, 1500, None, padding="left"),
     _Case(MINI, 2, 1500, documents=(500, 1000)),
     _Case(MINI, 3, 1024, frozen="b"),
-    _Case(SMALL, 2, 1024),
-    _Case(SMALL, 1, 4096, None),
 )
 
 
 def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
-    """On Hopper, after a fresh warm-up, every case runs on Hopper's tiles under ``error_on_recompile``, compiling
-    nothing, then on the narrower tiles: the output and the five input gradients hold equal values, and the calls
-    include one-row and several-row calls; elements that differ only in the sign of zero go to ``metrics``. The
-    controls: the first case on the narrower tiles compiles graphs of its own, so the tiles are a guard and the two runs
-    ran different kernels, and the comparison fails one ulp. On any other GPU the tiles are the narrower ones and
-    nothing is compared."""
-    tiles = kernel._resolve_kernel_options(torch.bfloat16)
+    """On Hopper, after a fresh warm-up, every case of Inkling-2-Mini's attention runs on Hopper's tiles under
+    ``error_on_recompile``, compiling nothing, then on the narrower tiles: the output and the five input gradients hold
+    equal values, and the calls include one-row and several-row calls; elements that differ only in the sign of zero go
+    to ``metrics``. The controls: the first case on the narrower tiles compiles graphs of its own, so the tiles are a
+    guard and the two runs ran different kernels, and the comparison fails one ulp. On any other GPU the tiles are the
+    narrower ones and nothing is compared."""
+    tiles = kernel._resolve_kernel_options(torch.bfloat16, mini=True)
     metrics["hopper_tiles"] = int(tiles is kernel._HOPPER_KERNEL_OPTIONS)
     if tiles is not kernel._HOPPER_KERNEL_OPTIONS:
         assert tiles is kernel._KERNEL_OPTIONS, f"this GPU takes tiles of neither set: {tiles}"
@@ -941,7 +968,7 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
         flag(ONE_CALL, "1"),
         mock.patch.object(kernel, "_compiled_flex", counted),
     ):
-        _warm(MINI, SMALL)
+        _warm(MINI)
         for case in _TILE_CASES:
             try:
                 calls.clear()
@@ -983,7 +1010,117 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
         f"premise: one-row and several-row calls, got {rows_per_call}"
     )
     assert compiled_on_hopper_tiles == 0, f"Hopper's tiles compiled {compiled_on_hopper_tiles} graph(s) after warm-up"
-    _check_the_comparison(last["relative"])
+    # The last case freezes the relative logits.
+    _check_the_comparison(last["query"])
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+# Inkling-2-Small's calls: past a tile and the window, short of a tile on a global layer, at batches Inkling-2-Mini's
+# calls group under the budget and in one call, at the longest row a tile case runs, padded, packed, with the relative
+# logits frozen, and in fp32.
+_SMALL_CASES = tuple(
+    case._replace(family=SMALL_FAMILY)
+    for case in (
+        _Case(SMALL, 3, 1025),
+        _Case(SMALL, 16, 129, None),
+        _Case(SMALL, 5, 1024),
+        _Case(SMALL, 2, 1024),
+        _Case(SMALL, 1, 4096, None),
+        _Case(SMALL, 3, 1000, padding="left"),
+        _Case(SMALL, 2, 129, padding="row"),
+        _Case(SMALL, 1, 1500, documents=(700, 1, 799)),
+        _Case(SMALL, 3, 1024, None, frozen="b"),
+        _Case(SMALL, 2, 129, None, dtype=torch.float32),
+    )
+)
+_FLAG_SETTINGS = (("1", "1"), ("1", "0"), ("0", "1"), ("0", "0"))
+
+
+def check_inkling2_runs_one_sliced_row_per_call(metrics: dict) -> None:
+    """After a fresh warm-up of Inkling-2-Small's attention, every case runs each batch row alone, then the batch under
+    each setting of the one-call and split-row flags: each setting makes one kernel call per row on the narrower tiles
+    (FlexAttention's defaults in fp32), behind the same autograd nodes as the others and no split, and gives the rows'
+    output and five input gradients in equal values; elements that differ only in the sign of zero, and the graphs the
+    batches compile past the rows alone, go to ``metrics``. The controls: the first case through an Inkling-2-Mini
+    layer makes a call over several rows with one call on, behind other nodes under other flags, and on Hopper passes
+    Hopper's tiles; and the comparison fails one ulp."""
+    failures: list[str] = []
+    zero_signs: Counter = Counter()
+    calls: list[tuple[int, dict | None]] = []
+    compiled_flex = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        calls.append((query.shape[0], kwargs["kernel_options"]))
+        return compiled_flex(query, key, value, **kwargs)
+
+    def under_each_setting(case: _Case) -> dict[tuple[str, str], tuple[list, Counter, dict]]:
+        runs = {}
+        for one_call, row_split in _FLAG_SETTINGS:
+            calls.clear()
+            nodes: Counter = Counter()
+            with flag(ONE_CALL, one_call), flag(ROW_SPLIT, row_split):
+                result = _run_case(case, nodes=nodes)
+            runs[one_call, row_split] = (list(calls), nodes, result)
+        return runs
+
+    last, compiled_past_rows_alone = None, 0
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(torch._dynamo.config, "recompile_limit", 64),
+        mock.patch.object(kernel, "_compiled_flex", counted),
+    ):
+        _warm(SMALL, mini=False)
+        for case in _SMALL_CASES:
+            tiles = None if case.dtype == torch.float32 else kernel._KERNEL_OPTIONS
+            try:
+                alone = [_run_case(case, row) for row in range(case.batch)]
+                rows = {name: torch.cat([result[name] for result in alone]) for name in alone[0]}
+                before = _graphs_compiled()
+                runs = under_each_setting(case)
+                compiled_past_rows_alone += _graphs_compiled() - before
+            except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+                failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+                continue
+            first_nodes = runs[_FLAG_SETTINGS[0]][1]
+            for setting, (setting_calls, nodes, result) in runs.items():
+                label = f"{case.label()} one call {setting[0]}, split rows {setting[1]}"
+                if [rows_of_call for rows_of_call, _ in setting_calls] != [1] * case.batch:
+                    failures.append(f"{label}: calls of {[rows_of_call for rows_of_call, _ in setting_calls]} rows")
+                if any(options is not tiles for _, options in setting_calls):
+                    failures.append(f"{label}: a call passed {[options for _, options in setting_calls]}")
+                if nodes != first_nodes or nodes["SplitBackward0"]:
+                    failures.append(f"{label}: autograd nodes {dict(nodes)} against {dict(first_nodes)}")
+                for name in rows:
+                    difference, count = _value_difference(result[name], rows[name])
+                    zero_signs[name] += count
+                    if difference is not None:
+                        failures.append(f"{label}: {name} against each row alone: {difference}")
+            last = runs[_FLAG_SETTINGS[0]][2]
+            del alone, rows, runs
+            torch.cuda.empty_cache()
+        control = under_each_setting(_SMALL_CASES[0]._replace(family=MINI_FAMILY))
+    metrics["inkling2_rows_zero_sign_only"] = sum(zero_signs.values())
+    metrics["inkling2_graphs_compiled_past_rows_alone"] = compiled_past_rows_alone
+    control_rows = {setting: [rows_of_call for rows_of_call, _ in run[0]] for setting, run in control.items()}
+    log(
+        f"  {len(_SMALL_CASES)} cases under {len(_FLAG_SETTINGS)} settings, {len(failures)} failure(s); graphs "
+        f"compiled past the rows alone {compiled_past_rows_alone}; zero signs only {dict(zero_signs)}; control on "
+        f"Inkling-2-Mini's layer: calls of {control_rows} rows"
+    )
+    for failure in failures:
+        log(f"    {failure}")
+    assert last is not None, "no case ran"
+    assert any(max(rows_of_calls) > 1 for rows_of_calls in control_rows.values()), (
+        f"control: Inkling-2-Mini's layer made calls of {control_rows} rows"
+    )
+    assert len({frozenset(run[1].items()) for run in control.values()}) > 1, (
+        "control: Inkling-2-Mini's layer ran behind the same autograd nodes under every setting"
+    )
+    if kernel.is_hopper_gpu():
+        assert all(options is kernel._HOPPER_KERNEL_OPTIONS for run in control.values() for _, options in run[0]), (
+            "control: Inkling-2-Mini's layer on Hopper passed other tiles than Hopper's"
+        )
+    _check_the_comparison(last["query"])
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
@@ -1008,7 +1145,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "one_call_matches_per_row_calls", lambda: check_one_call_matches_per_row_calls(metrics))
     record_check(checks, "one_call_speed_and_memory", lambda: check_one_call_speed_and_memory(metrics))
-    # These two reset Dynamo, so no graph an earlier check compiled stands in for the warm-up.
+    # These three reset Dynamo, so no graph an earlier check compiled stands in for the warm-up.
     record_check(
         checks, "capped_calls_stay_on_the_warmed_graphs", lambda: check_capped_calls_stay_on_the_warmed_graphs(metrics)
     )
@@ -1016,6 +1153,9 @@ def run(ctx) -> dict:
         checks,
         "this_gpus_tiles_match_the_narrower_tiles",
         lambda: check_this_gpus_tiles_match_the_narrower_tiles(metrics),
+    )
+    record_check(
+        checks, "inkling2_runs_one_sliced_row_per_call", lambda: check_inkling2_runs_one_sliced_row_per_call(metrics)
     )
     return {"checks": checks, "metrics": metrics}
 
