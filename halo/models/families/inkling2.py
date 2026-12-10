@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and the block and message attention residuals as plain matmuls. Mini's
-copies alone run on Halo's kernels where a call allows, the forwards ``_mini_kernel_forwards`` builds."""
+copies alone run on Halo's kernels where a call allows, the forwards ``_mini_kernel_forwards`` builds, their decoder
+layers' first pass as CUDA graphs."""
 
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from halo.models.families.inkling2_block_residual import (
     is_attention_residual_fusable,
     warm_attention_residuals,
 )
+from halo.models.families.inkling2_first_pass_graphs import build_first_pass_graph_forward, warm_first_pass_graphs
 from halo.models.families.inkling2_head_norm import (
     HEAD_NORM_FORWARDS,
     build_value_norm_marking_forward,
@@ -279,8 +281,10 @@ def _mini_kernel_forwards() -> dict:
         "GatedOutputProjection": build_output_gate_forward(cls("GatedOutputProjection").forward),
         **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS},
         **{
-            name: build_value_norm_marking_forward(
-                _decoder_layer_forward(build_residual_add_forward(cls(name).forward, copy))
+            name: build_first_pass_graph_forward(
+                build_value_norm_marking_forward(
+                    _decoder_layer_forward(build_residual_add_forward(cls(name).forward, copy))
+                )
             )
             for name, _, copy in RESIDUAL_ADD_FORWARDS
         },
@@ -308,6 +312,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_output_gates)
     register_kernel_warmup(warm_logit_softcaps)
     register_kernel_warmup(warm_residual_adds)
+    register_kernel_warmup(warm_first_pass_graphs)
     if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
         _patch_module(
             inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)

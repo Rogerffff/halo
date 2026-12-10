@@ -95,6 +95,8 @@ the default.
   - `HALO_INKLING2_MESSAGE_GATE_KERNELS=0`: the message gates of Inkling-2-Mini.
   - `HALO_INKLING2_NORM_KERNELS=0`: the query, key, value and relative-state norms
     of Inkling-2-Mini.
+  - `HALO_INKLING2_FIRST_PASS_GRAPHS=0`: the CUDA graphs of the decoder layers'
+    first pass of Inkling-2-Mini.
   - `HALO_INKLING2_LOGIT_SOFTCAP_KERNELS=0`: the softcap of the logits of
     Inkling-2-Mini.
   - `HALO_INKLING2_OUTPUT_GATE_KERNELS=0`: the attention output gates of

@@ -5,7 +5,16 @@ import os
 import pytest
 
 import halo.env as env_mod
-from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_positive_float, env_positive_int, env_str
+from halo.env import (
+    env_flag,
+    env_float,
+    env_int,
+    env_non_negative_int,
+    env_positive_float,
+    env_positive_int,
+    env_snapshot,
+    env_str,
+)
 from tests.common.repo import probe_findings
 
 _THREADS_MARKER = "TORCH_THREADS:"
@@ -33,6 +42,18 @@ def test_env_flag_truthiness():
     for falsy in ("0", "false", "FALSE", "No", "off", " off "):
         os.environ["HALO_TEST_A"] = falsy
         assert env_flag("HALO_TEST_A", default=True) is False
+
+
+def test_env_snapshot_lists_the_prefixed_variables_sorted(monkeypatch):
+    """Every set variable of the prefix and nothing else, so two reads are equal exactly when no knob of it changed."""
+    monkeypatch.setenv("HALO_TEST_B", "2")
+    monkeypatch.setenv("HALO_TEST_A", "1")
+    monkeypatch.setenv("NOT_HALO_TEST_A", "3")
+    snapshot = [item for item in env_snapshot("HALO_TEST_") if item[0] in _VARS]
+    assert snapshot == [("HALO_TEST_A", "1"), ("HALO_TEST_B", "2")]
+    before = env_snapshot("HALO_TEST_")
+    monkeypatch.setenv("HALO_TEST_B", "3")
+    assert env_snapshot("HALO_TEST_") != before
 
 
 def test_env_flag_typo_keeps_the_default_and_warns_once_per_name(monkeypatch, caplog):

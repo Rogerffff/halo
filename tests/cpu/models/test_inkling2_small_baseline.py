@@ -17,6 +17,7 @@ from halo.kernels import fused_glu
 from halo.models import kernel_warmups
 from halo.models.families import inkling2 as family
 from halo.models.families import inkling2_block_residual as block_residual
+from halo.models.families import inkling2_first_pass_graphs as first_pass_graphs
 from halo.models.families import inkling2_head_norm as head_norm
 from halo.models.families import inkling2_logit_softcap as logit_softcap
 from halo.models.families import inkling2_message_gate as message_gate
@@ -83,7 +84,7 @@ KERNEL_ENTRIES = (
     (residual_add, "fp32_sum", lambda a, b: 2 * (a.float() + b.float())),
     (residual_add, "rounded_sum", lambda a, b: (2 * a + b.float()).to(b.dtype)),
 )
-# (module, name) of each warm-up's compiling call.
+# (module, name) of the call in each warm-up that works on the device: a kernel's compile or a stream's workspaces.
 KERNEL_WARMERS = (
     (block_residual, "warm_block_attention_residual_kernels"),
     (message_gate, "warm_tanh_gated_mix_kernels"),
@@ -93,10 +94,11 @@ KERNEL_WARMERS = (
     (output_gate, "warm_sigmoid_gate_kernels"),
     (logit_softcap, "warm_logit_softcap_kernels"),
     (residual_add, "warm_upcast_add_kernels"),
+    (first_pass_graphs, "CudaGraphBackend"),
 )
 WARMUP_LOGGERS = {module.__name__ for module, _ in KERNEL_WARMERS}
 # The family modules whose kernels serve Hopper alone.
-HOPPER_GATED = (output_gate, logit_softcap, residual_add)
+HOPPER_GATED = (output_gate, logit_softcap, residual_add, first_pass_graphs)
 # The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
 KERNEL_CLASSES = (
     "SoftcappedSwiGLU",

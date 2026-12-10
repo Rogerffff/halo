@@ -147,6 +147,12 @@ def env_str(name: str, default: str | None = None) -> str | None:
     return default if raw is None else raw
 
 
+def env_snapshot(prefix: str) -> tuple[tuple[str, str], ...]:
+    """Every variable named ``prefix...``, as sorted ``(name, value)`` pairs: one value to tell whether any knob of a
+    family changed between two reads."""
+    return tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith(prefix)))
+
+
 @contextmanager
 def env_pinned(name: str, value: str) -> Iterator[None]:
     """``name`` set to ``value`` for the scope, then restored, or removed if it was unset."""

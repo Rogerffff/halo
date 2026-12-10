@@ -67,7 +67,8 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
     return cache[kernel_size]
 
 
-def _has_restart(position_ids: torch.Tensor) -> bool:
+def has_restart(position_ids: torch.Tensor) -> bool:
+    """Whether a row of ``[rows, seq]`` ``position_ids`` restarts, read once per forward and kept on them."""
     restarts = getattr(position_ids, _RESTARTS_ATTR, None)
     if restarts is None:
         restarts = positions_restart(position_ids)
@@ -75,12 +76,20 @@ def _has_restart(position_ids: torch.Tensor) -> bool:
     return restarts
 
 
+def carry_position_caches(source: torch.Tensor, target: torch.Tensor) -> None:
+    """The crossing taps and restarts ``source`` holds, onto ``target``, a tensor of the same position values: a
+    convolution reading ``target`` then finds them, as a graph capture, which cannot read the device, needs."""
+    for attr in (_CROSSING_TAPS_ATTR, _RESTARTS_ATTR):
+        if hasattr(source, attr):
+            setattr(target, attr, getattr(source, attr))
+
+
 def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
     positions = getattr(convolution, "document_positions", None)
     if positions is None or positions.dim() != 2:
         return ()
     if positions.shape[0] != 1:
-        if _has_restart(positions):
+        if has_restart(positions):
             raise ValueError(
                 f"position_ids of shape {tuple(positions.shape)} restart inside a row: the short convolutions stop "
                 "their taps at document starts on one [1, N] row only; packed documents run as one [1, N] row."

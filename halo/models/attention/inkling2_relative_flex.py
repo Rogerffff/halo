@@ -6,8 +6,11 @@ every other layer one row per call. A KV-cache decode step runs the eager attent
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
+import threading
+from collections.abc import Hashable, Iterator
 from typing import NamedTuple
 
 import torch
@@ -86,6 +89,10 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 
+# The CUDA graph capture recording on this thread, whose builds and reads the block-mask caches note
+# (:func:`block_mask_capture`).
+_mask_capture = threading.local()
+
 
 class _WarmupCall(NamedTuple):
     """What the compiled kernel's guards key on, and whether the layer is Inkling-2-Mini's, whose calls take several
@@ -97,6 +104,70 @@ class _WarmupCall(NamedTuple):
     extent: int
     scaling: float
     mini: bool
+
+
+class BlockMaskCache(dict):
+    """A forward's block masks, kept on its ``position_ids`` and keyed as :func:`_block_masks` keys them. Under
+    :func:`block_mask_capture` it notes the capture that builds each mask and the masks a capture reads that another
+    built, so a graph replays only behind its masks' builders; outside one it is a plain dict."""
+
+    def __init__(self):
+        super().__init__()
+        self.builders: dict = {}
+        self.reads: dict = {}
+
+    def get(self, key, default=None):
+        owner = getattr(_mask_capture, "owner", None)
+        if owner is not None and key in self and self.builders.get(key) != owner:
+            self.reads.setdefault(owner, set()).add(key)
+        return super().get(key, default)
+
+    def __setitem__(self, key, value):
+        owner = getattr(_mask_capture, "owner", None)
+        if owner is not None:
+            builder = self.builders.get(key)
+            if builder is not None and builder != owner:
+                raise RuntimeError(
+                    f"block mask {key!r} is built by capture {builder!r} already; capture {owner!r} built it again, "
+                    "and one replay would then hand out the other's mask"
+                )
+            self.builders[key] = owner
+        super().__setitem__(key, value)
+
+    def built_by(self, owner: Hashable) -> set:
+        return {key for key, builder in self.builders.items() if builder == owner}
+
+    def builders_read_by(self, owner: Hashable) -> set:
+        """The captures whose masks ``owner`` read."""
+        return {self.builders[key] for key in self.reads.get(owner, ()) if self.builders.get(key, owner) != owner}
+
+    def drop_built_by(self, owner: Hashable) -> None:
+        """The masks of a capture that failed or was dropped: no later capture may read them."""
+        for key in self.built_by(owner):
+            self.pop(key, None)
+            del self.builders[key]
+        self.reads.pop(owner, None)
+
+
+@contextlib.contextmanager
+def block_mask_capture(owner: Hashable | None) -> Iterator[None]:
+    """Within: the masks :func:`_block_masks` builds or reads on a :class:`BlockMaskCache` count as ``owner``'s, a CUDA
+    graph capture; ``None`` notes nothing."""
+    previous = getattr(_mask_capture, "owner", None)
+    _mask_capture.owner = owner
+    try:
+        yield
+    finally:
+        _mask_capture.owner = previous
+
+
+def block_mask_cache(position_ids: torch.Tensor) -> BlockMaskCache:
+    """The block-mask cache on ``position_ids``, set empty where they hold none."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = BlockMaskCache()
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    return cache
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -171,10 +242,7 @@ def _block_masks(
     ``length`` reaches itself alone. Each mask holds ``rows_per_call`` batch rows on a batch axis, Inkling-2-Mini's
     calls; with ``rows_per_call`` None, one row without one, the per-row calls of every other layer. ``position_ids`` is
     ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
-    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    cache = block_mask_cache(position_ids)
     key = (window, batch, length, rows_per_call)
     entry = cache.get(key)
     if entry is not None and entry[0] is padding_mask:

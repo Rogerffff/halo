@@ -40,12 +40,8 @@ def uses_logit_softcap_kernel() -> bool:
     return env_flag("HALO_INKLING2_LOGIT_SOFTCAP_KERNELS", True)
 
 
-def _unfusable_reason(softcap: nn.Module, logits: torch.Tensor) -> str | None:
-    """Why the kernel cannot run this call, or ``None``: the expected cases first, so a CPU run never logs, then the
-    softcap module. Neither grad mode nor autocast enters: the upcast, the division, tanh and the multiply take no
-    autocast op."""
-    if not logits.is_cuda or logits.numel() == 0 or logits.dtype not in SUPPORTED_DTYPES:
-        return _EXPECTED_FALLBACK
+def _unfusable_module_reason(softcap: nn.Module) -> str | None:
+    """Why the kernel cannot serve ``softcap`` on any call, or ``None``."""
     if type(softcap) not in _SOFTCAP_CLASSES:
         return "a softcap that is not upstream's module"
     if softcap._forward_hooks or softcap._forward_pre_hooks or softcap._backward_hooks or softcap._backward_pre_hooks:
@@ -53,6 +49,15 @@ def _unfusable_reason(softcap: nn.Module, logits: torch.Tensor) -> str | None:
     if type(softcap.softcap) not in (int, float):
         return "a softcap bound that is not a Python number"
     return None
+
+
+def _unfusable_reason(softcap: nn.Module, logits: torch.Tensor) -> str | None:
+    """Why the kernel cannot run this call, or ``None``: the expected cases first, so a CPU run never logs, then the
+    softcap module. Neither grad mode nor autocast enters: the upcast, the division, tanh and the multiply take no
+    autocast op."""
+    if not logits.is_cuda or logits.numel() == 0 or logits.dtype not in SUPPORTED_DTYPES:
+        return _EXPECTED_FALLBACK
+    return _unfusable_module_reason(softcap)
 
 
 def _log_fallback(reason: str) -> None:
@@ -173,6 +178,17 @@ def uses_head_copy(model: nn.Module) -> bool:
     """Whether ``model``'s forward runs the copy, read per forward: the knob is on and the head projection sits on a
     Hopper GPU, the one the kernel is verified on. A head off CUDA answers without asking the driver."""
     return uses_logit_softcap_kernel() and model.lm_head.weight.is_cuda and is_hopper_process()
+
+
+def is_head_softcap_on_kernel(model: nn.Module) -> bool:
+    """Whether every forward of ``model``, a model holding Mini's head, runs that head's upcast and softcap on the
+    kernel: :func:`uses_head_copy` admits it, its head projection holds a dtype the kernel takes and its softcap module
+    passes the kernel's checks. A memory plan that counts on the kernel's saving reads this."""
+    return (
+        uses_head_copy(model)
+        and model.lm_head.weight.dtype in SUPPORTED_DTYPES
+        and _unfusable_module_reason(model.logit_softcap) is None
+    )
 
 
 def _knob_dispatch(upstream, copy):

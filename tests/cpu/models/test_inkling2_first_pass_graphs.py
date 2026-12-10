@@ -1,0 +1,1366 @@
+#!/usr/bin/env python
+"""Inkling-2-Mini's first-pass CUDA graphs on CPU, through a stand-in backend: the tiny Mini's training steps replaying
+every first-pass call from the third forward in the knob-off bits, the liveness guard under two forwards before one
+backward, every gate that runs a forward eager, the structure fingerprint, pools and their budget, the capture-failure
+fallback, block masks lent and withdrawn, and the state's lifetime. The CUDA graphs themselves run on the GPU tier."""
+
+import ast
+import contextlib
+import copy
+import functools
+import gc
+import pathlib
+import types
+import weakref
+
+import pytest
+import torch
+import torch.nn as nn
+from peft import LoraConfig, get_peft_model
+from torch.utils.checkpoint import checkpoint
+
+from halo.models.attention.inkling2_relative_flex import BlockMaskCache, block_mask_cache, block_mask_capture
+from halo.models.families import inkling2_first_pass_graphs as fpg
+from halo.models.families import inkling2_logit_softcap as softcap
+from halo.models.families.inkling2_short_convolution import carry_position_caches, crossing_taps, has_restart
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing, scoped_checkpoint_func
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.models.first_pass_graph_backend import RECORDED_KERNELS, FakeGraphBackend
+
+KNOB = "HALO_INKLING2_FIRST_PASS_GRAPHS"
+MINI = "inkling2_loop_text"
+LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear"
+# The tiny Mini: two layers, four looped three times, two more.
+CALLS = 16
+REPO = pathlib.Path(__file__).resolve().parents[3]
+# Every call site in halo/ of the recompute scope and its slots, reviewed: none stores into a slot in Mini's
+# single-process first pass (routing replay is refused for Mini's family, DeepEP needs more than one process,
+# gradient_checkpointing and this module only read the scope, the rest are other families).
+REVIEWED_SCOPE_USERS = {
+    ("halo/distributed/expert_parallel/moe_layer/routing.py", "_apply_routing_replay", "active_recompute_scope"),
+    ("halo/distributed/expert_parallel/moe_layer/routing.py", "_apply_routing_replay", "slot"),
+    ("halo/distributed/expert_parallel/deepep/dispatcher.py", "dispatch", "active_recompute_scope"),
+    ("halo/distributed/expert_parallel/deepep/dispatcher.py", "dispatch", "slot"),
+    ("halo/distributed/expert_parallel/deepep/dispatcher.py", "combine", "active_recompute_scope"),
+    ("halo/distributed/expert_parallel/deepep/dispatcher.py", "combine", "slot"),
+    ("halo/models/families/qwen4_exp/ngram_table.py", "forward", "active_recompute_scope"),
+    ("halo/models/families/qwen4_exp/ngram_table.py", "forward", "slot"),
+    ("halo/models/families/qwen4_exp/sparse_attention.py", "select_qsa_keys", "active_recompute_scope"),
+    ("halo/models/families/qwen4_exp/sparse_attention.py", "select_qsa_keys", "slot"),
+    ("halo/models/gradient_checkpointing.py", "counts_toward_expert_load", "active_recompute_scope"),
+    ("halo/models/families/inkling2_first_pass_graphs.py", "_state_of_call", "active_recompute_scope"),
+}
+
+
+def _model(*, dtype=torch.bfloat16, dropout=0.0, scopes=True):
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(dtype)
+    excite_messages(model)
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, lora_dropout=dropout, target_modules=LORA_TARGETS))
+    kwargs = {"use_reentrant": True}
+    if scopes:
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs=kwargs)
+    else:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
+    model.train()
+    return model
+
+
+def _state(model, backend=None, **seams):
+    seams.setdefault("verified_device", lambda hidden: True)
+    seams.setdefault("head_on_kernel", lambda head: True)
+    return fpg.apply_first_pass_graphs(model, backend=backend or FakeGraphBackend(), **seams)
+
+
+def _batch(step: int, *, rows=2, length=11, **extra) -> dict:
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    ids = torch.randint(0, vocab, (rows, length), generator=torch.Generator().manual_seed(step))
+    return {"input_ids": ids, "use_cache": False, **extra}
+
+
+def _train(model, steps: int, *, batch=None, before_step=None):
+    """Each step's loss and every gradient, an SGD step between: the adapters move in place, as AdamWBF16's do."""
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+    losses, grads = [], []
+    for step in range(steps):
+        if before_step is not None:
+            before_step(step)
+        logits = model(**(batch(step) if batch else _batch(step))).logits
+        loss = logits.float().square().mean()
+        loss.backward()
+        losses.append(loss.detach())
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+        optimizer.step()
+        optimizer.zero_grad()
+    return losses, grads
+
+
+def _same_bits(run, reference) -> None:
+    (losses, grads), (want_losses, want_grads) = run, reference
+    assert len(losses) == len(want_losses)
+    assert all(torch.equal(a, b) for a, b in zip(losses, want_losses, strict=True))
+    for got, want in zip(grads, want_grads, strict=True):
+        assert got.keys() == want.keys() and got
+        assert all(torch.equal(got[n], want[n]) for n in got), [n for n in got if not torch.equal(got[n], want[n])]
+
+
+def _forwards(state) -> list[dict]:
+    return state.counts()["forwards"]
+
+
+# Whether ``_Noisy`` draws, outside every module so no survey reads it.
+_NOISE = {"on": True}
+
+
+class _Noisy(nn.Module):
+    """A module no gate knows: its MLP's output plus the generator's noise, while ``_NOISE`` says so."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, *args, **kwargs):
+        out = self.inner(*args, **kwargs)
+        return out + 1e-2 * torch.randn_like(out) if _NOISE["on"] else out
+
+
+def _noisy(model):
+    for layer in model.base_model.model.model.layers:
+        layer.mlp = _Noisy(layer.mlp)
+    return model
+
+
+@pytest.fixture
+def reference(monkeypatch):
+    """The knob-off run of a scenario, by its arguments."""
+
+    def run(steps: int = 5, **model_options):
+        monkeypatch.setenv(KNOB, "0")
+        model = _model(**model_options)
+        _state(model)
+        result = _train(model, steps)
+        monkeypatch.setenv(KNOB, "1")
+        return result
+
+    return run
+
+
+@pytest.fixture(autouse=True)
+def _knob_on(monkeypatch):
+    monkeypatch.setenv(KNOB, "1")
+
+
+def test_training_steps_replay_every_call_from_the_third_forward_in_the_knob_off_bits(reference):
+    """The first forward runs eager (every kernel compiles there), the second captures each call, every later one
+    replays all of them and none runs eager for a live output; five steps' losses and every adapter gradient equal the
+    knob-off run's. Red if a replay reads stale inputs, a capture comes at the first sight, or the guard is too
+    strict."""
+    want = reference()
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 5), want)
+    forwards = _forwards(state)
+    assert forwards[0] == {"replays": 0, "captures": 0, "eager": CALLS, "eager_live": 0, "reason": None}
+    assert (forwards[1]["captures"], forwards[1]["replays"]) == (CALLS, CALLS)
+    assert all(f["replays"] == CALLS and f["eager"] == 0 and f["eager_live"] == 0 for f in forwards[2:])
+
+
+def test_two_forwards_before_one_backward_keep_their_bits(monkeypatch):
+    """A forward while the last one's outputs still wait for their backward runs eager from its first call: a replay
+    would overwrite what that backward reads, without a version bump autograd could see. The control, the liveness
+    count blinded, moves a gradient."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        state = _state(model)
+        grads = []
+        for step in range(4):
+            first = model(**_batch(step)).logits.float().square().mean()
+            second = model(**_batch(100 + step)).logits.float().square().mean()
+            (first + 2 * second).backward()
+            grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+            model.zero_grad()
+        return grads, state
+
+    want, _ = run("0")
+    grads, state = run("1")
+    assert all(all(torch.equal(g[n], w[n]) for n in g) for g, w in zip(grads, want, strict=True))
+    live = [f["eager_live"] for f in _forwards(state)]
+    assert sum(live) >= 2 and all(f["replays"] in (0, CALLS) for f in _forwards(state))
+    monkeypatch.setattr(fpg, "_storage_count", lambda tensor: 0)
+    blind, _ = run("1")
+    assert any(not torch.equal(g[n], w[n]) for g, w in zip(blind, want, strict=True) for n in g)
+
+
+def test_a_call_that_draws_random_numbers_is_never_captured(monkeypatch):
+    """Each call draws through a module no gate knows: each is refused at its first sight in a forward no gate turned
+    eager, never captures, and the run keeps the knob-off bits, the draws included. Red if the draw guard is gone."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        _NOISE["on"] = True
+        model = _noisy(_model())
+        state = _state(model)
+        return _train(model, 4), state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    assert all(not f["captures"] and not f["replays"] for f in _forwards(state)), _forwards(state)
+    assert state.counts()["refused"] == {fpg._DRAWS: CALLS}
+
+
+def test_a_call_that_starts_drawing_at_its_capture_turns_the_graphs_off(monkeypatch):
+    """Its eager sight drew nothing and its capture's first replay draws: the graphs go off for the process and every
+    later forward runs eager. Red if the check after a capture's first replay is gone."""
+    _NOISE["on"] = False
+    model = _noisy(_model())
+    state = _state(model)
+    _train(model, 4, before_step=lambda step: _NOISE.update(on=step >= 1))
+    _NOISE["on"] = True
+    assert state.disabled and "draws random numbers" in state.disabled, state.disabled
+    assert all(not f["replays"] for f in _forwards(state)[2:]), _forwards(state)
+
+
+def test_a_dropout_gate_refuses_no_call_for_its_draws(monkeypatch):
+    """LoRA dropout turns its forwards eager by its gate, before any call reaches the state, so their draws refuse no
+    call: once the dropout is 0, the calls capture."""
+    model = _model(dropout=0.1)
+    state = _state(model)
+
+    def no_dropout_from_step_2(step):
+        if step == 2:
+            for module in model.modules():
+                if isinstance(module, nn.Dropout):
+                    module.p = 0.0
+
+    _train(model, 5, before_step=no_dropout_from_step_2)
+    forwards = _forwards(state)
+    assert all("Dropout of p=0.1" in f["reason"] for f in forwards[:2]), forwards[:2]
+    assert fpg._DRAWS not in state.counts()["refused"] and any(f["captures"] for f in forwards[2:]), forwards
+
+
+def test_a_packed_row_runs_eager_in_the_knob_off_bits(monkeypatch):
+    """A row of two documents: its convolutions' crossing taps are read on the device, which no graph can, so every
+    forward runs upstream's path."""
+    positions = torch.cat([torch.arange(4), torch.arange(7)])[None]
+
+    def batch(step):
+        return _batch(step, rows=1, position_ids=positions.clone())
+
+    monkeypatch.setenv(KNOB, "0")
+    model = _model()
+    _state(model)
+    want = _train(model, 4, batch=batch)
+    monkeypatch.setenv(KNOB, "1")
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 4, batch=batch), want)
+    assert all(f["reason"] == "a row holds more than one document" and not f["replays"] for f in _forwards(state))
+
+
+def test_padded_rows_and_shifted_positions_replay_in_the_knob_off_bits(monkeypatch):
+    """Left-padded rows (a mask the key holds) and, on a second structure, rows whose positions start past zero and move
+    each step: each structure captures at its second sight and replays its values, not its capture's."""
+
+    def batch(step):
+        if step < 4:
+            mask = torch.ones(3, 11, dtype=torch.long)
+            mask[1, :3] = 0
+            mask[2, :6] = 0
+            return _batch(step, rows=3, attention_mask=mask)
+        positions = torch.stack([torch.arange(11) + 3 + 5 * row + step for row in range(3)])
+        return _batch(step, rows=3, position_ids=positions)
+
+    monkeypatch.setenv(KNOB, "0")
+    model = _model()
+    _state(model)
+    want = _train(model, 8, batch=batch)
+    monkeypatch.setenv(KNOB, "1")
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 8, batch=batch), want)
+    replays = [f["replays"] for f in _forwards(state)]
+    assert replays == [0, CALLS, CALLS, CALLS, 0, CALLS, CALLS], replays
+
+
+def _hook_a_submodule(model):
+    model.base_model.model.model.layers[3].mlp.register_forward_hook(lambda module, args, out: None)
+
+
+def _rebinding_family(model):
+    module = model.base_model.model.model.layers[1].mlp
+    family = types.SimpleNamespace(supports_routing_replay=True)
+    module.__class__ = type("RoutingReplayable", (type(module),), {"FAMILY": family})
+
+
+GATES = {
+    "knob off": (lambda model, mp: mp.setenv(KNOB, "0"), {}, f"{KNOB}=0"),
+    "off a verified GPU": (None, {"verified_device": lambda hidden: False}, "off a Hopper GPU"),
+    "head kernel off": (None, {"head_on_kernel": lambda head: False}, "softcap kernel"),
+    "more than one process": (lambda model, mp: mp.setattr(fpg, "get_global_world_size", lambda: 2), {}, "process"),
+    "a submodule hook": (lambda model, mp: _hook_a_submodule(model), {}, "a hook on"),
+    "a global hook": (
+        lambda model, mp: mp.setattr(torch.nn.modules.module, "_global_forward_hooks", {0: lambda *a: None}),
+        {},
+        "global module hook",
+    ),
+    "bias balancing": (
+        lambda model, mp: setattr(model.base_model.model.model.layers[2].mlp, BALANCING_BIASES_ATTR, torch.zeros(4)),
+        {},
+        "balancing",
+    ),
+    "a routing-replay family": (lambda model, mp: _rebinding_family(model), {}, "routing replay"),
+    "full-parameter training": (
+        lambda model, mp: model.base_model.model.model.layers[4].mlp.requires_grad_(True),
+        {},
+        "outside the LoRA adapters",
+    ),
+    "a merged adapter": (lambda model, mp: model.merge_adapter(), {}, "merged or disabled adapter"),
+    "attention dropout": (
+        lambda model, mp: setattr(model.base_model.model.model.layers[1].self_attn, "attention_dropout", 0.1),
+        {},
+        "attention dropout",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", GATES)
+def test_each_gate_runs_every_forward_eager(monkeypatch, name):
+    """A forward a replay could get wrong, or that runs off what is verified, captures nothing and replays nothing,
+    and says why."""
+    change, seams, reason = GATES[name]
+    model = _model()
+    if change is not None:
+        change(model, monkeypatch)
+    state = _state(model, **seams)
+    _train(model, 3)
+    forwards = _forwards(state)
+    assert forwards and all(not f["replays"] and not f["captures"] for f in forwards)
+    assert all(reason in (f["reason"] or "") for f in forwards), forwards
+
+
+def test_dropout_runs_every_forward_eager_in_the_knob_off_bits(reference):
+    """LoRA dropout draws random numbers no replay would draw the same way: eager, the draws as knob-off's."""
+    want = reference(3, dropout=0.1)
+    model = _model(dropout=0.1)
+    state = _state(model)
+    _same_bits(_train(model, 3), want)
+    assert all("Dropout" in f["reason"] for f in _forwards(state))
+
+
+def test_fp32_and_autocast_run_eager(monkeypatch):
+    model = _model(dtype=torch.float32)
+    state = _state(model)
+    _train(model, 2)
+    assert all(f["reason"] == "hidden states not bf16" for f in _forwards(state))
+    model = _model()
+    state = _state(model)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        _train(model, 2)
+    assert all(f["reason"] == "under autocast" for f in _forwards(state))
+
+
+def test_without_a_recompute_scope_no_forward_opens():
+    """The first pass is told apart by the scope Halo's checkpointing installs; without it the layers run upstream's
+    forward and the state sees nothing."""
+    model = _model(scopes=False)
+    state = _state(model)
+    _train(model, 3)
+    assert _forwards(state) == [] and state.current is None
+
+
+def test_a_first_layer_left_unchecked_opens_no_forward():
+    """``every_n_layers`` may leave the first layer unchecked: no forward opens, and no later layer runs graphs off the
+    last forward its first layer opened, even when the batch hands every forward the same position ids object."""
+    model = _model()
+    state = _state(model)
+    model.base_model.model.model.layers[0].gradient_checkpointing = False
+    _train(model, 3)
+    assert state.current is None and not state.planner.graphs
+    fixed = _batch(0, position_ids=torch.arange(11).repeat(2, 1))
+    model = _model()
+    state = _state(model)
+    _train(model, 3, batch=lambda step: fixed)
+    model.base_model.model.model.layers[0].gradient_checkpointing = False
+    last = dict(state.current)
+    _train(model, 2, batch=lambda step: fixed)
+    assert state.current == last and len(state.finished) == 2
+
+
+def test_a_later_layer_takes_the_forward_only_with_the_first_layers_position_ids(monkeypatch):
+    """Inside a first pass, a later layer runs under the forward its first layer opened only when it gets that forward's
+    own position ids object; any other, or a forward its first layer did not open, runs upstream's."""
+    model = _model()
+    state = _state(model)
+    _train(model, 2)
+    layers = model.base_model.model.model.layers
+    positions = torch.arange(11)[None]
+    monkeypatch.setattr(
+        fpg, "active_recompute_scope", lambda: types.SimpleNamespace(is_recompute=False, grad_enabled=True)
+    )
+    with torch.no_grad():
+        assert fpg._state_of_call(layers[0], {"position_ids": positions}) is state
+        state.begin_forward(layers[0], (torch.zeros(2, 11, 128, dtype=torch.bfloat16),), {"position_ids": positions})
+        assert fpg._state_of_call(layers[5], {"position_ids": positions}) is state
+        assert fpg._state_of_call(layers[5], {"position_ids": positions.clone()}) is None
+        monkeypatch.setattr(fpg._forward, "current", None)
+        assert fpg._state_of_call(layers[5], {"position_ids": positions}) is None
+    assert fpg._state_of_call(layers[5], {"position_ids": positions}) is None
+
+
+def test_an_eval_forward_between_steps_runs_eager_and_training_keeps_replaying(reference):
+    want = reference(5)
+    model = _model()
+    state = _state(model)
+
+    def evaluate(step):
+        if step == 3:
+            model.eval()
+            with torch.no_grad():
+                model(**_batch(50))
+            model.train()
+
+    _same_bits(_train(model, 5, before_step=evaluate), want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, CALLS]
+
+
+def test_the_same_batch_object_fed_again_opens_a_new_forward_each_time(monkeypatch):
+    """A batch whose tensors are the same objects each step (a benchmark loop's): each forward counts its calls from
+    the first, so its keys repeat and the planner's table stays at one forward's calls."""
+    fixed = _batch(0)
+    monkeypatch.setenv(KNOB, "0")
+    model = _model()
+    _state(model)
+    want = _train(model, 5, batch=lambda step: fixed)
+    monkeypatch.setenv(KNOB, "1")
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 5, batch=lambda step: fixed), want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, CALLS]
+    assert len(state.planner.seen) == CALLS
+
+
+def test_a_parameter_moved_after_capture_drops_the_graphs(reference):
+    """An adapter weight rebound to new storage: the fingerprint drops every graph, the next forwards capture again,
+    and the bits stay knob-off's. Red if a replay read the old address."""
+    want = reference(6)
+    model = _model()
+    state = _state(model)
+    adapter = next(p for n, p in model.named_parameters() if "lora_A" in n)
+
+    def move(step):
+        if step == 3:
+            adapter.data = adapter.data.clone()
+
+    _same_bits(_train(model, 6, before_step=move), want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0, CALLS]
+    assert state.recaptures == 1
+
+
+def _layers(model):
+    return model.base_model.model.model.layers
+
+
+def _lora_parameter(model, part: str, adapter: str = "default"):
+    return next(p for n, p in model.named_parameters() if f"{part}.{adapter}." in n)
+
+
+def _switch_adapter(model):
+    """The other adapter active, each adapter's grad flags as before, so only the active adapter moves."""
+    flags = {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+    model.base_model.set_adapter("other")
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad_(flags[name])
+
+
+def _lora_layer(model):
+    return _layers(model)[3].self_attn.q_proj.linear
+
+
+def _subclassed(module):
+    """``module`` on a class of its own, so a test can patch that class's ``forward`` alone."""
+    module.__class__ = type("Repatchable", (type(module),), {})
+
+
+def _patch_class_forward(module):
+    upstream = type(module).forward
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        return upstream(self, *args, **kwargs)
+
+    type(module).forward = forward
+
+
+def _instance_forward(module):
+    module.forward = types.MethodType(type(module).forward, module)
+
+
+def _checkpointing_installed(model, function):
+    """``function`` as every checkpointed module's checkpoint function, as transformers' enable installs one."""
+    for module in model.modules():
+        if "_gradient_checkpointing_func" in module.__dict__:
+            module._gradient_checkpointing_func = function
+
+
+def _reenable_as_trl_does(model):
+    """``trl.models.utils.disable_gradient_checkpointing`` around a reference forward: off, then on again."""
+    model.gradient_checkpointing_disable()
+    model.gradient_checkpointing_enable({"use_reentrant": True})
+
+
+def _other_checkpoint(function, *args, **kwargs):
+    return checkpoint(function, *args, **kwargs)
+
+
+def _offloading(device_type: str):
+    """The shape of transformers' ``offload=True`` checkpoint function: a closure built anew at each enable, its cell
+    the device type (here a stand-in that offloads nothing, as the CPU host has no device to offload from)."""
+
+    def checkpoint_func(function, *args, **kwargs):
+        with contextlib.nullcontext(device_type):
+            return checkpoint(function, *args, **kwargs)
+
+    return checkpoint_func
+
+
+def _another_checkpoint_wrapper(model):
+    scoped = _layers(model)[0]._gradient_checkpointing_func
+
+    def delegating(function, *args, **kwargs):
+        return scoped(function, *args, **kwargs)
+
+    _checkpointing_installed(model, delegating)
+
+
+def _helper(value):
+    def helper(x, scale=2, *, shift=0):
+        return x * scale + shift + value
+
+    return helper
+
+
+def _another_helper(value):
+    def helper(x, scale=2, *, shift=0):
+        return x * scale - shift + value
+
+    return helper
+
+
+def _scale(x, y, by):
+    return x * y * by
+
+
+def _scale_again(x, y, by):
+    return x * y / by
+
+
+def _holder(model):
+    """A module of a layer holding the function attributes below; no forward reads them."""
+    return _layers(model)[2].mlp
+
+
+def _second_adapter(model):
+    """A second adapter, trained too, so a switch moves no grad flag."""
+    model.add_adapter("other", LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=LORA_TARGETS))
+    model.base_model.set_adapter("default")
+    for name, parameter in model.named_parameters():
+        if ".other." in name:
+            parameter.requires_grad_(True)
+
+
+# Each change after the graphs are captured: (before the first step, at the fourth). The per-forward checks keep a
+# survey of the layers' modules; every change must still reach it.
+CHANGES = {
+    "a submodule replaced": (
+        None,
+        lambda model: setattr(
+            _layers(model)[3], "post_mlp_convolution", copy.deepcopy(_layers(model)[3].post_mlp_convolution)
+        ),
+    ),
+    "a submodule swapped for a copy sharing its tensors": (
+        None,
+        lambda model: setattr(
+            _layers(model)[3], "post_mlp_convolution", copy.copy(_layers(model)[3].post_mlp_convolution)
+        ),
+    ),
+    "a submodule added": (None, lambda model: setattr(_layers(model)[3], "added", nn.Identity())),
+    "a class swapped": (
+        None,
+        lambda model: setattr(
+            _layers(model)[3].post_mlp_convolution,
+            "__class__",
+            type("Swapped", (type(_layers(model)[3].post_mlp_convolution),), {}),
+        ),
+    ),
+    "a parameter rebound": (
+        None,
+        lambda model: setattr(
+            _layers(model)[3].self_attn.sink_proj,
+            "weight",
+            nn.Parameter(_layers(model)[3].self_attn.sink_proj.weight.detach().clone(), requires_grad=False),
+        ),
+    ),
+    "a tensor attribute rebound": (
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(3)),
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(3)),
+    ),
+    "a tensor attribute added": (None, lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(3))),
+    "an attribute turned into a tensor": (
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", None),
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(3)),
+    ),
+    "a tensor reshaped at its address": (
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(4)),
+        lambda model: setattr(
+            _layers(model)[2].mlp.side_table, "data", _layers(model)[2].mlp.side_table.data.view(2, 2)
+        ),
+    ),
+    "a tensor of another dtype at its address": (
+        lambda model: setattr(_layers(model)[2].mlp, "side_table", torch.zeros(4)),
+        lambda model: setattr(
+            _layers(model)[2].mlp.side_table, "data", _layers(model)[2].mlp.side_table.data.view(torch.int32)
+        ),
+    ),
+    "a LoRA scaling value changed": (None, lambda model: _lora_layer(model).scaling.__setitem__("default", 3.0)),
+    "a module's scalar changed": (
+        None,
+        lambda model: setattr(_layers(model)[3].input_layernorm, "variance_epsilon", 1e-3),
+    ),
+    "a tensor in a list attribute swapped": (
+        lambda model: setattr(_layers(model)[2].mlp, "side_tables", [torch.zeros(3)]),
+        lambda model: _layers(model)[2].mlp.side_tables.__setitem__(0, torch.zeros(3)),
+    ),
+    "the class forward patched again": (
+        lambda model: _subclassed(_layers(model)[3].post_mlp_convolution),
+        lambda model: _patch_class_forward(_layers(model)[3].post_mlp_convolution),
+    ),
+    "a forward set on an instance": (None, lambda model: _instance_forward(_layers(model)[3].post_mlp_convolution)),
+    "an instance forward replaced": (
+        lambda model: _instance_forward(_layers(model)[3].post_mlp_convolution),
+        lambda model: _instance_forward(_layers(model)[3].post_mlp_convolution),
+    ),
+    "a submodule switched to eval": (None, lambda model: _layers(model)[3].post_mlp_convolution.eval()),
+    "another checkpoint wrapper": (None, _another_checkpoint_wrapper),
+    "a checkpoint keyword changed": (
+        None,
+        lambda model: _checkpointing_installed(
+            model,
+            scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True, preserve_rng_state=False)),
+        ),
+    ),
+    "the checkpoint partial wraps another function": (
+        None,
+        lambda model: _checkpointing_installed(
+            model, scoped_checkpoint_func(functools.partial(_other_checkpoint, use_reentrant=True))
+        ),
+    ),
+    "an offload-shaped checkpoint function for another device": (
+        lambda model: _checkpointing_installed(
+            model, scoped_checkpoint_func(functools.partial(_offloading("cpu"), use_reentrant=True))
+        ),
+        lambda model: _checkpointing_installed(
+            model, scoped_checkpoint_func(functools.partial(_offloading("meta"), use_reentrant=True))
+        ),
+    ),
+    "a function attribute's code changed": (
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+        lambda model: setattr(_holder(model), "helper", _another_helper(1)),
+    ),
+    "a function attribute's defaults changed": (
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+        lambda model: setattr(_holder(model).helper, "__defaults__", (3,)),
+    ),
+    "a function attribute's keyword defaults changed": (
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+        lambda model: setattr(_holder(model).helper, "__kwdefaults__", {"shift": 1}),
+    ),
+    "a function attribute's own scalar changed": (
+        lambda model: (setattr(_holder(model), "helper", _helper(1)), setattr(_holder(model).helper, "flag", 1)),
+        lambda model: setattr(_holder(model).helper, "flag", 2),
+    ),
+    "a function attribute's closure changed": (
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+        lambda model: setattr(_holder(model), "helper", _helper(2)),
+    ),
+    "a partial attribute's function changed": (
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=2)),
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale_again, 1, by=2)),
+    ),
+    "a partial attribute's argument changed": (
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=2)),
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 3, by=2)),
+    ),
+    "a partial attribute's keyword changed": (
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=2)),
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=5)),
+    ),
+    "every tensor moved, as .to() moves them": (None, lambda model: model._apply(lambda tensor: tensor.clone())),
+    "the active adapter switched": (_second_adapter, _switch_adapter),
+    "a grad flag flipped": (None, lambda model: _lora_parameter(model, "lora_A").requires_grad_(False)),
+}
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_change_after_capture_drops_the_graphs(monkeypatch, name):
+    """The change runs the next forward eager with every graph dropped, the one after captures again, in the bits
+    of a knob-off run with the same change. Red when the survey a forward compares with misses the change."""
+    prepare, change = CHANGES[name]
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        if prepare is not None:
+            prepare(model)
+        state = _state(model)
+        result = _train(model, 6, before_step=lambda step: change(model) if step == 3 else None)
+        return result, state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0, CALLS], _forwards(state)
+    assert state.recaptures == 1
+
+
+def _raise_dropout(model):
+    for module in model.modules():
+        if isinstance(module, nn.Dropout):
+            module.p = 0.1
+
+
+# What turns on after the graphs are captured, and the reason every later forward gives.
+TURNED_ON = {
+    "LoRA dropout": (_raise_dropout, "Dropout of p=0.1"),
+    "attention dropout": (
+        lambda model: setattr(_layers(model)[1].self_attn, "attention_dropout", 0.1),
+        "attention dropout",
+    ),
+    "bias balancing": (
+        lambda model: setattr(_layers(model)[2].mlp, BALANCING_BIASES_ATTR, torch.zeros(4)),
+        "balancing",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", TURNED_ON)
+def test_a_gate_turned_on_after_capture_runs_every_later_forward_eager(name):
+    """The gates are read at every forward: dropout raised from 0 (LoRA's, built with p=0.1 and set to 0 before the
+    first step), attention dropout or bias balancing turned on after the graphs are captured sends every later
+    forward to upstream's path. Red when a gate is read only when the modules are surveyed."""
+    turn_on, reason = TURNED_ON[name]
+    model = _model(dropout=0.1)
+    for module in model.modules():
+        if isinstance(module, nn.Dropout):
+            module.p = 0.0
+    state = _state(model)
+    _train(model, 3)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS]
+    turn_on(model)
+    _train(model, 3)
+    assert all(reason in (f["reason"] or "") and not f["replays"] for f in _forwards(state)[3:]), _forwards(state)
+    assert reason in (state.current["reason"] or "")
+
+
+# Each change that builds new objects of the same contents: (before the first step, at the fourth). None of them may
+# drop the graphs; the first is what DPO, KTO, GRPO and RLOO do around every reference forward.
+SAME_CONTENTS = {
+    "checkpointing re-enabled as TRL does": (None, _reenable_as_trl_does),
+    "an offload-shaped checkpoint function rebuilt": (
+        lambda model: _checkpointing_installed(
+            model, scoped_checkpoint_func(functools.partial(_offloading("cpu"), use_reentrant=True))
+        ),
+        lambda model: _checkpointing_installed(
+            model, scoped_checkpoint_func(functools.partial(_offloading("cpu"), use_reentrant=True))
+        ),
+    ),
+    "a function attribute rebuilt": (
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+        lambda model: setattr(_holder(model), "helper", _helper(1)),
+    ),
+    "a function attribute's __wrapped__ replaced": (
+        lambda model: (
+            setattr(_holder(model), "helper", _helper(1)),
+            setattr(_holder(model).helper, "__wrapped__", []),
+        ),
+        lambda model: setattr(_holder(model).helper, "__wrapped__", []),
+    ),
+    "a partial attribute rebuilt": (
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=2)),
+        lambda model: setattr(_holder(model), "scaled", functools.partial(_scale, 1, by=2)),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SAME_CONTENTS)
+def test_a_rebuild_of_the_same_contents_keeps_the_graphs(monkeypatch, name):
+    """Functions and partials compare by their contents: rebuilt with the same code, defaults, scalars, cells and
+    arguments, at every step, the graphs keep replaying with no new survey. Red when one compares by identity, the
+    regression that dropped the graphs at every other step under a trainer that re-enables checkpointing."""
+    prepare, change = SAME_CONTENTS[name]
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        if prepare is not None:
+            prepare(model)
+        state = _state(model)
+        result = _train(model, 7, before_step=lambda step: change(model) if step >= 2 else None)
+        return result, state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, CALLS, CALLS, CALLS], _forwards(state)
+    assert state.recaptures == 0 and state.surveys <= 2
+
+
+def test_non_reentrant_checkpointing_opens_no_forward_in_the_knob_off_bits(monkeypatch):
+    """Under a non-reentrant checkpoint the first pass runs with grad on, so no forward is told a first pass: every
+    layer runs upstream's forward, in knob-off's bits (TRL re-enabling with no kwargs lands here)."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        model.gradient_checkpointing_enable({"use_reentrant": False})
+        state = _state(model)
+        return _train(model, 3), state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    assert _forwards(state) == [] and state.current is None
+
+
+def test_an_adapter_merged_after_capture_runs_every_later_forward_eager(reference):
+    """Merging writes the base weights in place and keeps every address, so the adapters' state is read live."""
+    model = _model()
+    state = _state(model)
+    _train(model, 3)
+    model.merge_adapter()
+    _train(model, 2)
+    assert all("merged or disabled adapter" in f["reason"] for f in _forwards(state)[3:])
+
+
+def test_a_steady_run_surveys_the_modules_once_they_settle():
+    """The modules are surveyed at the first forward and again at the second (the first eager forward adds the
+    layers' marks), then compared each forward without a new survey."""
+    model = _model()
+    state = _state(model)
+    _train(model, 3)
+    settled = state.surveys
+    _train(model, 4)
+    assert settled <= 2 and state.surveys == settled
+
+
+def test_a_packed_row_is_refused_before_the_module_walk(monkeypatch):
+    """A packed row, once the convolutions' kernel sizes are known, is refused on its positions alone."""
+    model = _model()
+    state = _state(model)
+    _train(model, 1)
+    monkeypatch.setattr(state, "_structure_reason", lambda layers: pytest.fail("the module walk ran"))
+    packed = torch.cat([torch.arange(4), torch.arange(7)])[None]
+    _train(model, 2, batch=lambda step: _batch(step, rows=1, position_ids=packed.clone()))
+    assert [f["reason"] for f in _forwards(state)[1:]] == ["a row holds more than one document"]
+
+
+def test_a_halo_knob_or_numeric_setting_changed_between_steps_captures_anew(monkeypatch, reference):
+    """Any ``HALO_`` variable and the numeric settings (here cuDNN's benchmark flag) are part of each call's key: a
+    change runs the next forward eager, the one after captures, in knob-off's bits."""
+    want = reference(8)
+    model = _model()
+    state = _state(model)
+
+    def change(step):
+        if step == 3:
+            monkeypatch.setenv("HALO_TEST_FIRST_PASS_KNOB", "1")
+        if step == 6:
+            monkeypatch.setattr(torch.backends.cudnn, "benchmark", not torch.backends.cudnn.benchmark)
+
+    _same_bits(_train(model, 8, before_step=change), want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0, CALLS, CALLS, 0]
+
+
+def test_a_hook_added_after_capture_sends_every_forward_eager():
+    """transformers installs its output-capturing hooks at the first request, after any capture: each forward reads the
+    hooks anew."""
+    model = _model()
+    state = _state(model)
+
+    def hook(step):
+        if step == 3:
+            _hook_a_submodule(model)
+
+    _train(model, 5, before_step=hook)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0]
+    assert "a hook on" in _forwards(state)[-1]["reason"]
+
+
+def test_a_forward_rebinding_a_tensor_attribute_is_never_captured(reference):
+    """A module that rebinds a tensor attribute in its forward has a Python effect a replay would skip: its call is
+    refused at its eager sight and the forward runs eager from there."""
+    want = reference(4)
+    model = _model()
+    module = model.base_model.model.model.layers[3].post_mlp_convolution
+    forward = type(module).forward
+
+    def rebinding(self, *args, **kwargs):
+        self.last_input = torch.zeros(1)
+        return forward(self, *args, **kwargs)
+
+    module.__class__ = type("Rebinding", (type(module),), {"forward": rebinding})
+    state = _state(model)
+    _same_bits(_train(model, 4), want)
+    assert state.planner.refused and all(r.startswith("its forward rebinds") for r in state.planner.refused.values())
+    assert all(f["replays"] < CALLS for f in _forwards(state))
+
+
+def test_a_capture_out_of_memory_turns_graphs_off_after_freeing_what_it_allocated(reference):
+    """Out of memory inside a capture: every later forward runs eager in knob-off's bits, and the release that follows
+    finds the failed capture's tensors gone (its traceback's frames cleared first)."""
+    want = reference(4)
+    model = _model()
+    backend = FakeGraphBackend(oom_captures={0})
+    state = _state(model, backend)
+    _same_bits(_train(model, 4), want)
+    assert state.disabled and "out of memory" in state.disabled
+    assert all(not f["replays"] for f in _forwards(state))
+    assert backend.live_at_release and backend.live_at_release[0] == 0
+
+
+def test_a_capture_that_does_not_end_cleanly_turns_graphs_off(reference):
+    """``capture_end`` raising (CUDA invalidated the capture, a host read inside it) stops every later capture and
+    replay in the process: the same read sits in the other calls of its layer class, and the stream's state after it
+    is not one the graphs are verified on. Every forward after it runs eager, in knob-off's bits."""
+    want = reference(4)
+    model = _model()
+    state = _state(model, FakeGraphBackend(invalidated_captures={3}))
+    _same_bits(_train(model, 4), want)
+    assert "did not end cleanly" in state.disabled
+    assert all(not f["replays"] for f in _forwards(state)[2:])
+
+
+def test_a_failed_capture_stays_held_by_its_pool(reference):
+    """A capture failing after its body ran: its graph stays held by the pool, which the allocator then never sees
+    emptied of graphs while its slots live, and the failed call stays eager in knob-off's bits."""
+    want = reference(4)
+    model = _model()
+    backend = FakeGraphBackend(failing_captures={1})
+    state = _state(model, backend)
+    _same_bits(_train(model, 4), want)
+    assert len(state.planner.refused) == 1 and len(state.pools) == 1
+    assert len(state.pools[0].held) == 2 and backend.uses[state.pools[0].handle] == 2
+
+
+def test_pools_evict_the_least_recently_run_and_the_budget_stops_new_captures(monkeypatch):
+    """Three structures over two pools: a third evicts the one run longest ago, and past the budget no new structure
+    captures while held graphs keep replaying. Neither rule reads a shape or a size."""
+    monkeypatch.setattr(fpg, "RECAPTURE_BUDGET", 2)
+    lengths = [11, 11, 11, 13, 13, 11, 17, 17, 17, 13, 13, 19, 19, 11]
+    model = _model()
+    state = _state(model)
+    _train(model, len(lengths), batch=lambda step: _batch(step, length=lengths[step]))
+    replays = [f["replays"] for f in _forwards(state)]
+    assert replays[:6] == [0, CALLS, CALLS, 0, CALLS, CALLS]
+    assert state.recaptures >= 2 and state.planner.frozen
+    assert replays[-2:] == [0, 0]
+
+
+def test_nothing_reads_free_memory_before_a_capture(monkeypatch, reference):
+    """Whether a structure captures never depends on a memory reading."""
+    source = pathlib.Path(fpg.__file__).read_text()
+    for word in ("mem_get_info", "memory_reserved", "memory_allocated", "max_memory", "free_memory"):
+        assert word not in source
+    want = reference(3)
+    for name in ("mem_get_info", "memory_reserved", "memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: pytest.fail("a memory reading"))
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 3), want)
+    assert _forwards(state)[1]["captures"] == CALLS
+
+
+def test_the_liveness_baseline_is_the_states_own_reference():
+    """After a step, each graph's outputs are referenced by the state alone: a later capture of the forward recorded
+    its input's address, never a tensor, so no baseline is ever out of reach."""
+    model = _model()
+    state = _state(model)
+    _train(model, 2)
+    for graph in state.planner.graphs.values():
+        for tensor, baseline in graph.watched:
+            assert baseline == 1 + fpg._count_overhead()
+            assert fpg._storage_count(tensor) == baseline
+        assert all(isinstance(address, int) for _, address in graph.pointers)
+
+
+def test_the_state_goes_with_its_model():
+    model = _model()
+    state = weakref.ref(_state(model))
+    _train(model, 2)
+    clone = copy.deepcopy(model)
+    assert fpg.find_first_pass_graphs(clone) is None and fpg.find_first_pass_graphs(model) is state()
+    del model, clone
+    gc.collect()
+    assert state() is None
+
+
+# --- block masks, on toy layers (the CPU's attention builds none) -----------------------------------------------------
+
+
+class _ToyLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = types.SimpleNamespace(config=types.SimpleNamespace(_attn_implementation="toy"))
+        self.gradient_checkpointing = True
+
+
+def _toy_mask(position_ids: torch.Tensor, window) -> torch.Tensor:
+    """A block-mask stand-in cached as ``_block_masks`` caches: built from the position values, its rebuild recorded
+    as the capture's kernel."""
+    cache = block_mask_cache(position_ids)
+    mask = cache.get(window)
+    if mask is None:
+
+        def build():
+            return position_ids.float() * (2.0 if window else 3.0)
+
+        mask = build()
+        if RECORDED_KERNELS:
+            RECORDED_KERNELS[-1].append(lambda: mask.copy_(build()))
+        cache[window] = mask
+    return mask
+
+
+def _toy_forward(layer, hidden, *, position_ids, window, variant=0):
+    return hidden * 1.5 + _toy_mask(position_ids, window).sum() + variant
+
+
+# A sliding mask built by call 0 and read by call 1, a full mask built by call 2 and read by call 3.
+TOY_WINDOWS = (2, 2, None, None)
+
+
+def _toy_state(backend=None):
+    layers = [_ToyLayer() for _ in TOY_WINDOWS]
+    head = nn.Module()
+    state = fpg.FirstPassGraphs(
+        layers,
+        head,
+        backend=backend or FakeGraphBackend(),
+        verified_device=lambda hidden: True,
+        head_on_kernel=lambda head: True,
+    )
+    return state, layers, head
+
+
+def _toy_forward_pass(state, layers, positions, hidden, variants=(0, 0, 0, 0)):
+    """One forward of the toy layers through the state, as the decoder layers' wrapper drives it."""
+    with torch.no_grad():
+        current = hidden.to(torch.bfloat16)
+        for index, (layer, window) in enumerate(zip(layers, TOY_WINDOWS, strict=True)):
+            kwargs = {"position_ids": positions, "window": window, "variant": variants[index]}
+            if index == 0:
+                state.begin_forward(layer, (current,), kwargs)
+            if state.current["reason"] is not None:
+                current = _toy_forward(layer, current, **kwargs)
+            else:
+                current = state.run(layer, _toy_forward, (current,), kwargs)
+    return current
+
+
+def _toy_reference(positions, hidden, variants=(0, 0, 0, 0)):
+    current = hidden.to(torch.bfloat16)
+    for index, window in enumerate(TOY_WINDOWS):
+        current = _toy_forward(
+            None, current.clone(), position_ids=positions.clone(), window=window, variant=variants[index]
+        )
+    return current
+
+
+def test_a_mask_reader_replays_behind_its_builder_and_lent_masks_are_this_forwards():
+    """Positions move every forward. When the builder of the full mask runs eager, its reader runs eager too, and an
+    eager reader finds no stale mask lent from an earlier forward."""
+    state, layers, _ = _toy_state()
+    actions = []
+    for step in range(1, 7):
+        positions = torch.arange(8)[None] + step
+        hidden = torch.randn(1, 8, generator=torch.Generator().manual_seed(step))
+        variants = (0, 0, 1, 0) if step == 4 else (0, 0, 0, 0)
+        got = _toy_forward_pass(state, layers, positions, hidden, variants)
+        assert torch.equal(got, _toy_reference(positions, hidden, variants)), step
+        # Held into the next forward, the last graph's output would keep its call eager there.
+        del got
+        actions.append(state.current["replays"])
+    assert actions[2] == 4 and actions[3] < 4
+    graphs = {key[0]: graph for key, graph in state.planner.graphs.items()}
+    assert (len(graphs[0].produces), len(graphs[2].produces)) == (1, 1)
+    assert graphs[3].depends == {next(k for k in state.planner.graphs if k[0] == 2)}
+
+
+def test_a_caller_holding_an_output_runs_that_call_eager():
+    """The last forward's output still held: the call whose graph wrote it runs eager, every other call replays, and
+    the held output keeps the values it had."""
+    state, layers, _ = _toy_state()
+    held = None
+    for step in range(1, 5):
+        positions = torch.arange(8)[None] + step
+        hidden = torch.randn(1, 8, generator=torch.Generator().manual_seed(step))
+        out = _toy_forward_pass(state, layers, positions, hidden)
+        if step == 3:
+            held, kept = out, out.clone()
+        del out
+    assert torch.equal(held, kept)
+    assert (state.current["replays"], state.current["eager_live"]) == (3, 1)
+
+
+def test_a_builder_takes_back_its_lent_masks_before_rebuilding_them():
+    """Position ids kept by the caller and fed again eager after later forwards replayed: the masks lent to them were
+    taken back, so the eager forward builds its own from their values. The control, nothing taken back, reads the mask
+    a later replay rebuilt."""
+    for withdraw in (True, False):
+        state, layers, _ = _toy_state()
+        if not withdraw:
+            state._withdraw_masks = lambda graph: None
+        kept = torch.arange(8)[None] + 1
+        for step in range(1, 5):
+            positions = kept if step == 3 else torch.arange(8)[None] + step
+            _toy_forward_pass(state, layers, positions, torch.zeros(1, 8))
+        assert state.current["replays"] == 4
+        eager = _toy_forward(None, torch.zeros(1, 8, dtype=torch.bfloat16), position_ids=kept, window=2)
+        want = _toy_forward(None, torch.zeros(1, 8, dtype=torch.bfloat16), position_ids=kept.clone(), window=2)
+        assert torch.equal(eager, want) is withdraw
+
+
+def test_a_block_mask_has_one_builder_and_a_failed_capture_drops_its_own():
+    cache = BlockMaskCache()
+    with block_mask_capture("first"):
+        cache["sliding"] = 1
+        cache["sliding"] = 2
+    with block_mask_capture("second"), pytest.raises(RuntimeError, match="built by capture 'first' already"):
+        cache["sliding"] = 3
+    with block_mask_capture("second"):
+        cache["full"] = 4
+        assert cache.get("sliding") == 2
+    assert cache.builders_read_by("second") == {"first"} and cache.built_by("second") == {"full"}
+    cache.drop_built_by("second")
+    assert dict(cache) == {"sliding": 2} and cache.builders_read_by("second") == set()
+    plain = BlockMaskCache()
+    plain["x"] = 1
+    assert plain.builders == {} and plain.get("x") == 1
+
+
+def _open_toy_forward(state, layers, positions) -> None:
+    state.begin_forward(layers[0], (torch.zeros(1, 8, dtype=torch.bfloat16),), {"position_ids": positions})
+
+
+def test_an_input_read_in_place_that_moved_runs_eager():
+    """The full mask's builder reads the previous graph's output in place: given another tensor there, it runs eager
+    in its own bits."""
+    state, layers, _ = _toy_state()
+    for step in range(1, 4):
+        _toy_forward_pass(state, layers, torch.arange(8)[None] + step, torch.zeros(1, 8))
+    graph = next(g for k, g in state.planner.graphs.items() if k[0] == 2)
+    assert graph.pointers and not graph.depends
+    positions = torch.arange(8)[None] + 9
+    _open_toy_forward(state, layers, positions)
+    state.planner.ordinal = 2
+    moved = torch.ones(1, 8, dtype=torch.bfloat16)
+    kwargs = {"position_ids": positions, "window": None, "variant": 0}
+    key = next(k for k in state.planner.graphs if k[0] == 2)
+    out = state.run(layers[2], _toy_forward, (moved,), kwargs)
+    assert torch.equal(out, _toy_forward(None, moved, position_ids=positions.clone(), window=None))
+    assert (state.current["eager"], state.current["replays"]) == (1, 0)
+    # Its producer moved for good, so the graph goes, from its pool's keys too, and counts as a recapture.
+    assert key not in state.planner.graphs and state.recaptures == 1
+    assert all(key not in pool.keys for pool in state.pools)
+
+
+def test_a_reader_whose_mask_builder_did_not_replay_runs_eager():
+    """The sliding mask's reader, its input in place, in a forward whose builder ran no graph: the mask in the pool is
+    the last forward's, so the reader runs eager and builds its own from this forward's positions."""
+    state, layers, _ = _toy_state()
+    for step in range(1, 4):
+        _toy_forward_pass(state, layers, torch.arange(8)[None] + step, torch.zeros(1, 8))
+    builder = next(g for k, g in state.planner.graphs.items() if k[0] == 0)
+    reader = next(g for k, g in state.planner.graphs.items() if k[0] == 1)
+    assert reader.depends == {next(k for k in state.planner.graphs if k[0] == 0)}
+    positions = torch.arange(8)[None] + 20
+    _open_toy_forward(state, layers, positions)
+    state.planner.ordinal = 1
+    hidden = builder.outputs.detach()
+    kwargs = {"position_ids": positions, "window": 2, "variant": 0}
+    out = state.run(layers[1], _toy_forward, (hidden,), kwargs)
+    assert torch.equal(out, _toy_forward(None, hidden.clone(), position_ids=positions.clone(), window=2))
+    assert (state.current["eager"], state.current["replays"]) == (1, 0)
+
+
+def test_the_knob_is_on_unless_set_off(monkeypatch):
+    monkeypatch.delenv(KNOB, raising=False)
+    assert fpg.uses_first_pass_graphs()
+    monkeypatch.setenv(KNOB, "0")
+    assert not fpg.uses_first_pass_graphs()
+
+
+def _toy_call(state, layer, forward, hidden, **kwargs):
+    """One forward of a single toy layer through the state."""
+    with torch.no_grad():
+        state.begin_forward(layer, (hidden,), kwargs)
+        return state.run(layer, forward, (hidden,), kwargs)
+
+
+def _biased(layer, hidden, *, position_ids, bias):
+    return hidden.float() * 1.5 + bias
+
+
+def test_an_input_object_fed_again_is_copied_again():
+    """The same tensor object, its values changed without a version bump (as a new tensor at a freed one's id and
+    address would be), is copied into its slot at each forward. Red when the slot's record of what it holds outlives
+    its forward."""
+    state, layers, _ = _toy_state()
+    fixed = torch.zeros(1, 8, dtype=torch.bfloat16)
+    bias = torch.ones(1, 8)
+    for step in range(1, 6):
+        fixed.data.copy_(torch.full((1, 8), float(step)))
+        out = _toy_call(state, layers[0], _biased, fixed, position_ids=torch.arange(8)[None] + step, bias=bias)
+        assert torch.equal(out, fixed.float() * 1.5 + bias), step
+        del out
+    assert state.current["replays"] == 1
+
+
+def test_an_input_of_another_dtype_is_another_structure():
+    """A tensor input's dtype is in the key: a slot of the old dtype would round the new input silently."""
+    state, layers, _ = _toy_state()
+    hidden = torch.ones(1, 8, dtype=torch.bfloat16)
+    for step in range(1, 6):
+        bias = torch.full((1, 8), 1 / 3, dtype=torch.float32 if step < 4 else torch.float64)
+        out = _toy_call(state, layers[0], _biased, hidden, position_ids=torch.arange(8)[None] + step, bias=bias)
+        want = hidden.float() * 1.5 + bias
+        assert out.dtype == want.dtype and torch.equal(out, want), step
+        del out
+    assert [f["replays"] for f in _forwards(state)] == [0, 1, 1, 0]
+
+
+def test_another_attention_implementation_is_another_structure():
+    state, layers, _ = _toy_state()
+    hidden = torch.ones(1, 8, dtype=torch.bfloat16)
+    for step in range(1, 6):
+        if step == 4:
+            layers[0].self_attn.config._attn_implementation = "another"
+        _toy_call(state, layers[0], _biased, hidden, position_ids=torch.arange(8)[None] + step, bias=torch.ones(1, 8))
+    assert [f["replays"] for f in _forwards(state)] == [0, 1, 1, 0]
+
+
+def test_keyword_inputs_in_another_order_are_another_structure():
+    """The inputs are rebuilt by position, so the keywords' order is in the key: two keywords of one description
+    swapped in order would otherwise read each other's values."""
+
+    def paired(layer, hidden, *, position_ids, first, second):
+        return hidden.float() + first * 2 + second
+
+    state, layers, _ = _toy_state()
+    hidden = torch.ones(1, 8, dtype=torch.bfloat16)
+    for step in range(1, 6):
+        first, second = torch.full((1, 8), float(step)), torch.full((1, 8), 10.0 * step)
+        positions = torch.arange(8)[None] + step
+        kwargs = {"position_ids": positions, "first": first, "second": second}
+        if step >= 4:
+            kwargs = {"position_ids": positions, "second": second, "first": first}
+        with torch.no_grad():
+            state.begin_forward(layers[0], (hidden,), kwargs)
+            out = state.run(layers[0], paired, (hidden,), kwargs)
+        assert torch.equal(out, hidden.float() + first * 2 + second), step
+        del out
+    assert [f["replays"] for f in _forwards(state)] == [0, 1, 1, 0] and state.current["captures"] == 1
+
+
+def test_an_output_lying_in_an_input_slot_is_refused():
+    def passthrough(layer, hidden, *, position_ids, window, variant=0):
+        return hidden.view_as(hidden)
+
+    state, layers, _ = _toy_state()
+    for step in range(1, 4):
+        positions = torch.arange(8)[None] + step
+        state.begin_forward(layers[0], (torch.zeros(1, 8, dtype=torch.bfloat16),), {"position_ids": positions})
+        hidden = torch.randn(1, 8).to(torch.bfloat16)
+        out = state.run(layers[0], passthrough, (hidden,), {"position_ids": positions, "window": 2})
+        assert torch.equal(out, hidden)
+    assert any("input slot" in reason for reason in state.planner.refused.values())
+
+
+# --- the pieces other modules expose for it ---------------------------------------------------------------------------
+
+
+def test_the_head_softcap_predicate_reads_the_knob_the_dtype_and_the_module(monkeypatch):
+    model = tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(torch.bfloat16)
+    monkeypatch.setattr(softcap, "uses_head_copy", lambda m: True)
+    assert softcap.is_head_softcap_on_kernel(model)
+    model.logit_softcap.register_forward_hook(lambda *a: None)
+    assert not softcap.is_head_softcap_on_kernel(model)
+    monkeypatch.setattr(softcap, "uses_head_copy", lambda m: False)
+    assert not softcap.is_head_softcap_on_kernel(tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(torch.bfloat16))
+    monkeypatch.setattr(softcap, "uses_head_copy", lambda m: True)
+    assert not softcap.is_head_softcap_on_kernel(tiny_family_model(TINY_MOE_FAMILIES[MINI]))
+
+
+def test_the_restart_check_and_the_carried_caches():
+    restarting = torch.tensor([[0, 1, 2, 0, 1], [3, 4, 5, 6, 7]])
+    assert has_restart(restarting) and not has_restart(torch.arange(10).view(2, 5) + 1)
+    packed = torch.cat([torch.arange(3), torch.arange(4)])[None]
+    taps = crossing_taps(packed, 4)
+    view = packed.clone()
+    carry_position_caches(packed, view)
+    assert crossing_taps(view, 4) is taps
+    carry_position_caches(torch.arange(5)[None], view)
+    assert crossing_taps(view, 4) is taps
+
+
+def test_the_warmup_sets_the_state_on_a_single_hopper_process_alone(monkeypatch, caplog):
+    model = tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(torch.bfloat16)
+    caplog.set_level("INFO", logger=fpg.__name__)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    fpg.warm_first_pass_graphs(model)
+    assert fpg.find_first_pass_graphs(model) is None and "no CUDA device" in caplog.text
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(fpg, "is_hopper_process", lambda: False)
+    fpg.warm_first_pass_graphs(model)
+    assert fpg.find_first_pass_graphs(model) is None and "other than Hopper" in caplog.text
+    monkeypatch.setattr(fpg, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(fpg, "get_global_world_size", lambda: 2)
+    fpg.warm_first_pass_graphs(model)
+    assert fpg.find_first_pass_graphs(model) is None and "more than one process" in caplog.text
+    monkeypatch.setattr(fpg, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(fpg, "CudaGraphBackend", FakeGraphBackend)
+    fpg.warm_first_pass_graphs(model)
+    assert isinstance(fpg.find_first_pass_graphs(model), fpg.FirstPassGraphs)
+    fpg.warm_first_pass_graphs(nn.Linear(2, 2))
+
+
+def test_the_recompute_scope_users_are_the_reviewed_ones():
+    """Every call site of the recompute scope and its slots under halo/: a new one is reviewed for whether it can run
+    in Mini's first pass, where a replay would skip what it stores."""
+    found = set()
+    for path in sorted((REPO / "halo").rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = (
+                    func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                )
+                receiver = (
+                    func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else None
+                )
+                if name == "active_recompute_scope" or (name == "slot" and receiver == "scope"):
+                    found.add((str(path.relative_to(REPO)), function.name, name))
+    assert found == REVIEWED_SCOPE_USERS, found ^ REVIEWED_SCOPE_USERS
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
