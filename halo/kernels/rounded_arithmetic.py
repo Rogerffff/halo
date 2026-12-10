@@ -69,3 +69,10 @@ def fp32_reciprocal(divisor: float) -> float:
     """``1 / divisor`` as torch's CUDA division by a Python scalar takes it, which multiplies by that factor: the
     divisor rounded to fp32, the reciprocal computed in fp32 on the host."""
     return (torch.tensor(1.0, dtype=torch.float32) / torch.tensor(divisor, dtype=torch.float32)).item()
+
+
+@functools.cache
+def fp32_scalar_and_reciprocal(value: float) -> tuple[float, float]:
+    """``value`` and ``1 / value`` as torch's CUDA kernels take a Python scalar: rounded to fp32, the reciprocal
+    computed in fp32 on the host."""
+    return torch.tensor(value, dtype=torch.float32).item(), fp32_reciprocal(value)

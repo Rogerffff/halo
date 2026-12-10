@@ -11,14 +11,13 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.launch_layout import aligned_contiguous
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.kernels.rounded_arithmetic import add_rn, fma_rn_ftz, fp32_reciprocal
 
 # One program's tile: tokens and channels, powers of two as ``tl.arange`` takes.
 _BLOCK_N = 32
 _BLOCK_C = 128
-# A launch specializes on the input's and output's addresses being 16-byte aligned; an input that is not is copied.
-_ALIGNMENT = 16
 # What the GPU test proves bit for bit against causal-conv1d's path; a caller runs that path on anything else.
 SUPPORTED_KERNEL_SIZES = (2, 3, 4)
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
@@ -150,13 +149,6 @@ def _causal_depthwise_conv_bwd_kernel(
     tl.store(dx_ptr + offsets, dx.to(dx_ptr.dtype.element_ty), mask=(t < n_tokens)[:, None] & channel_ok[None, :])
 
 
-def _launchable(t: torch.Tensor) -> torch.Tensor:
-    """``t`` contiguous at an aligned address, the layout the kernels specialize on: ``t`` itself where it is."""
-    if t.is_contiguous() and t.data_ptr() % _ALIGNMENT == 0:
-        return t
-    return t.clone(memory_format=torch.contiguous_format)
-
-
 def _mask_arguments(mask: torch.Tensor | None, batch: int, n_tokens: int, device: torch.device) -> tuple:
     """The mask a launch reads, its batch and token strides and whether there is one; without, an unread int64
     stand-in, so a call with no mask runs the binary of one with a mask."""
@@ -172,7 +164,7 @@ def _launch(kernel, source: torch.Tensor, weight: torch.Tensor, mask, inv_diviso
     out = torch.empty(source.shape, device=source.device, dtype=source.dtype)
     if out.numel() == 0:
         return out
-    source = _launchable(source)
+    source = aligned_contiguous(source)
     batch, n_tokens, channels = source.shape
     mask, stride_mb, stride_mn, has_mask = _mask_arguments(mask, batch, n_tokens, source.device)
     kernel[(triton.cdiv(n_tokens, _BLOCK_N), triton.cdiv(channels, _BLOCK_C), batch)](

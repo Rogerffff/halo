@@ -24,7 +24,7 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import softcapped_glu as kernels
-from halo.kernels.rounded_arithmetic import sigmoid_rn, tanh_keeping_subnormals
+from halo.kernels.rounded_arithmetic import fp32_scalar_and_reciprocal, sigmoid_rn, tanh_keeping_subnormals
 from halo.kernels.softcapped_glu import (
     _softcapped_glu_tanh_grad,
     _softcapped_glu_terms,
@@ -213,7 +213,7 @@ def test_premise_a_libdevice_files(metrics: dict) -> None:
 def _kernel_terms(gate, up, caps, **options) -> dict[str, torch.Tensor]:
     n = gate.numel()
     terms = torch.empty(len(_TERMS), n, device=gate.device, dtype=torch.float32)
-    scalars = (*kernels._fp32_scalars(caps[0]), *kernels._fp32_scalars(caps[1]))
+    scalars = (*fp32_scalar_and_reciprocal(caps[0]), *fp32_scalar_and_reciprocal(caps[1]))
     _terms_probe[_probe_grid(n)](gate, up, terms, n, *scalars, BLOCK=_PROBE_BLOCK, **options)
     return dict(zip(_TERMS, terms.unbind(0), strict=True))
 
@@ -320,7 +320,7 @@ def test_premise_d_scalar_division_is_a_reciprocal_multiply(metrics: dict) -> No
     x = torch.cat([bf16_patterns(DEVICE).float(), gaussian * torch.logspace(-30, 30, 1 << 24, device=DEVICE)])
     failures = []
     for cap in sorted({cap for caps in CAPS for cap in caps}):
-        divided, multiplied = x / cap, x * kernels._fp32_scalars(cap)[1]
+        divided, multiplied = x / cap, x * fp32_scalar_and_reciprocal(cap)[1]
         true = x / torch.full_like(x, cap)
         counts = {
             "off_reciprocal_multiply": int((~bits_equal(divided, multiplied)).sum().item()),

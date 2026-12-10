@@ -26,6 +26,7 @@ from halo.models.families.inkling2_head_norm import (
     build_value_norm_marking_forward,
     warm_head_norms,
 )
+from halo.models.families.inkling2_logit_softcap import HEAD_FORWARDS, warm_logit_softcaps
 from halo.models.families.inkling2_message_gate import (
     fused_message_gate_forward,
     is_message_gate_fusable,
@@ -55,6 +56,10 @@ UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.
 UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
 UPSTREAM_LOOP_GATED_OUTPUT_PROJECTION_FORWARD = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection.forward
 UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopShortConvolution.forward
+UPSTREAM_LOOP_HEAD_FORWARDS = {
+    f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
+    for name, _, _ in HEAD_FORWARDS
+}
 UPSTREAM_HEAD_NORM_FORWARDS = {
     f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
     for name, _, _ in HEAD_NORM_FORWARDS
@@ -251,7 +256,7 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
     verify_upstream_parameters(
         cls("GatedOutputProjection").forward, ("self", "attn_output", "hidden_states"), "build_output_gate_forward"
     )
-    for name, parameters, build in HEAD_NORM_FORWARDS:
+    for name, parameters, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS:
         verify_upstream_parameters(cls(name).forward, parameters, build.__name__)
     return {
         "BlockAttentionResidual": _block_attention_residual_kernel_forward,
@@ -262,7 +267,7 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
         ),
         "SoftcappedSwiGLU": build_softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward),
         "GatedOutputProjection": build_output_gate_forward(cls("GatedOutputProjection").forward),
-        **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS},
+        **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS},
         **{name: build_value_norm_marking_forward(baseline[name]) for name in _DECODER_LAYERS + _LOOP_DECODER_LAYERS},
     }
 
@@ -286,6 +291,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_short_convolutions)
     register_kernel_warmup(warm_head_norms)
     register_kernel_warmup(warm_output_gates)
+    register_kernel_warmup(warm_logit_softcaps)
     if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
         _patch_module(
             inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)

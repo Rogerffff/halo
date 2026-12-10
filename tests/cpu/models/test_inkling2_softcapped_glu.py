@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import fused_glu
 from halo.kernels import softcapped_glu as kernels
+from halo.kernels.rounded_arithmetic import fp32_scalar_and_reciprocal
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_softcapped_glu as family
 from halo.models.families.inkling2 import UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD, apply_inkling2_patches
@@ -441,10 +442,10 @@ def test_the_kernel_refuses_operands_that_differ():
 
 def test_the_kernel_takes_its_bounds_rounded_as_torch_cuda_does():
     """A division by a Python scalar on CUDA multiplies by ``1.0f / (float)cap``, computed on the host."""
-    assert kernels._fp32_scalars(25.0) == (25.0, 0.03999999910593033)
-    assert kernels._fp32_scalars(4) == (4.0, 0.25)
-    assert kernels._fp32_scalars(1e39) == (float("inf"), 0.0)
-    assert kernels._fp32_scalars(0.0)[1] == float("inf")
+    assert fp32_scalar_and_reciprocal(25.0) == (25.0, 0.03999999910593033)
+    assert fp32_scalar_and_reciprocal(4) == (4.0, 0.25)
+    assert fp32_scalar_and_reciprocal(1e39) == (float("inf"), 0.0)
+    assert fp32_scalar_and_reciprocal(0.0)[1] == float("inf")
 
 
 @pytest.mark.parametrize(("rows", "width", "scale"), [(7, 5, 3.0), (3, 4, 30.0), (16, 3, 0.3)])

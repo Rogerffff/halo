@@ -5,8 +5,6 @@ flushes subnormals and fuses multiply-adds), so outputs and gradients match that
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -17,7 +15,7 @@ from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.kernels.rounded_arithmetic import (
     add_rn,
     fma_rn,
-    fp32_reciprocal,
+    fp32_scalar_and_reciprocal,
     sigmoid_rn,
     sub_rn,
     tanh_keeping_subnormals,
@@ -137,13 +135,6 @@ def _softcapped_glu_bwd_kernel(
         tl.store(dup_ptr + offsets, dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
-@functools.cache
-def _fp32_scalars(cap: float) -> tuple[float, float]:
-    """``cap`` and ``1 / cap`` as torch's CUDA kernels take a Python scalar: rounded to fp32, the reciprocal computed
-    in fp32 on the host."""
-    return torch.tensor(cap, dtype=torch.float32).item(), fp32_reciprocal(cap)
-
-
 def _grid(n_rows: int, width: int) -> tuple[int, int]:
     return triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M)
 
@@ -162,8 +153,8 @@ def _forward(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: floa
         width,
         gate_rows.stride(0),
         up_rows.stride(0),
-        *_fp32_scalars(gate_cap),
-        *_fp32_scalars(up_cap),
+        *fp32_scalar_and_reciprocal(gate_cap),
+        *fp32_scalar_and_reciprocal(up_cap),
         BLOCK_M=_BLOCK_M,
         ROWS=_ROWS,
     )
@@ -190,8 +181,8 @@ def _backward(
         gate_rows.stride(0),
         up_rows.stride(0),
         dout_rows.stride(0),
-        *_fp32_scalars(gate_cap),
-        *_fp32_scalars(up_cap),
+        *fp32_scalar_and_reciprocal(gate_cap),
+        *fp32_scalar_and_reciprocal(up_cap),
         TANH_GRAD_FMA=TANH_GRAD_FMA,
         BLOCK_M=_BLOCK_M,
         ROWS=_ROWS,
