@@ -4,6 +4,8 @@ kernel path's forward and what it saves, its gradients against plain autograd bi
 forms in their place, Inkling-2-Small's residual left on the matmul form, and the warm-up's registration and the
 variants it warms. The kernels themselves run in ``tests/gpu/kernels/test_block_attention_residual_kernels.py``."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -34,9 +36,15 @@ from tests.common.fake_cuda import CudaLike
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.rank_log import logged_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
-from tests.cpu.models.block_attention_residual_reference import TORCH_LAUNCH_FORMS, eager_attention_residual
+from tests.cpu.models.block_attention_residual_reference import (
+    TORCH_LAUNCH_FORMS,
+    eager_attention_residual,
+    expected_backwards,
+)
+from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
+SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 HIDDEN = 64
 CUDA = torch.device("cuda", 0)
 LOOP_LAYERS = (2, 6)
@@ -580,6 +588,130 @@ def test_a_trained_query_takes_its_gradient_before_the_norm_backward(module):
 
 
 @pytest.fixture
+def norms(monkeypatch) -> list[nn.Module]:
+    """The module of each normalization the kernel path computes."""
+    computed = []
+    normalize = family._normalized_sources
+
+    def counted(module, blocks, partial):
+        computed.append(module)
+        return normalize(module, blocks, partial)
+
+    monkeypatch.setattr(family, "_normalized_sources", counted)
+    return computed
+
+
+def _message_pass(module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor) -> torch.Tensor:
+    """Every looped layer's messages of one later pass, read off one block stack and partial block in upstream's
+    order, stacked."""
+    reads = [_message_attention_residual_forward(module, blocks, partial, layer) for layer in range(len(module.query))]
+    return torch.stack(reads)
+
+
+@pytest.mark.parametrize("shared", ["1", "0"], ids=["shared", "per read"])
+@pytest.mark.parametrize(
+    "dtypes",
+    [(torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32)],
+    ids=["bf16", "bf16 blocks, fp32 partial", "fp32"],
+)
+def test_a_passs_message_reads_normalize_once_and_keep_autograds_bits(
+    torch_launches, norms, monkeypatch, dtypes, shared
+):
+    """D1. A later pass's message reads, every looped layer's off one block stack and partial block in upstream's
+    order, normalize once with sharing on (once per read off), every read's backward reading that one stack and norm,
+    one backward per read, and the module holds nothing once the last looped layer has read; outputs and input
+    gradients are plain autograd's bit for bit either way. Red when the reads stop sharing (count, saved bytes), when
+    the held norm outlives the pass, or when a shared read moves a bit."""
+    monkeypatch.setenv(SHARED_KNOB, shared)
+    module = _message_residual()
+    stack, partial, _ = _call(3, 1, cuda=False)
+    stack, partial = stack.to(dtypes[0]), partial.to(dtypes[1])
+
+    def scored(fused: bool):
+        leaves = [t.detach().clone().requires_grad_() for t in (stack, partial)]
+        saved = []
+        with (
+            mock.patch.object(inkling2, "is_attention_residual_fusable", return_value=fused),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t),
+        ):
+            outputs = _message_pass(module, leaves[0][..., 1:, :], leaves[1])
+        (outputs * torch.linspace(-1.0, 1.0, HIDDEN)).sum().backward()
+        return (outputs.detach(), leaves[0].grad, leaves[1].grad), saved, leaves
+
+    plain, _, _ = scored(False)
+    fused, saved, leaves = scored(True)
+    reads = module.query.shape[0]
+    assert len(norms) == (1 if shared == "1" else reads), f"{len(norms)} normalizations over {reads} reads"
+    assert len(torch_launches.backwards) == reads
+    assert getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR, None) is None, "the shared norm outlived its pass"
+    for name, got, want in zip(("messages", "blocks' gradient", "partial's gradient"), fused, plain, strict=True):
+        assert got.dtype == want.dtype and torch.equal(got, want), f"sharing moved the {name}"
+    lead = stack.shape[:-2]
+    stack_bytes = 2 * lead.numel() * 2 * HIDDEN * 4  # the fp32 sources and their norm, two rows a token
+    weights_bytes = lead.numel() * 2 * 4 * 4
+    expected = (1 if shared == "1" else reads) * stack_bytes + reads * weights_bytes
+    assert _saved_bytes(saved, *leaves, module.query) == expected
+
+
+def test_a_read_off_other_tensors_or_changed_values_normalizes_again(norms):
+    """D2. A held norm serves only reads of the tensors it came from at the versions it saw: a read off another partial
+    block, one after the stack changed in place and one after the partial block did normalize again and return the
+    matmul form's values on what they read. Red when the identity check or either input's version check is dropped,
+    which hands such a read the stale norm's messages."""
+    module = _message_residual()
+    stack, partial, _ = _call(3, 1, cuda=False)
+    blocks, other = stack[..., 1:, :], partial.clone()
+    family.attend_with_kernel_backward(module, blocks, partial, 0)
+    family.attend_with_kernel_backward(module, blocks, partial, 1)
+    assert len(norms) == 1
+    family.attend_with_kernel_backward(module, blocks, other, 2)
+    assert len(norms) == 2
+    stack.mul_(2.0)
+    got = family.attend_with_kernel_backward(module, blocks, other, 2)
+    assert len(norms) == 3
+    assert torch.equal(got, family.attention_residual_matmul_form(module, blocks, other, 2))
+    other.mul_(2.0)
+    got = family.attend_with_kernel_backward(module, blocks, other, 2)
+    assert len(norms) == 4
+    assert torch.equal(got, family.attention_residual_matmul_form(module, blocks, other, 2))
+
+
+def test_a_pass_cut_short_holds_its_norm_no_longer_than_its_inputs():
+    """Between reads the module holds the shared norm by weak references to the inputs it came from, and either input's
+    death empties it: a pass cut short after its first read, its inputs and output then dropped, leaves neither the
+    partial block (and its graph) nor the stack and norm alive through the module. Red when the module holds the
+    inputs themselves or keeps the norm past them."""
+    module = _message_residual()
+    stack, partial, _ = _call(3, 1, cuda=False)
+    blocks, hidden = stack[..., 1:, :], partial.requires_grad_() * 2
+    output = family.attend_with_kernel_backward(module, blocks, hidden, 0)
+    held = getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR)
+    reachable = {"partial block": weakref.ref(hidden), "stack": weakref.ref(held.sources[0].stacked)}
+    del blocks, hidden, output, held
+    gc.collect()
+    alive = [name for name, ref in reachable.items() if ref() is not None]
+    assert not alive, f"the module keeps the {alive} of a pass cut short alive"
+    assert getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR).sources == []
+
+
+def test_a_replaced_norm_is_freed_without_a_collection():
+    """A read off other tensors replaces the held norm, and the old stack and norm go at once, with the cyclic garbage
+    collector off: nothing in the held entry refers back to it. Red when the entry sits in a reference cycle, which
+    would keep the old norm until a collection."""
+    module = _message_residual()
+    stack, partial, _ = _call(3, 1, cuda=False)
+    blocks = stack[..., 1:, :]
+    family.attend_with_kernel_backward(module, blocks, partial, 0)
+    old = weakref.ref(getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR).sources[0].normed)
+    gc.disable()
+    try:
+        family.attend_with_kernel_backward(module, blocks, partial.clone(), 0)
+        assert old() is None, "the replaced norm outlived its entry"
+    finally:
+        gc.enable()
+
+
+@pytest.fixture
 def registry(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
 
@@ -773,6 +905,45 @@ def test_by_default_minis_residuals_take_the_kernel_path(monkeypatch):
     assert not differ, f"{len(differ)} gradients differ from the knob-on step with the knob unset, first {differ[:3]}"
     off_logits, _, off_entries = runs["0"]
     assert off_entries == 0 and not torch.equal(off_logits, on_logits), f"control: {off_entries} calls at knob 0"
+
+
+@pytest.mark.parametrize("reentrant", [False, True], ids=["no checkpointing", "reentrant checkpointing"])
+@pytest.mark.parametrize("hopper", [False, True], ids=["other GPU", "Hopper"])
+def test_a_minis_step_on_the_kernel_path_is_the_knob_off_step(monkeypatch, torch_launches, norms, hopper, reentrant):
+    """End to end on the tiny Inkling-2-Mini with its queries frozen, every residual call admitted and the kernels'
+    torch forms in their place, with and without reentrant checkpointing: each later pass normalizes its message
+    sources once, as upstream's loop hands a pass's reads one block stack and partial block, and the logits and every
+    gradient are the knob-off step's bit for bit, as they are with the reads normalizing apart. Red when upstream's
+    loop stops handing a pass's reads the same tensors (they stop sharing) or when the kernel path moves a bit in a
+    whole step: its no-grad pass, recompute or backward."""
+    monkeypatch.setattr(family, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
+    apply_inkling2_patches()
+    model = _tiny("inkling2_loop_text")
+    excite_fused_paths(model)
+    for name, param in model.named_parameters():
+        param.requires_grad_(not name.endswith(".query"))
+    if reentrant:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        model.train()
+    input_ids = torch.randint(0, model.config.vocab_size, (3, 11), generator=torch.Generator().manual_seed(3))
+    runs = {}
+    for knob, shared in (("0", "1"), ("1", "1"), ("1", "0")):
+        monkeypatch.setenv(KNOB, knob)
+        monkeypatch.setenv(SHARED_KNOB, shared)
+        norms.clear()
+        logits, grads = _mini_step(model, input_ids)
+        message_norms = sum(isinstance(module, Inkling2LoopMessageAttentionResidual) for module in norms)
+        runs[knob, shared] = logits, grads, message_norms
+    later_passes = model.config.loop_num_passes - 1
+    looped = model.config.loop_layer_index_end - model.config.loop_layer_index_start
+    assert [run[2] for run in runs.values()] == [0, later_passes, later_passes * looped]
+    assert len(torch_launches.backwards) == 2 * expected_backwards(model.config)
+    logits, grads, _ = runs["0", "1"]
+    for key, (got_logits, got_grads, _) in list(runs.items())[1:]:
+        assert torch.equal(got_logits, logits), f"{key}: the logits moved off the knob-off step"
+        differ = [name for name, grad in grads.items() if not torch.equal(got_grads[name], grad)]
+        assert not differ, f"{key}: {len(differ)} gradients moved off the knob-off step, first {differ[:3]}"
 
 
 @pytest.mark.parametrize("name", ["another family", "inkling2_text"])

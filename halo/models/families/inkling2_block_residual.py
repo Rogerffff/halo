@@ -2,12 +2,13 @@
 Mini's alone, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same forward saving what autograd saves, with a
 backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
 autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd), the
-backward, and the load-time warm-up of the kernel variants Mini's residuals can meet."""
+backward, the norm a later pass's message reads share, and the load-time warm-up of the kernel variants."""
 
 from __future__ import annotations
 
 import math
 import time
+import weakref
 from typing import NamedTuple
 
 import torch
@@ -40,6 +41,8 @@ _RESIDUAL_CLASSES = (
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 # The pointer alignment cuBLAS can choose a kernel by: torch passes cublasLt an operand's alignment up to 256 bytes.
 _GEMM_OPERAND_ALIGNMENT = 256
+# The message read's attribute holding the normalized sources its reads of one pass share.
+_SHARED_MESSAGE_SOURCES_ATTR = "shared_message_sources"
 _warned_fallbacks: set[str] = set()
 
 
@@ -51,9 +54,24 @@ class _NormalizedSources(NamedTuple):
     normed: torch.Tensor
 
 
+class _SharedMessageSources(NamedTuple):
+    """The normalized sources of one pass's message reads, held in a one-item list that either input's death empties,
+    with weak references to the block stack and partial block they came from and those inputs' versions then."""
+
+    blocks: weakref.ref
+    partial: weakref.ref
+    versions: tuple[int, int]
+    sources: list[_NormalizedSources]
+
+
 def uses_attention_residual_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
+
+
+def uses_shared_message_norm() -> bool:
+    """Whether a pass's message reads on the kernel path normalize their sources once. Read per call."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -165,13 +183,46 @@ def _normalized_sources(module: nn.Module, blocks: torch.Tensor, partial: torch.
     return _NormalizedSources(stacked, module.norm(stacked))
 
 
+def _message_read_sources(
+    module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int
+) -> _NormalizedSources:
+    """The message read's normalized sources. A later pass reads every looped layer's messages off one block stack and
+    partial block, so with ``uses_shared_message_norm`` its reads share one normalization: a read of the tensors the
+    held one came from, at the versions it saw, reuses it, any other read computes and holds its own, and the last
+    looped layer's read drops it. Each read still saves them and runs its own backward, so autograd sums the reads'
+    gradients as it sums twelve normalizations' (the norm's ops are deterministic, so each would give these bits)."""
+    # Inference tensors keep no version, and sources computed in inference mode could not be saved for a later read.
+    inference = torch.is_inference_mode_enabled() or blocks.is_inference() or partial.is_inference()
+    if inference or not uses_shared_message_norm():
+        return _normalized_sources(module, blocks, partial)
+    versions = (blocks._version, partial._version)
+    shared = getattr(module, _SHARED_MESSAGE_SOURCES_ATTR, None)
+    held = shared is not None and shared.blocks() is blocks and shared.partial() is partial
+    if not held or shared.versions != versions:
+        box = [_normalized_sources(module, blocks, partial)]
+
+        # A pass cut short leaves the sources no longer than its inputs live. The callback touches this entry's list
+        # alone, never the module, and a held entry's inputs are alive, so no read finds its list emptied.
+        def drop(_: weakref.ref) -> None:
+            box.clear()
+
+        shared = _SharedMessageSources(weakref.ref(blocks, drop), weakref.ref(partial, drop), versions, box)
+    # Held for this pass alone: past it the reads' saves keep what their backward needs.
+    last = loop_layer_idx == module.query.shape[0] - 1
+    setattr(module, _SHARED_MESSAGE_SOURCES_ATTR, None if last else shared)
+    return shared.sources[0]
+
+
 def _kernel_path_forward(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None
 ) -> tuple[_NormalizedSources, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(sources, queries, weights, attended)``: ``attention_residual_matmul_form``'s values op for op, with the
     normalized sources, the ``[q, H]`` queries' view of the parameter and the softmax weights its backward reads. Run
     with no graph recorded: the query is frozen, so the order the ops record in is moot."""
-    sources = _normalized_sources(module, blocks, partial)
+    if loop_layer_idx is None:
+        sources = _normalized_sources(module, blocks, partial)
+    else:
+        sources = _message_read_sources(module, blocks, partial, loop_layer_idx)
     queries = attention_residual_queries(module, loop_layer_idx)
     weights, attended = _attend(sources.normed, queries)
     return sources, queries, weights, attended
@@ -363,8 +414,10 @@ def warm_attention_residuals(model: nn.Module) -> None:
     for variant in sorted(variants, key=str):
         warm_block_attention_residual_kernels(device, *variant)
     outer = "in the kernels over two sources or more" if any(variant[1] for variant in variants) else "by cuBLAS"
+    shared = uses_shared_message_norm()
+    reads = "a pass's message reads normalizing once" if shared else "each message read normalizing"
     _log_status(
         f"run their backward's elementwise steps on Halo's kernels where a call allows (a frozen query, CUDA inputs "
-        f"outside autocast), a lone query's outer products formed {outer}; {len(variants)} warm-up calls took "
-        f"{time.perf_counter() - start:.1f} s"
+        f"outside autocast), {reads}, a lone query's outer products formed {outer}; {len(variants)} warm-up calls "
+        f"took {time.perf_counter() - start:.1f} s"
     )

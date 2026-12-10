@@ -3,10 +3,11 @@
 residual, 8,192 tokens, one and three queries: the matmul forward matches upstream's residual and peaks no higher, and
 with the query frozen Small's residual keeps it and plain autograd. At Inkling-2-Mini's width (2304), with the query
 frozen, the kernel path gives plain autograd's outputs and gradients bit for bit, on every call Mini makes and over its
-final residual's four finished blocks in no more memory, a lone query's outer products in the kernels on Hopper. Then
-tiny Inkling-2-Mini end to end, bit for bit against the knob-off step: the LoRA row's trainable set on the kernels, a
-trained query on plain autograd, decoding, row shapes, the three checkpointing settings and FSDP2, each with a planted
-fault; and tiny Inkling-2-Small, whose residuals never reach the kernel path."""
+final residual's four finished blocks in no more memory, a lone query's outer products in the kernels on Hopper, and a
+later pass's message reads sharing one norm. Then tiny Inkling-2-Mini end to end, bit for bit against the knob-off
+step: the LoRA row's trainable set on the kernels, a trained query on plain autograd, decoding, row shapes, the three
+checkpointing settings and FSDP2, each with a planted fault; and tiny Inkling-2-Small, whose residuals never reach the
+kernel path."""
 
 import contextlib
 import copy
@@ -44,6 +45,7 @@ from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.cpu.models.block_attention_residual_reference import expected_backwards
 from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 DEV = "cuda"
@@ -54,6 +56,7 @@ MINI_HIDDEN, MINI_BLOCKS = 2304, 4
 # takes the previous pass's blocks.
 MINI_LOOP_SPAN, MINI_LOOP_LAYER = (6, 18), 2
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
+SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 LORA_ROW = REPO_ROOT / "examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"
 _LORA_RANK = 4
 # Two tokens at least, the first target being the second token; decoding runs the one-token rows.
@@ -327,6 +330,88 @@ def check_minis_calls_keep_autograds_bits_on_the_kernels() -> None:
     assert not _same_bits(planted[1], plain[1]), "control: a zero query in the backward left the gradients equal"
 
 
+def check_a_passs_message_reads_share_one_norm() -> None:
+    """D. A later pass's twelve message reads at Mini's width on 1,024 tokens, every looped layer's off one bf16 block
+    stack and bf16 partial block in upstream's order: shared, they normalize once and save, and leave allocated after
+    the forward, eleven stacks and norms fewer than when each read normalizes its own; outputs and input gradients are
+    the knob-off pass's bit for bit either way, with one kernel backward per read. Red when the reads stop sharing
+    (count, saved bytes, allocated bytes) or a shared read moves a bit."""
+    start, end = MINI_LOOP_SPAN
+    config = SimpleNamespace(
+        hidden_size=MINI_HIDDEN, loop_layer_index_start=start, loop_layer_index_end=end, _attn_implementation="eager"
+    )
+    generator = torch.Generator(device=DEV).manual_seed(12)
+    module = Inkling2LoopMessageAttentionResidual(config).to(DEV)
+    torch.nn.init.normal_(module.query, generator=generator)
+    module.to(torch.bfloat16).requires_grad_(False)
+    stack = torch.randn(1, MINI_CALL_TOKENS, 3, MINI_HIDDEN, device=DEV, generator=generator, dtype=torch.bfloat16)
+    partial = torch.randn(1, MINI_CALL_TOKENS, MINI_HIDDEN, device=DEV, generator=generator, dtype=torch.bfloat16)
+    probe = torch.randn(end - start, 1, MINI_CALL_TOKENS, 4, MINI_HIDDEN, device=DEV, generator=generator)
+    normalize = inkling2_block_residual._normalized_sources
+    runs = {}
+    for label, mode, shared in (("knob off", "0", "1"), ("shared", "1", "1"), ("per read", "1", "0")):
+        leaves = [t.detach().clone().requires_grad_() for t in (stack, partial)]
+        # One slice for the pass, as upstream's loop takes the previous pass's blocks once.
+        blocks = leaves[0][..., 2:, :]
+        norms = []
+
+        def counted(*args):
+            norms.append(args[0])
+            return normalize(*args)
+
+        saved = []
+        with (
+            knob(mode),
+            mock.patch.dict(os.environ, {SHARED_KNOB: shared}),
+            mock.patch.object(inkling2_block_residual, "_normalized_sources", counted),
+            kernel_backwards() as record,
+        ):
+            torch.cuda.synchronize()
+            base = torch.cuda.memory_allocated()
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
+                outputs = torch.stack(
+                    [
+                        _message_attention_residual_forward(module, blocks, leaves[1], layer)
+                        for layer in range(end - start)
+                    ]
+                )
+            held = torch.cuda.memory_allocated() - base
+            (outputs * probe).sum().backward()
+        storages = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in saved}
+        skipped = {t.untyped_storage().data_ptr() for t in (*leaves, module.query)}
+        saved_bytes = sum(nbytes for pointer, nbytes in storages.items() if pointer not in skipped)
+        runs[label] = SimpleNamespace(
+            values=(outputs.detach(), leaves[0].grad, leaves[1].grad),
+            norms=len(norms),
+            backwards=len(record.queries),
+            saved=saved_bytes,
+            held=held,
+        )
+    stack_bytes = 2 * MINI_CALL_TOKENS * 2 * MINI_HIDDEN * 4  # the fp32 sources and their norm, two rows a token
+    reads = end - start
+    weights_bytes = MINI_CALL_TOKENS * 2 * 4 * 4
+    expected = {"shared": stack_bytes + reads * weights_bytes, "per read": reads * (stack_bytes + weights_bytes)}
+    log(
+        f"  a pass's message reads save {runs['shared'].saved / 2**20:.1f} MiB shared, "
+        f"{runs['per read'].saved / 2**20:.1f} MiB per read; allocated after the forward "
+        f"{runs['shared'].held / 2**20:.1f}, {runs['per read'].held / 2**20:.1f} and "
+        f"{runs['knob off'].held / 2**20:.1f} MiB under plain autograd"
+    )
+    assert [runs[label].norms for label in ("shared", "per read")] == [1, reads], "normalizations, shared and per read"
+    assert runs["shared"].backwards == runs["per read"].backwards == reads, "kernel backwards"
+    assert runs["knob off"].backwards == 0, "kernel backwards with the knob off"
+    assert {label: runs[label].saved for label in expected} == expected, "bytes saved for the backwards"
+    # The allocator may hand a tensor a cached block up to 1 MiB larger than it asked for, at most once per stack or
+    # norm of either run.
+    spared = runs["per read"].held - runs["shared"].held
+    assert abs(spared - (reads - 1) * stack_bytes) <= 2 * reads * 2**20, f"sharing spared {spared:,} bytes"
+    for label in ("shared", "per read"):
+        for name, got, want in zip(
+            ("messages", "blocks'", "partial's"), runs[label].values, runs["knob off"].values, strict=True
+        ):
+            assert _same_bits(got, want), f"{label}: the {name} moved off the knob-off pass"
+
+
 def check_smalls_frozen_residual_keeps_plain_autograd(num_queries: int) -> None:
     """Small's widest residual with the query frozen, called through its class: with the knob on it runs no kernel
     backward, and its outputs and input gradients are the knob-off call's bit for bit. Red when Small's class takes the
@@ -340,16 +425,6 @@ def check_smalls_frozen_residual_keeps_plain_autograd(num_queries: int) -> None:
     on, off = runs["1"], runs["0"]
     assert _same_bits(on[0], off[0]), "the knob moved an output of Small's residual"
     assert all(_same_bits(a, b) for a, b in zip(on[1], off[1], strict=True)), "the knob moved an input gradient"
-
-
-def expected_backwards(text_config) -> int:
-    """Kernel backwards of one step: every decoder layer run (a looped layer once per pass) has an MLP input and, past
-    layer 0, an attention input, then the final residual and one message read per looped layer and later pass. Each
-    runs its backward once, a checkpointed layer's after its recompute."""
-    looped = text_config.loop_layer_index_end - text_config.loop_layer_index_start
-    later_passes = text_config.loop_num_passes - 1
-    decoder = 2 * (text_config.num_hidden_layers + looped * later_passes) - 1
-    return decoder + 1 + looped * later_passes
 
 
 def _tiny_mini(*, composite: bool = True) -> torch.nn.Module:
@@ -597,6 +672,7 @@ def run(ctx) -> dict:
     record_check(checks, "frozen_one_query", lambda: frozen(1))
     record_check(checks, "frozen_three_queries", lambda: frozen(3))
     record_check(checks, "minis_calls", check_minis_calls_keep_autograds_bits_on_the_kernels)
+    record_check(checks, "message_reads_share_one_norm", check_a_passs_message_reads_share_one_norm)
     small_frozen = check_smalls_frozen_residual_keeps_plain_autograd
     record_check(checks, "small_frozen_one_query", lambda: small_frozen(1))
     record_check(checks, "small_frozen_three_queries", lambda: small_frozen(3))

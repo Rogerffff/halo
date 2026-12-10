@@ -615,15 +615,27 @@ def test_the_predicate_admits_frozen_cuda_calls_only():
         assert not is_attention_residual_fusable(module, blocks, partial, query)
 
 
+def _pass_forward(call: ResidualCall) -> tuple[torch.Tensor, ...]:
+    """A message read's call as a later pass makes it: every looped layer's read off the call's tensors in upstream's
+    order, so the reads share their norm as a step's do."""
+    module, blocks, partial, _ = call.arguments
+    looped = module.query.shape[0]
+    return tuple(_message_attention_residual_forward(module, blocks, partial, layer) for layer in range(looped))
+
+
 def _timed_call(call: ResidualCall) -> tuple[float, float]:
     """Median forward and backward milliseconds of one call at the knob's current value over ``TIMED_REPS`` runs
-    after ``WARM_REPS``, by CUDA events, so a gap the host leaves between launches counts."""
-    cotangents = _cotangents(call, _forward(call))
+    after ``WARM_REPS``, by CUDA events, so a gap the host leaves between launches counts; a message read's as its
+    share of one later pass's reads."""
+    module = call.arguments[0]
+    message = isinstance(module, Inkling2LoopMessageAttentionResidual)
+    forward_of, reads = (_pass_forward, module.query.shape[0]) if message else (_forward, 1)
+    cotangents = _cotangents(call, forward_of(call))
     forward, backward = [], []
     for rep in range(WARM_REPS + TIMED_REPS):
         events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         events[0].record()
-        outputs = _forward(call)
+        outputs = forward_of(call)
         events[1].record()
         torch.autograd.grad(outputs, call.leaves, cotangents)
         events[2].record()
@@ -631,7 +643,7 @@ def _timed_call(call: ResidualCall) -> tuple[float, float]:
         if rep >= WARM_REPS:
             forward.append(events[0].elapsed_time(events[1]))
             backward.append(events[1].elapsed_time(events[2]))
-    return statistics.median(forward), statistics.median(backward)
+    return statistics.median(forward) / reads, statistics.median(backward) / reads
 
 
 def _mini_inputs(call: MiniCall):

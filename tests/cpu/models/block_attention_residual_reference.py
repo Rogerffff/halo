@@ -1,6 +1,7 @@
 """References of the block attention residual: the eager form Inkling 2's patched residual runs, at fp32 (the matmul
-form) or fp64 (the oracle), and each launch of ``halo/kernels/block_attention_residual.py`` as torch ops, which the CPU
-tests run in its place and the GPU test holds it to bit for bit."""
+form) or fp64 (the oracle), each launch of ``halo/kernels/block_attention_residual.py`` as torch ops, which the CPU
+tests run in its place and the GPU test holds it to bit for bit, and the count of an Inkling-2-Mini step's residual
+backwards."""
 
 import torch
 
@@ -58,3 +59,13 @@ TORCH_LAUNCH_FORMS = {
     "norm_gradient_products": torch_norm_gradient_products,
     "source_gradients": torch_source_gradients,
 }
+
+
+def expected_backwards(text_config) -> int:
+    """Kernel backwards of one step: every decoder layer run (a looped layer once per pass) has an MLP input and, past
+    layer 0, an attention input, then the final residual and one message read per looped layer and later pass. Each
+    runs its backward once, a checkpointed layer's after its recompute."""
+    looped = text_config.loop_layer_index_end - text_config.loop_layer_index_start
+    later_passes = text_config.loop_num_passes - 1
+    decoder = 2 * (text_config.num_hidden_layers + looped * later_passes) - 1
+    return decoder + 1 + looped * later_passes
