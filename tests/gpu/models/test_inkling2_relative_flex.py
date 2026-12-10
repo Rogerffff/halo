@@ -13,7 +13,8 @@ call's and per-row calls' values on the warmed graphs, where the same batches un
 backward tiles with the forward tiles give the narrower tiles' values on the warmed graphs, the forward tiles give
 FlexAttention's default forward's output, gradients and forward-only output, and one process unwarmed compiles as many
 graphs over sequences of batch shapes on the forward tiles as without them. Each kernel switch, warmed cold on each
-setting, has the backward's delta reductions take the same launch configs on both and gives equal values. Inkling 2's
+setting, has the backward's delta reductions take the same launch configs on both and gives equal values; reading the
+relative logits in the patch's own layout hands their gradient back uncopied. Inkling 2's
 layers make one call per batch row on the narrower tiles under every setting of the two flags, in the values of each
 row run alone."""
 
@@ -60,6 +61,7 @@ TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 FORWARD_TILES = "HALO_INKLING2_FLEX_FORWARD_TILES"
+BIAS_LAYOUT = "HALO_INKLING2_FLEX_BIAS_LAYOUT"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's and Inkling-2-Small's attention.
 MINI = (24, 8, 128, 1024)
 SMALL = (48, 8, 128, 1024)
@@ -1372,6 +1374,7 @@ _FORWARD_TILES_SWITCH = _Switch(
     FORWARD_TILES,
     lambda: kernel._resolve_kernel_options(torch.bfloat16, mini=True) is kernel._HOPPER_KERNEL_OPTIONS,
 )
+_BIAS_LAYOUT_SWITCH = _Switch("bias_layout", BIAS_LAYOUT, lambda: kernel._uses_natural_bias_layout(torch.bfloat16))
 
 
 def _takes_effect(switch: _Switch) -> bool:
@@ -1620,6 +1623,23 @@ def run(ctx) -> dict:
         checks,
         "forward_tiles_keep_the_delta_choice_and_the_values",
         lambda: check_switch_keeps_the_delta_choice_and_the_values(metrics, _FORWARD_TILES_SWITCH),
+    )
+    record_check(
+        checks,
+        "bias_layout_hands_back_an_uncopied_gradient",
+        lambda: check_switch_hands_back_uncopied_gradients(
+            _BIAS_LAYOUT_SWITCH, ("relative",), ((1, 2051), (16, 1024))
+        ),
+    )
+    record_check(
+        checks,
+        "bias_layout_keeps_the_delta_choice_and_the_values",
+        lambda: check_switch_keeps_the_delta_choice_and_the_values(metrics, _BIAS_LAYOUT_SWITCH),
+    )
+    record_check(
+        checks,
+        "bias_layout_leaves_the_unwarmed_compiles_as_they_were",
+        lambda: check_switch_leaves_the_unwarmed_compiles_as_they_were(metrics, _BIAS_LAYOUT_SWITCH),
     )
     return {"checks": checks, "metrics": metrics}
 

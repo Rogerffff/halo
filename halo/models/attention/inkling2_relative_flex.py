@@ -207,17 +207,27 @@ def _block_masks(
     return block_masks
 
 
-def _relative_score_mod(position_bias: torch.Tensor):
+def _relative_score_mod(position_bias: torch.Tensor, *, natural: bool = False):
     """Adds the ``[rows, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
-    ``rel_extent``."""
+    ``rel_extent``; ``natural``, of the logits in the ``[rows, q_len, heads, rel_extent]`` layout."""
     extent = position_bias.shape[-1]
 
     def score_mod(score, b, h, q_idx, kv_idx):
         distance = q_idx - kv_idx
-        relative = position_bias[b, h, q_idx, torch.clamp(distance, 0, extent - 1)]
+        index = torch.clamp(distance, 0, extent - 1)
+        relative = position_bias[b, q_idx, h, index] if natural else position_bias[b, h, q_idx, index]
         return torch.where(distance < extent, score + relative, score)
 
     return score_mod
+
+
+def _uses_natural_bias_layout(dtype: torch.dtype) -> bool:
+    """Whether an Inkling-2-Mini call on ``dtype`` inputs reads the relative logits in the ``[rows, q_len, heads,
+    rel_extent]`` layout the relative-logits patch computes them in, where the kernel's gradient then comes out too,
+    so the patch's backward takes it without a transposing copy: on Hopper (SM90), for 16-bit inputs, unless
+    ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off. The GPU test holds the two layouts to equal values on Hopper alone, so
+    other GPUs keep the transposed read."""
+    return dtype != torch.float32 and is_hopper_gpu() and env_flag("HALO_INKLING2_FLEX_BIAS_LAYOUT", True)
 
 
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
@@ -323,6 +333,9 @@ def _attention_in_calls(
         if not position_bias.requires_grad:
             position_bias = position_bias.transpose(1, 2).detach().requires_grad_().transpose(1, 2)
     kernel_options = _resolve_kernel_options(query.dtype, mini=True)
+    natural_bias = _uses_natural_bias_layout(query.dtype)
+    if natural_bias:
+        position_bias = position_bias.transpose(1, 2)
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         inputs = (query, key, value, position_bias)
@@ -340,7 +353,7 @@ def _attention_in_calls(
                 query_rows,
                 key_rows,
                 value_rows,
-                score_mod=_relative_score_mod(bias_rows),
+                score_mod=_relative_score_mod(bias_rows, natural=natural_bias),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],

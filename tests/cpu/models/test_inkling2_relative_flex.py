@@ -44,6 +44,7 @@ TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 FORWARD_TILES = "HALO_INKLING2_FLEX_FORWARD_TILES"
+BIAS_LAYOUT = "HALO_INKLING2_FLEX_BIAS_LAYOUT"
 # One attention call's query and key-value heads, head width and relative extent.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 4, 2, 16, 16
 # A values check passes an element within this many epsilons of its dtype, times the reference tensor's largest
@@ -392,8 +393,8 @@ def _outcome(run, call: _Call) -> _Outcome:
     compiled, relative_score_mod, sink_scaled = kernel._compiled_flex, kernel._relative_score_mod, kernel._sink_scaled
     biases = {}
 
-    def score_mod_reading(position_bias):
-        score_mod = relative_score_mod(position_bias)
+    def score_mod_reading(position_bias, **kwargs):
+        score_mod = relative_score_mod(position_bias, **kwargs)
         biases[score_mod] = position_bias
         return score_mod
 
@@ -1194,6 +1195,103 @@ def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper, family,
     warm_calls, step_calls = (4, 2 * _layer_calls(model)) if mini else (2, 2 * 3 * _layer_calls(model))
     assert warmed == warm_calls and len(options) == warmed + step_calls, options
     assert all(option is expected for option in options), options
+
+
+@pytest.mark.parametrize("setting", ["1", "0"], ids=["bias layout", "bias layout off"])
+@pytest.mark.parametrize("hopper", [True, False], ids=["sm90", "other"])
+def test_the_bias_layout_follows_the_architecture_and_the_dtype(monkeypatch, hopper, setting):
+    """Inkling-2-Mini's 16-bit calls read the relative logits in the patch's own layout on Hopper unless
+    ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off; other GPUs and fp32 read the transposed view whatever the flag."""
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setenv(BIAS_LAYOUT, setting)
+    for dtype in (torch.bfloat16, torch.float16):
+        assert kernel._uses_natural_bias_layout(dtype) is (hopper and setting == "1"), dtype
+    assert kernel._uses_natural_bias_layout(torch.float32) is False
+
+
+def _bias_reads(monkeypatch) -> list[tuple[bool, tuple[int, ...]]]:
+    """Per score_mod the kernel builds from here on, whether it reads the relative logits in the patch's own layout and
+    the shape it reads them in."""
+    reads: list[tuple[bool, tuple[int, ...]]] = []
+    relative_score_mod = kernel._relative_score_mod
+
+    def recorded(position_bias, *, natural=False):
+        reads.append((natural, tuple(position_bias.shape)))
+        return relative_score_mod(position_bias, natural=natural)
+
+    monkeypatch.setattr(kernel, "_relative_score_mod", recorded)
+    return reads
+
+
+# Inkling-2-Mini calls over one row and several, split, short of a tile, padded, packed and with frozen inputs, and two
+# of Inkling 2's, whose layers keep the transposed read.
+_BIAS_LAYOUT_CALLS = (
+    _Call(1, 1, dtype=torch.bfloat16),
+    _Call(3, 37, dtype=torch.bfloat16),
+    _Call(16, 129, dtype=torch.bfloat16),
+    _Call(5, 1000, dtype=torch.bfloat16),
+    _Call(3, 200, dtype=torch.bfloat16, window=16, padding="left"),
+    _Call(1, 301, dtype=torch.bfloat16, window=16, documents=(150, 1, 150)),
+    _Call(3, 150, dtype=torch.bfloat16, frozen="b"),
+    _Call(2, 130, dtype=torch.float16, frozen="qkv"),
+    _Call(3, 150, dtype=torch.bfloat16, family=INKLING2),
+    _Call(2, 1, dtype=torch.bfloat16, family=INKLING2),
+)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+def test_mini_reads_the_relative_logits_in_the_patchs_layout_in_the_same_bits(monkeypatch):
+    """On Hopper, every 16-bit Inkling-2-Mini call reads the relative logits ``[rows, q_len, heads, rel_extent]``,
+    split along the batch, and with ``HALO_INKLING2_FLEX_BIAS_LAYOUT=0`` through the transposed view; Inkling 2's
+    calls read the transposed view either way. Each call's output and input gradients hold the same bits on both, as
+    each score reads the same element and each gradient entry sums the same contributions. Red if the patch's layout
+    is read at another element."""
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: True)
+    monkeypatch.setenv(ONE_CALL, "1")
+    monkeypatch.setenv(ROW_SPLIT, "1")
+    # Calls of two rows at the shortest padded length, of one past it: whole batches and split ones.
+    monkeypatch.setattr(kernel, "_RELATIVE_GRADIENT_BUDGET", 2 * kernel._MIN_ROW_LENGTH * HEADS * EXTENT * 4)
+    reads = _bias_reads(monkeypatch)
+    differences = {}
+    with kernel_on_cpu(backend="eager"):
+        for call in _BIAS_LAYOUT_CALLS:
+            outcomes = {}
+            for setting in ("1", "0"):
+                monkeypatch.setenv(BIAS_LAYOUT, setting)
+                reads.clear()
+                outcomes[setting] = _run_call(call)
+                natural = setting == "1" and call.family == MINI
+                padded = max(call.length, kernel._MIN_ROW_LENGTH)
+                shapes = {shape[1:] for _, shape in reads}
+                expected = (padded, HEADS, EXTENT) if natural else (HEADS, padded, EXTENT)
+                assert {read for read, _ in reads} == {natural} and shapes == {expected}, (_label(call), reads)
+            for name, value in outcomes["0"].items():
+                if not _same_bits(outcomes["1"][name], value):
+                    differences[f"{_label(call)}: {name}"] = _value_difference(outcomes["1"][name], value)[0]
+    assert not differences, differences
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("setting", ["1", "0"], ids=["bias layout", "bias layout off"])
+def test_the_warmup_reads_the_relative_logits_as_the_steps_do(monkeypatch, setting):
+    """On Hopper, the warm-up of a bf16 Inkling-2-Mini model and its training and scoring steps read the relative
+    logits in one layout, the patch's own unless ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off, so the steps run on the
+    warmed graphs."""
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: True)
+    monkeypatch.setenv(BIAS_LAYOUT, setting)
+    reads = _bias_reads(monkeypatch)
+    model = _model(torch.bfloat16, MINI).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    with kernel_on_cpu():
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        warmed = len(reads)
+        for train in (True, False):
+            with torch.set_grad_enabled(train):
+                logits = model(input_ids=_ids(model, 3, 200), use_cache=False).logits
+            if train:
+                logits.float().square().mean().backward()
+    assert warmed and len(reads) > warmed, reads
+    assert {natural for natural, _ in reads} == {setting == "1"}, reads
 
 
 @pytest.mark.parametrize("family", FAMILIES)
