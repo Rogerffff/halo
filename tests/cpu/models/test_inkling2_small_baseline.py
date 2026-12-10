@@ -21,6 +21,7 @@ from halo.models.families import inkling2_head_norm as head_norm
 from halo.models.families import inkling2_logit_softcap as logit_softcap
 from halo.models.families import inkling2_message_gate as message_gate
 from halo.models.families import inkling2_output_gate as output_gate
+from halo.models.families import inkling2_residual_add as residual_add
 from halo.models.families import inkling2_short_convolution as short_convolution
 from halo.models.families import inkling2_softcapped_glu as softcapped_glu
 from halo.models.families.inkling2 import (
@@ -50,6 +51,7 @@ KNOBS = (
     "HALO_INKLING2_NORM_KERNELS",
     "HALO_INKLING2_OUTPUT_GATE_KERNELS",
     "HALO_INKLING2_LOGIT_SOFTCAP_KERNELS",
+    "HALO_INKLING2_RESIDUAL_ADD_KERNELS",
 )
 # (module, name) of each check that admits a call to one of Halo's kernels, where the patched forwards look it up.
 PREDICATES = (
@@ -60,6 +62,7 @@ PREDICATES = (
     (head_norm, "is_head_norm_fusable"),
     (output_gate, "is_output_gate_fusable"),
     (logit_softcap, "is_logit_softcap_fusable"),
+    (residual_add, "is_residual_add_fusable"),
 )
 # (module, name, stand-in) of each kernel entry point a patched forward calls, the stand-in off the reference's values.
 KERNEL_ENTRIES = (
@@ -77,6 +80,8 @@ KERNEL_ENTRIES = (
     (head_norm, "head_vector_rms_norm", lambda x, eps: 2 * x),
     (output_gate, "sigmoid_gate", lambda x, gate: 2 * x),
     (logit_softcap, "logit_softcap", lambda logits, cap: 2 * logits.float()),
+    (residual_add, "fp32_sum", lambda a, b: 2 * (a.float() + b.float())),
+    (residual_add, "rounded_sum", lambda a, b: (2 * a + b.float()).to(b.dtype)),
 )
 # (module, name) of each warm-up's compiling call.
 KERNEL_WARMERS = (
@@ -87,10 +92,11 @@ KERNEL_WARMERS = (
     (head_norm, "warm_head_vector_norm_kernels"),
     (output_gate, "warm_sigmoid_gate_kernels"),
     (logit_softcap, "warm_logit_softcap_kernels"),
+    (residual_add, "warm_upcast_add_kernels"),
 )
 WARMUP_LOGGERS = {module.__name__ for module, _ in KERNEL_WARMERS}
 # The family modules whose kernels serve Hopper alone.
-HOPPER_GATED = (output_gate, logit_softcap)
+HOPPER_GATED = (output_gate, logit_softcap, residual_add)
 # The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
 KERNEL_CLASSES = (
     "SoftcappedSwiGLU",
@@ -108,8 +114,9 @@ def _patched(monkeypatch):
     # The kernels gated to Hopper see one, so Mini's control reaches them on a host without a GPU.
     for module in HOPPER_GATED:
         monkeypatch.setattr(module, "is_hopper_process", lambda: True)
-    # Mini's copied head runs only for a head on CUDA, so its dispatch here keeps the knob and drops the device.
+    # Mini's copied head and layers run only on CUDA, so their dispatch here keeps the knob and drops the device.
     monkeypatch.setattr(logit_softcap, "uses_head_copy", lambda model: logit_softcap.uses_logit_softcap_kernel())
+    monkeypatch.setattr(residual_add, "uses_layer_copy", lambda layer: residual_add.uses_residual_add_kernel())
     for knob in KNOBS:
         monkeypatch.setenv(knob, "1")
     apply_inkling2_patches()

@@ -99,6 +99,8 @@ the default.
     Inkling-2-Mini.
   - `HALO_INKLING2_OUTPUT_GATE_KERNELS=0`: the attention output gates of
     Inkling-2-Mini.
+  - `HALO_INKLING2_RESIDUAL_ADD_KERNELS=0`: the residual sums of the decoder
+    layers of Inkling-2-Mini.
   - `HALO_SHORT_CONVOLUTION_KERNELS=0`: the static short convolutions of
     Inkling-2-Mini.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of

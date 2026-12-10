@@ -33,6 +33,11 @@ from halo.models.families.inkling2_message_gate import (
     warm_message_gate,
 )
 from halo.models.families.inkling2_output_gate import build_output_gate_forward, warm_output_gates
+from halo.models.families.inkling2_residual_add import (
+    RESIDUAL_ADD_FORWARDS,
+    build_residual_add_forward,
+    warm_residual_adds,
+)
 from halo.models.families.inkling2_short_convolution import (
     build_dynamic_short_convolution_forward,
     build_short_convolution_forward,
@@ -59,6 +64,10 @@ UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopSho
 UPSTREAM_LOOP_HEAD_FORWARDS = {
     f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
     for name, _, _ in HEAD_FORWARDS
+}
+UPSTREAM_LOOP_DECODER_LAYER_FORWARDS = {
+    f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
+    for name, _, _ in RESIDUAL_ADD_FORWARDS
 }
 UPSTREAM_HEAD_NORM_FORWARDS = {
     f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
@@ -234,10 +243,9 @@ def _baseline_forwards(modeling, prefix: str, decoder_layers: tuple[str, ...]) -
     }
 
 
-def _mini_kernel_forwards(baseline: dict) -> dict:
+def _mini_kernel_forwards() -> dict:
     """Per class name past ``Inkling2Loop``, Inkling-2-Mini's forwards on Halo's kernels where a call allows, each
-    running the ``baseline`` forward or upstream's on any other call, each upstream forward it replaces checked
-    first."""
+    running the baseline forward or upstream's on any other call, each upstream forward it replaces checked first."""
 
     def cls(name: str):
         return getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
@@ -258,6 +266,8 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
     )
     for name, parameters, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS:
         verify_upstream_parameters(cls(name).forward, parameters, build.__name__)
+    for name, parameters, _ in RESIDUAL_ADD_FORWARDS:
+        verify_upstream_parameters(cls(name).forward, parameters, "build_residual_add_forward")
     return {
         "BlockAttentionResidual": _block_attention_residual_kernel_forward,
         "MessageAttentionResidual": _message_attention_residual_forward,
@@ -268,7 +278,12 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
         "SoftcappedSwiGLU": build_softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward),
         "GatedOutputProjection": build_output_gate_forward(cls("GatedOutputProjection").forward),
         **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS},
-        **{name: build_value_norm_marking_forward(baseline[name]) for name in _DECODER_LAYERS + _LOOP_DECODER_LAYERS},
+        **{
+            name: build_value_norm_marking_forward(
+                _decoder_layer_forward(build_residual_add_forward(cls(name).forward, copy))
+            )
+            for name, _, copy in RESIDUAL_ADD_FORWARDS
+        },
     }
 
 
@@ -292,13 +307,14 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_head_norms)
     register_kernel_warmup(warm_output_gates)
     register_kernel_warmup(warm_logit_softcaps)
+    register_kernel_warmup(warm_residual_adds)
     if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
         _patch_module(
             inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)
         )
     if inkling2_loop_modeling.Inkling2LoopTopKRouter.forward is not _router_forward:
         baseline = _baseline_forwards(inkling2_loop_modeling, "Inkling2Loop", _DECODER_LAYERS + _LOOP_DECODER_LAYERS)
-        _patch_module(inkling2_loop_modeling, "Inkling2Loop", baseline | _mini_kernel_forwards(baseline))
+        _patch_module(inkling2_loop_modeling, "Inkling2Loop", baseline | _mini_kernel_forwards())
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in _LOOP_DECODER_LAYERS:
