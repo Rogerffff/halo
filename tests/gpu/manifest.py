@@ -575,6 +575,15 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "glm5"), timeout=900
     ),
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_inkling2_relative_attention.py": TestSpec(
+        nproc=1,
+        markers=("gpu", "core", "1gpu", "inkling2"),
+        timeout=1800,
+        args_matrix=(
+            Row("--part checks"),
+            Row("--part timing", markers=("gpu", "full", "1gpu", "inkling2"), timeout=1800),
+        ),
+    ),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_block_attention_residual_kernels.py": TestSpec(
         nproc=1,

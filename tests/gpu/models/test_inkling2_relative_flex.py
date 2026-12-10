@@ -16,7 +16,8 @@ graphs over sequences of batch shapes on the forward tiles as without them. Each
 setting, has the backward's delta reductions take the same launch configs on both and gives equal values; reading the
 relative logits in the patch's own layout hands their gradient back uncopied. Inkling 2's
 layers make one call per batch row on the narrower tiles under every setting of the two flags, in the values of each
-row run alone."""
+row run alone. Inkling-2-Mini's calls stay on FlexAttention here, with Halo's relative-attention kernel off; the kernel
+has its own test."""
 
 import contextlib
 import functools
@@ -62,6 +63,7 @@ ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 FORWARD_TILES = "HALO_INKLING2_FLEX_FORWARD_TILES"
 BIAS_LAYOUT = "HALO_INKLING2_FLEX_BIAS_LAYOUT"
+ATTENTION_KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's and Inkling-2-Small's attention.
 MINI = (24, 8, 128, 1024)
 SMALL = (48, 8, 128, 1024)
@@ -1580,6 +1582,8 @@ def check_switch_keeps_the_delta_choice_and_the_values(metrics: dict, switch: _S
 def run(ctx) -> dict:
     apply_inkling2_patches()
     register_inkling2_relative_flex()
+    # Every check here holds FlexAttention's path, which Inkling-2-Mini's calls take with the kernel off.
+    os.environ[ATTENTION_KERNEL] = "0"
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     record_check(checks, "matches_eager", check_matches_eager)

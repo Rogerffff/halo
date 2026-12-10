@@ -1,8 +1,8 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
 logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
 normalizer, and causality, the sliding window, padding and packed documents in one block mask per call and forward.
-Inkling-2-Mini's layers run a call over as many batch rows as 32-bit offsets and the relative-gradient budget allow,
-every other layer one row per call. A KV-cache decode step runs the eager attention."""
+Inkling-2-Mini's layers run Halo's relative-attention kernel (16-bit, Hopper) or FlexAttention over several batch rows
+a call, every other layer one row per call. A KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
@@ -22,16 +22,30 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_hopper_gpu
+from halo.kernels.inkling2_relative_attention import (
+    BACKWARD_CONFIG,
+    FORWARD_CONFIG,
+    CallMasks,
+    register_warmed_variant,
+    relative_attention,
+    relative_attention_unsupported,
+    variant_key,
+)
 
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+# On (the default), Inkling-2-Mini's 16-bit calls on Hopper run Halo's relative-attention kernel; off, FlexAttention as
+# every other GPU and dtype does.
+_KERNEL_FLAG = "HALO_INKLING2_ATTENTION_KERNEL"
+# Tags the kernel's calls' masks in a forward's block-mask cache, apart from FlexAttention's.
+_KERNEL_MASKS = "relative_attention"
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
-# On, an Inkling-2-Mini forward's batch rows share kernel calls, as many to a call as ``_rows_per_call`` allows; off,
-# each row runs its own.
+# On, an Inkling-2-Mini forward's batch rows share kernel calls, as many to a call as ``_rows_per_call`` (FlexAttention)
+# or ``_rows_per_mask`` (the relative-attention kernel) allows; off, each row runs its own.
 _ONE_CALL_FLAG = "HALO_INKLING2_FLEX_BATCH"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own. Calls over several rows, split rows
@@ -230,6 +244,23 @@ def _block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=rows, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
+def _call_bounds(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(first, valid)`` int32 ``[batch, max(length, _MIN_ROW_LENGTH)]``: the first key each query reaches and which
+    keys are not padding; a padding token past ``length`` reaches itself alone."""
+    first = _first_keys(position_ids, window, batch, length)
+    if padding_mask is None:
+        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32)
+    if length < _MIN_ROW_LENGTH:
+        tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
+        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
+        valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
+    return first, valid
+
+
 def _block_masks(
     position_ids: torch.Tensor,
     padding_mask: torch.Tensor | None,
@@ -248,15 +279,7 @@ def _block_masks(
     if entry is not None and entry[0] is padding_mask:
         return entry[1]
 
-    first = _first_keys(position_ids, window, batch, length)
-    if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-    else:
-        valid = padding_mask.bool().to(torch.int32)
-    if length < _MIN_ROW_LENGTH:
-        tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
-        valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
+    first, valid = _call_bounds(position_ids, padding_mask, window, batch, length)
     # A call over part of the batch takes its bounds as tensors of their own: a graph compiled on a view guards on the
     # batch size of its base.
     if rows_per_call is None:
@@ -273,6 +296,43 @@ def _block_masks(
         ]
     cache[key] = (padding_mask, block_masks)
     return block_masks
+
+
+def _rows_per_mask(length: int) -> int:
+    """The most batch rows one compiled block-mask build over rows of padded ``length`` takes within the 32-bit index
+    range, at least one: the reduction runs over the tile-rounded ``length`` squared per row. The kernel itself indexes
+    in 64 bits and keeps no fp32 relative-logit gradient, so no other bound applies."""
+    tiled = -(-length // _TILE) * _TILE
+    return max(1, _INDEXABLE_ELEMENTS // (tiled * tiled))
+
+
+def _kernel_masks(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
+    one_call: bool,
+) -> list[CallMasks]:
+    """The relative-attention kernel's calls' bounds and block masks in order, over ``max(length, _MIN_ROW_LENGTH)``
+    tokens: with ``one_call`` the batch in as few calls as :func:`_rows_per_mask` allows, else a call per row; cached
+    beside :func:`_block_masks`'s."""
+    cache = block_mask_cache(position_ids)
+    key = (_KERNEL_MASKS, window, batch, length, one_call)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first, valid = _call_bounds(position_ids, padding_mask, window, batch, length)
+    rows_per_call = _rows_per_mask(first.shape[-1]) if one_call else 1
+    if rows_per_call >= batch:
+        calls = [CallMasks(_block_mask(first, valid), first, valid)]
+    else:
+        calls = []
+        for call_first, call_valid in zip(first.split(rows_per_call), valid.split(rows_per_call), strict=True):
+            call_first, call_valid = call_first.clone(), call_valid.clone()
+            calls.append(CallMasks(_block_mask(call_first, call_valid), call_first, call_valid))
+    cache[key] = (padding_mask, calls)
+    return calls
 
 
 def _relative_score_mod(position_bias: torch.Tensor, *, natural: bool = False):
@@ -435,6 +495,50 @@ def _attention_in_calls(
     return _sink_scaled(out, lse, sinks, length)
 
 
+def _uses_relative_attention_kernel(
+    dtype: torch.dtype, device: torch.device, heads: int, kv_heads: int, head_dim: int, extent: int
+) -> bool:
+    """Whether an Inkling-2-Mini call runs Halo's relative-attention kernel: on Hopper (SM90), for inputs it takes
+    (16-bit, a head width its GPU test holds, a relative extent that is a multiple of 16), unless
+    ``HALO_INKLING2_ATTENTION_KERNEL`` is off. Measured on Hopper alone, so every other GPU keeps FlexAttention."""
+    if not (env_flag(_KERNEL_FLAG, True) and is_hopper_gpu()):
+        return False
+    return relative_attention_unsupported(dtype, device, heads, kv_heads, head_dim, extent) is None
+
+
+def _attention_on_kernel(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    sliding_window: int | None,
+    position_bias: torch.Tensor,
+    sinks: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> torch.Tensor:
+    """The attention output ``[B, Q, H, D]`` of an Inkling-2-Mini full-sequence forward on the relative-attention
+    kernel: the batch in one call where the block masks' 32-bit build allows (a call per row with
+    ``HALO_INKLING2_FLEX_BATCH`` off), the relative logits read in the ``[B, Q, H, rel_extent]`` layout the
+    relative-logits patch computes them in."""
+    batch, _, length, _ = query.shape
+    calls = _kernel_masks(position_ids, attention_mask, sliding_window, batch, length, env_flag(_ONE_CALL_FLAG, True))
+    query, key, value, position_bias = _call_inputs(query, key, value, position_bias, length)
+    bias = position_bias.transpose(1, 2)
+    with torch.autocast(query.device.type, enabled=False):
+        if len(calls) == 1:
+            out, lse = relative_attention(query, key, value, bias, calls[0], scaling)
+        else:
+            rows = calls[0].first.shape[0]
+            splits = (t.split(rows) for t in (query, key, value, bias))
+            parts = [
+                relative_attention(*inputs, masks, scaling)
+                for masks, inputs in zip(calls, zip(*splits, strict=True), strict=True)
+            ]
+            out, lse = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
+    return _sink_scaled(out, lse, sinks, length)
+
+
 def inkling2_relative_flex_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -498,6 +602,10 @@ def inkling2_relative_flex_attention(
     inputs = (query, key, value, attention_mask, scaling, sliding_window, position_bias, sinks, position_ids)
     if not isinstance(module, _MINI_ATTENTION_CLASSES):
         return _attention_by_row(*inputs), None
+    if _uses_relative_attention_kernel(
+        query.dtype, query.device, query.shape[1], key.shape[1], query.shape[-1], extent
+    ):
+        return _attention_on_kernel(*inputs), None
     if env_flag(_ONE_CALL_FLAG, True):
         rows_per_call = _rows_per_call(max(length, _MIN_ROW_LENGTH), query.shape[1], query.shape[-1], extent)
     else:
@@ -535,18 +643,30 @@ def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
     """Compile the block-mask graphs and, per attention signature of the model, the training and forward-only graphs
-    of a one-row call and, when an Inkling-2-Mini layer's batch rows share calls, of a several-row call, so no rank
-    compiles one mid-run. Rank-local; the caller fences it."""
+    of a one-row call and, when an Inkling-2-Mini layer's batch rows share calls, of a several-row call, or the
+    relative-attention kernel's forward and backward where those layers run it, so no rank compiles one mid-run.
+    Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     one_call = env_flag(_ONE_CALL_FLAG, True)
+    on_kernel_calls = 0
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
+        on_kernel = call.mini and _uses_relative_attention_kernel(
+            dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent
+        )
+        if on_kernel:
+            on_kernel_calls += 1
+            register_warmed_variant(
+                variant_key(
+                    dtype, position_ids.device, call.heads, call.kv_heads, call.head_dim, call.extent, call.scaling
+                )
+            )
         # Two rows stand for every batch of several: the graph's batch size is symbolic past one.
         batches = (1, 2) if call.mini and one_call else (1,)
         for batch, records_grad in itertools.product(batches, (True, False)):
@@ -567,13 +687,21 @@ def warm_inkling2_relative_flex_kernels(
                 position_ids,
             )
             # The batch in one call, whatever rows a call of this length takes in a run: the graphs are dynamic in
-            # length.
-            out = _attention_in_calls(*inputs, rows_per_call=batch) if call.mini else _attention_by_row(*inputs)
+            # length, the kernel's launches specialize on neither.
+            if on_kernel:
+                out = _attention_on_kernel(*inputs)
+            elif call.mini:
+                out = _attention_in_calls(*inputs, rows_per_call=batch)
+            else:
+                out = _attention_by_row(*inputs)
             if records_grad:
                 out.sum().backward()
     several = one_call and any(call.mini for call in calls)
     shapes = "one-row and several-row" if several else "one-row"
     logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) ({shapes}, training and "
-        "forward-only)"
+        f"Compiled the {INKLING2_RELATIVE_FLEX} kernels of {len(calls)} call(s) ({shapes}, training and forward-only)"
     )
+    if on_kernel_calls:
+        logger.info(
+            f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and {BACKWARD_CONFIG}"
+        )
