@@ -6,6 +6,7 @@ kernels the caller vouches for."""
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import NamedTuple
 
@@ -152,6 +153,8 @@ def _written(x: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
     return x.view(shape)
 
 
+# One per device and dtype: a launch never reads or writes it, so every launch can pass the same one.
+@functools.cache
 def _unused(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     return torch.empty(0, device=device, dtype=dtype)
 
@@ -233,15 +236,15 @@ def source_gradients(
         stack_out = torch.empty(stacked.shape, device=device, dtype=promoted)
     else:
         stack_out = _unused(device, promoted)
+    blocks_out = partial_out = None
     fresh_blocks = need_blocks and not blocks_to_stack
     fresh_partial = need_partial and not partial_to_stack
-    stack_layout = torch.empty(stacked.shape, device="meta", dtype=promoted)
-    blocks_out = _cast_copy(stack_layout.narrow(-2, 0, n_sources - 1), block_dtype, device) if fresh_blocks else None
-    partial_out = (
-        _cast_copy(stack_layout.narrow(-2, n_sources - 1, 1).squeeze(-2), partial_dtype, device)
-        if fresh_partial
-        else None
-    )
+    if fresh_blocks or fresh_partial:
+        stack_layout = torch.empty(stacked.shape, device="meta", dtype=promoted)
+        if fresh_blocks:
+            blocks_out = _cast_copy(stack_layout.narrow(-2, 0, n_sources - 1), block_dtype, device)
+        if fresh_partial:
+            partial_out = _cast_copy(stack_layout.narrow(-2, n_sources - 1, 1).squeeze(-2), partial_dtype, device)
     outer = isinstance(normed_grad, OuterProductFactors)
     if n_rows:
         grid, launch = _launch(n_rows, width)

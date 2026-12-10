@@ -18,6 +18,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 )
 
 from halo.kernels.block_attention_residual import OuterProductFactors
+from halo.kernels.unweighted_rms_norm import row_rstd
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -331,6 +332,27 @@ def test_the_kernel_path_runs_the_matmul_form_and_saves_what_its_graph_saves(mod
     assert 0 < kept <= _saved_bytes(plain, blocks, partial, module.query)
 
 
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode], ids=["no_grad", "inference_mode"])
+@pytest.mark.parametrize(("module", "sources"), [(1, 2), (3, 9), ("message", 2)])
+def test_under_no_grad_the_kernel_path_skips_the_function(module, sources, mode):
+    """A reentrant checkpoint's first pass and decoding run the kernel path under no-grad, where the Function would
+    save nothing: the call returns the matmul form's values bit for bit without entering it, and with grad on enters
+    it once. Red when the no-grad pass goes through the Function, whose host cost every checkpointed residual then
+    pays, or when its values move off the matmul form's."""
+    module, loop_layer, _ = _module_and_queries(module)
+    blocks, partial, _ = _call(sources, 1, cuda=False)
+    blocks, partial = blocks.requires_grad_(), partial.requires_grad_()
+    expected = family.attention_residual_matmul_form(module, blocks, partial, loop_layer).detach()
+    function = family._KernelBackwardResidual
+    with mock.patch.object(function, "apply", wraps=function.apply) as applied:
+        with mode():
+            got = family.attend_with_kernel_backward(module, blocks, partial, loop_layer)
+        assert applied.call_count == 0 and got.grad_fn is None
+        assert torch.equal(got, expected)
+        family.attend_with_kernel_backward(module, blocks, partial, loop_layer)
+        assert applied.call_count == 1
+
+
 def _gradients(outputs, offset: bool) -> list[torch.Tensor]:
     """A gradient per output, each fresh or, with ``offset``, a view 4 bytes into a buffer."""
     generator = torch.Generator().manual_seed(len(outputs))
@@ -513,12 +535,14 @@ def test_c3_catches_terms_summed_before_one_rounding(monkeypatch):
 
 
 def test_c3_catches_a_backward_at_another_eps(monkeypatch):
-    """Control for C3: the backward at the norm's default eps, where the norm takes 1e-3, moves the gradients."""
+    """Control for C3: the backward handed the norm factor at the norm's default eps, where the norm takes 1e-3, moves
+    the gradients."""
     _use_torch_launches(monkeypatch)
     backward = family.attention_residual_backward
 
-    def at_the_default_eps(grad_out, stacked, normed, weights, queries, eps, **kwargs):
-        return backward(grad_out, stacked, normed, weights, queries, Inkling2LoopUnweightedRMSNorm().eps, **kwargs)
+    def at_the_default_eps(grad_out, stacked, normed, weights, queries, rstd, **kwargs):
+        rstd = row_rstd(stacked, Inkling2LoopUnweightedRMSNorm().eps)
+        return backward(grad_out, stacked, normed, weights, queries, rstd, **kwargs)
 
     monkeypatch.setattr(family, "attention_residual_backward", at_the_default_eps)
     module = _module_and_queries(3)[0]

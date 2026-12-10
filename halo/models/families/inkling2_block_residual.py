@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from typing import NamedTuple
 
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
@@ -40,6 +41,14 @@ _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 # The pointer alignment cuBLAS can choose a kernel by: torch passes cublasLt an operand's alignment up to 256 bytes.
 _GEMM_OPERAND_ALIGNMENT = 256
 _warned_fallbacks: set[str] = set()
+
+
+class _NormalizedSources(NamedTuple):
+    """A kernel-path call's sources as its backward reads them: the fp32 ``[..., n, H]`` stack of the finished blocks
+    and the partial block, and its norm."""
+
+    stacked: torch.Tensor
+    normed: torch.Tensor
 
 
 def uses_attention_residual_kernels() -> bool:
@@ -133,13 +142,10 @@ def _stacked_states(blocks: torch.Tensor, partial: torch.Tensor) -> torch.Tensor
     return torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
 
 
-def _attend(module: nn.Module, normed: torch.Tensor, loop_layer_idx: int | None) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(weights, attended)``: ``module``'s queries' softmax weights over the normalized sources ``normed``,
+def _attend(normed: torch.Tensor, queries: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(weights, attended)``: the ``[q, H]`` ``queries``' softmax weights over the normalized sources ``normed``,
     ``[..., n, q]``, and the ``[..., q, H]`` sum they weight."""
-    # Read after the norm: autograd runs the latest-recorded ready node first, so a trained query's gradient then
-    # lands before the norm's backward instead of living through that peak.
-    queries = attention_residual_queries(module, loop_layer_idx).float()
-    weights = (normed @ queries.T * normed.shape[-1] ** -0.5).softmax(dim=-2)
+    weights = (normed @ queries.float().T * normed.shape[-1] ** -0.5).softmax(dim=-2)
     return weights, weights.transpose(-1, -2) @ normed
 
 
@@ -149,7 +155,26 @@ def attention_residual_matmul_form(
     """``[..., q, H]`` fp32: ``module``'s queries attend over ``cat(blocks, partial)``, normalized by the module's own
     norm call, as two matmuls and a softmax over the blocks: the one definition of their values."""
     normed = module.norm(_stacked_states(blocks, partial))
-    return _attend(module, normed, loop_layer_idx)[1]
+    # Read after the norm: autograd runs the latest-recorded ready node first, so a trained query's gradient then
+    # lands before the norm's backward instead of living through that peak.
+    return _attend(normed, attention_residual_queries(module, loop_layer_idx))[1]
+
+
+def _normalized_sources(module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor) -> _NormalizedSources:
+    stacked = _stacked_states(blocks, partial)
+    return _NormalizedSources(stacked, module.norm(stacked))
+
+
+def _kernel_path_forward(
+    module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None
+) -> tuple[_NormalizedSources, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(sources, queries, weights, attended)``: ``attention_residual_matmul_form``'s values op for op, with the
+    normalized sources, the ``[q, H]`` queries' view of the parameter and the softmax weights its backward reads. Run
+    with no graph recorded: the query is frozen, so the order the ops record in is moot."""
+    sources = _normalized_sources(module, blocks, partial)
+    queries = attention_residual_queries(module, loop_layer_idx)
+    weights, attended = _attend(sources.normed, queries)
+    return sources, queries, weights, attended
 
 
 def _stacked_gradient(grad_out: torch.Tensor, tokens: int, n_queries: int, width: int, unbound: bool) -> torch.Tensor:
@@ -177,7 +202,7 @@ def attention_residual_backward(
     normed: torch.Tensor,
     weights: torch.Tensor,
     queries: torch.Tensor,
-    eps: float,
+    rstd: torch.Tensor,
     *,
     unbound: bool,
     block_dtype: torch.dtype,
@@ -186,15 +211,14 @@ def attention_residual_backward(
     need_partial: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """``(dblocks, dpartial)``, each ``None`` unless needed: autograd's backward of ``attention_residual_matmul_form``
-    for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, their norm ``normed`` and
-    the softmax ``weights``), bit for bit, the views it hands back included. The norm factor is recomputed by the
-    forward's ops; each matmul, softmax backward and row sum is autograd's op on operands of autograd's shapes, strides
-    and alignment, and the elementwise steps between them run on the kernels, each rounded once in autograd's order.
-    ``unbound``: the caller unbinds the output, whose backward stacks the gradient."""
+    for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, their norm factor ``rstd``
+    and norm ``normed``, and the softmax ``weights``), bit for bit, the views it hands back included. Each matmul,
+    softmax backward and row sum is autograd's op on operands of autograd's shapes, strides and alignment, and the
+    elementwise steps between them run on the kernels, each rounded once in autograd's order. ``unbound``: the caller
+    unbinds the output, whose backward stacks the gradient."""
     lead, (n_sources, width) = stacked.shape[:-2], stacked.shape[-2:]
     n_queries, tokens = queries.shape[0], math.prod(lead)
     queries = queries.float()
-    rstd = row_rstd(stacked, eps)
     rows = _stacked_gradient(grad_out, tokens, n_queries, width, unbound)
     grad_weights = torch.bmm(rows, normed.reshape(tokens, n_sources, width).transpose(1, 2))
     grad_logits = torch._softmax_backward_data(
@@ -228,14 +252,13 @@ def attention_residual_backward(
 
 class _KernelBackwardResidual(torch.autograd.Function):
     """The matmul form's values with no graph recorded, saving what its graph saves (the sources, their norm and the
-    weights) and the queries' view; the backward runs ``attention_residual_backward`` from them."""
+    weights) and the queries' view; the backward recomputes the norm factor by the forward's ops and runs
+    ``attention_residual_backward`` from them."""
 
     @staticmethod
     def forward(ctx, module, blocks, partial, loop_layer_idx):
-        stacked = _stacked_states(blocks, partial)
-        normed = module.norm(stacked)
-        weights, attended = _attend(module, normed, loop_layer_idx)
-        ctx.save_for_backward(stacked, normed, weights, attention_residual_queries(module, loop_layer_idx))
+        sources, queries, weights, attended = _kernel_path_forward(module, blocks, partial, loop_layer_idx)
+        ctx.save_for_backward(sources.stacked, sources.normed, weights, queries)
         ctx.eps = module.norm.eps
         ctx.unbound = loop_layer_idx is None
         ctx.source_dtypes = (blocks.dtype, partial.dtype)
@@ -253,7 +276,7 @@ class _KernelBackwardResidual(torch.autograd.Function):
             normed,
             weights,
             queries,
-            ctx.eps,
+            row_rstd(stacked, ctx.eps),
             unbound=ctx.unbound,
             block_dtype=block_dtype,
             partial_dtype=partial_dtype,
@@ -271,8 +294,12 @@ def attend_with_kernel_backward(
 ) -> torch.Tensor:
     """``attention_residual_matmul_form`` bit for bit, saving what its graph saves, its backward autograd's bit for
     bit with the elementwise steps on the kernels. A decoder residual's caller unbinds the output (``loop_layer_idx``
-    ``None``). Gradients reach ``blocks`` and ``partial`` only, so a module whose query takes one raises."""
-    if module.query.requires_grad and torch.is_grad_enabled():
+    ``None``). Gradients reach ``blocks`` and ``partial`` only, so a module whose query takes one raises. Under
+    no-grad, a reentrant checkpoint's first pass among others, the same values come without the Function, which would
+    save nothing."""
+    if not torch.is_grad_enabled():
+        return _kernel_path_forward(module, blocks, partial, loop_layer_idx)[-1]
+    if module.query.requires_grad:
         raise ValueError(
             "attend_with_kernel_backward computes no gradient for a residual's queries: run a trained query on the "
             "matmul form"

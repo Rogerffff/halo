@@ -171,9 +171,9 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     )
 
 
-def _zero_query_backward(grad_out, stacked, normed, weights, queries, eps, **kwargs):
+def _zero_query_backward(grad_out, stacked, normed, weights, queries, rstd, **kwargs):
     """The planted fault: the backward reads zero queries, which drop the logits' term of every gradient."""
-    return attention_residual_backward(grad_out, stacked, normed, weights, torch.zeros_like(queries), eps, **kwargs)
+    return attention_residual_backward(grad_out, stacked, normed, weights, torch.zeros_like(queries), rstd, **kwargs)
 
 
 def check_a_frozen_query_keeps_autograds_bits_on_the_kernels(num_queries: int) -> None:
