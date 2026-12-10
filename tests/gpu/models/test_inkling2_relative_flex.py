@@ -10,8 +10,10 @@ backward, faster; one call over the batch gives per-row calls' output and gradie
 compiled past the warm-up, faster, its extra backward peak within the batch's fp32 relative-logit gradient, and within
 the relative-gradient budget when calls keep to it; calls capped to the 32-bit index range or the budget give one
 call's and per-row calls' values on the warmed graphs, where the same batches uncapped compile; and on Hopper the wider
-backward tiles give the narrower tiles' values on the warmed graphs. Inkling 2's layers make one call per batch row on
-the narrower tiles under every setting of the two flags, in the values of each row run alone."""
+backward tiles with the forward tiles give the narrower tiles' values on the warmed graphs, the forward tiles give
+FlexAttention's default forward's output, gradients and forward-only output, and one process unwarmed compiles as many
+graphs over sequences of batch shapes on the forward tiles as without them. Inkling 2's layers make one call per batch
+row on the narrower tiles under every setting of the two flags, in the values of each row run alone."""
 
 import contextlib
 import functools
@@ -24,7 +26,11 @@ from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.configuration_inkling2_loop as inkling2_loop_configuration
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.utils import counters as dynamo_counters
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention.inkling2_relative_flex import (
@@ -48,6 +54,7 @@ DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
+FORWARD_TILES = "HALO_INKLING2_FLEX_FORWARD_TILES"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's and Inkling-2-Small's attention.
 MINI = (24, 8, 128, 1024)
 SMALL = (48, 8, 128, 1024)
@@ -355,10 +362,14 @@ def _autograd_nodes(root) -> Counter:
     return names
 
 
-def _run_case(case: _Case, row: int | None = None, nodes: Counter | None = None) -> dict[str, torch.Tensor]:
+def _run_case(
+    case: _Case, row: int | None = None, nodes: Counter | None = None, *, train: bool = True
+) -> dict[str, torch.Tensor]:
     """The output and the input gradients of one call, its inputs laid out as the attention layers hand them over:
     transposed views of ``[batch, length, heads, width]`` tensors. With ``row``, the call takes that batch row alone;
-    ``nodes`` gathers the autograd nodes behind the output."""
+    ``nodes`` gathers the autograd nodes behind the output. With ``train`` off, the output of the call under
+    ``no_grad`` on inputs that need no gradient, as a reentrant checkpoint's first pass computes and runs them: a view
+    taken under ``no_grad`` of a leaf that needs one still needs one, and the compiled call guards on it."""
     heads, kv_heads, head_dim, extent = case.heads
     generator = torch.Generator(device=DEV).manual_seed(case.batch * 100_000 + case.length)
 
@@ -396,18 +407,23 @@ def _run_case(case: _Case, row: int | None = None, nodes: Counter | None = None)
         leaves = {name: t[row : row + 1].detach().requires_grad_(t.requires_grad) for name, t in leaves.items()}
         weights = weights[row : row + 1]
         attention_mask = None if attention_mask is None else attention_mask[row : row + 1]
-    out, _ = inkling2_relative_flex_attention(
-        _attention_layer(case.family),
-        leaves["query"].transpose(1, 2),
-        leaves["key"].transpose(1, 2),
-        leaves["value"].transpose(1, 2),
-        attention_mask,
-        head_dim**-0.5,
-        sliding_window=case.window,
-        position_bias=leaves["relative"].transpose(1, 2),
-        sinks=leaves["sinks"].transpose(1, 2).unsqueeze(-1),
-        position_ids=position_ids,
-    )
+    if not train:
+        leaves = {name: t.detach() for name, t in leaves.items()}
+    with torch.set_grad_enabled(train):
+        out, _ = inkling2_relative_flex_attention(
+            _attention_layer(case.family),
+            leaves["query"].transpose(1, 2),
+            leaves["key"].transpose(1, 2),
+            leaves["value"].transpose(1, 2),
+            attention_mask,
+            head_dim**-0.5,
+            sliding_window=case.window,
+            position_bias=leaves["relative"].transpose(1, 2),
+            sinks=leaves["sinks"].transpose(1, 2).unsqueeze(-1),
+            position_ids=position_ids,
+        )
+    if not train:
+        return {"output": out}
     if nodes is not None:
         nodes.update(_autograd_nodes(out.grad_fn))
     (out.float() * weights).sum().backward()
@@ -610,12 +626,12 @@ _ONE_CALL_CASES = (
 )
 
 
-def _warm(*geometries: tuple[int, int, int, int], mini: bool = True) -> None:
-    """The load-time warm-up, for bf16 attention calls of these heads, widths and relative extents on Inkling-2-Mini's
-    layers, or with ``mini`` off on Inkling 2's."""
+def _warm(*geometries: tuple[int, int, int, int], mini: bool = True, dtype: torch.dtype = torch.bfloat16) -> None:
+    """The load-time warm-up, for ``dtype`` attention calls of these heads, widths and relative extents on
+    Inkling-2-Mini's layers, or with ``mini`` off on Inkling 2's."""
     calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5, mini) for h, kv, d, e in geometries}
     with mock.patch.object(kernel, "_warmup_calls", lambda model: calls):
-        warm_inkling2_relative_flex_kernels(None, dtype=torch.bfloat16, device=torch.device(DEV))
+        warm_inkling2_relative_flex_kernels(None, dtype=dtype, device=torch.device(DEV))
 
 
 def check_one_call_matches_per_row_calls(metrics: dict) -> None:
@@ -938,12 +954,14 @@ _TILE_CASES = (
 
 
 def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
-    """On Hopper, after a fresh warm-up, every case of Inkling-2-Mini's attention runs on Hopper's tiles under
-    ``error_on_recompile``, compiling nothing, then on the narrower tiles: the output and the five input gradients hold
-    equal values, and the calls include one-row and several-row calls; elements that differ only in the sign of zero go
-    to ``metrics``. The controls: the first case on the narrower tiles compiles graphs of its own, so the tiles are a
-    guard and the two runs ran different kernels, and the comparison fails one ulp. On any other GPU the tiles are the
-    narrower ones and nothing is compared."""
+    """On Hopper, after a fresh warm-up on Hopper's tiles (its backward tiles and its forward tiles) and another on the
+    narrower backward tiles and FlexAttention's default forward, every case of Inkling-2-Mini's attention runs on both
+    under ``error_on_recompile``, compiling nothing: the output and the five input gradients hold equal values, and the
+    calls on Hopper's tiles include one-row and several-row calls; elements that differ only in the sign of zero go to
+    ``metrics``. Both warm-ups compile at the same length, so the backward's delta reduction, which Inductor compiles
+    outside the template and tunes by timing, is one tuned kernel on both sides and the comparison holds the tiles
+    alone. The controls: the narrower tiles' warm-up compiles graphs of its own, so the tiles are a guard, and the
+    comparison fails one ulp. On any other GPU the tiles are the narrower ones and nothing is compared."""
     tiles = kernel._resolve_kernel_options(torch.bfloat16, mini=True)
     metrics["hopper_tiles"] = int(tiles is kernel._HOPPER_KERNEL_OPTIONS)
     if tiles is not kernel._HOPPER_KERNEL_OPTIONS:
@@ -960,7 +978,8 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
         calls.append((query.shape[0], kwargs["kernel_options"]))
         return compiled_flex(query, key, value, **kwargs)
 
-    last, compiled_on_hopper_tiles, compiled_on_narrower_tiles = None, 0, None
+    narrower = mock.patch.object(kernel, "is_hopper_gpu", lambda: False)
+    last, compiled_after_warmup = None, 0
     torch._dynamo.reset()
     with (
         mock.patch.object(torch._dynamo.config, "recompile_limit", 64),
@@ -969,21 +988,22 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
         mock.patch.object(kernel, "_compiled_flex", counted),
     ):
         _warm(MINI)
+        before = _graphs_compiled()
+        with narrower:
+            _warm(MINI)
+        warmed_narrower = _graphs_compiled() - before
         for case in _TILE_CASES:
             try:
-                calls.clear()
                 before = _graphs_compiled()
                 with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+                    calls.clear()
                     wide = _run_case(case)
-                compiled_on_hopper_tiles += _graphs_compiled() - before
-                rows_per_call.update(call_rows for call_rows, _ in calls)
-                if any(options is not kernel._HOPPER_KERNEL_OPTIONS for _, options in calls):
-                    failures.append(f"{case.label()}: a call passed {[options for _, options in calls]}")
-                before = _graphs_compiled()
-                with mock.patch.object(kernel, "is_hopper_gpu", lambda: False):
-                    narrow = _run_case(case)
-                if compiled_on_narrower_tiles is None:
-                    compiled_on_narrower_tiles = _graphs_compiled() - before
+                    rows_per_call.update(call_rows for call_rows, _ in calls)
+                    if any(options is not kernel._HOPPER_KERNEL_OPTIONS for _, options in calls):
+                        failures.append(f"{case.label()}: a call passed {[options for _, options in calls]}")
+                    with narrower:
+                        narrow = _run_case(case)
+                compiled_after_warmup += _graphs_compiled() - before
             except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
                 failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
                 continue
@@ -996,22 +1016,150 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
             del wide, narrow
             torch.cuda.empty_cache()
     metrics["tiles_zero_sign_only"] = sum(zero_signs.values())
-    metrics["tiles_compiled_after_warmup"] = compiled_on_hopper_tiles
+    metrics["tiles_compiled_after_warmup"] = compiled_after_warmup
     log(
-        f"  {len(_TILE_CASES)} cases, {len(failures)} failure(s); calls of {sorted(rows_per_call)} rows; graphs "
-        f"compiled past the warm-up on Hopper's tiles {compiled_on_hopper_tiles}, on the narrower tiles' first case "
-        f"{compiled_on_narrower_tiles}; zero signs only {dict(zero_signs)}"
+        f"  {len(_TILE_CASES)} cases, {len(failures)} failure(s); calls of {sorted(rows_per_call)} rows on Hopper's "
+        f"tiles; graphs the narrower tiles' warm-up compiled {warmed_narrower}, past both warm-ups "
+        f"{compiled_after_warmup}; zero signs only {dict(zero_signs)}"
     )
     for failure in failures:
         log(f"    {failure}")
     assert last is not None, "no case ran"
-    assert compiled_on_narrower_tiles, "control: the narrower tiles ran on Hopper's graphs, so the tiles are no guard"
+    assert warmed_narrower, "control: the narrower tiles ran on Hopper's graphs, so the tiles are no guard"
     assert 1 in rows_per_call and max(rows_per_call) > 1, (
-        f"premise: one-row and several-row calls, got {rows_per_call}"
+        f"premise: one-row and several-row calls on Hopper's tiles, got {rows_per_call}"
     )
-    assert compiled_on_hopper_tiles == 0, f"Hopper's tiles compiled {compiled_on_hopper_tiles} graph(s) after warm-up"
+    assert compiled_after_warmup == 0, f"the cases compiled {compiled_after_warmup} graph(s) past the warm-ups"
     # The last case freezes the relative logits.
     _check_the_comparison(last["query"])
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+# Inkling-2-Mini calls for Hopper's forward tiles: rows short of a tile, the 64-query block, the window and the
+# relative extent, on and off their edges and past them; one row and several, calls of five rows and a last of one at
+# the budget; padded, packed and frozen inputs; and a few in fp16, whose calls take the same tiles.
+_FORWARD_TILE_CASES = (
+    *(
+        _Case(MINI, batch, length, window)
+        for batch, length, window in (
+            (1, 1, None),
+            (2, 2, WINDOW),
+            (3, 31, None),
+            (5, 63, WINDOW),
+            (7, 65, None),
+            (2, 127, WINDOW),
+            (3, 128, None),
+            (5, 129, WINDOW),
+            (3, 1000, None),
+            (5, 1025, WINDOW),
+            (16, 1024, WINDOW),
+            (1, 2051, None),
+            (1, 8192, WINDOW),
+            (1, 8192, None),
+        )
+    ),
+    _Case(MINI, 3, 1500, None, padding="left"),
+    _Case(MINI, 5, 1000, padding="right"),
+    _Case(MINI, 2, 129, padding="row"),
+    _Case(MINI, 2, 1500, documents=(500, 1, 999)),
+    _Case(MINI, 3, 1024, frozen="b"),
+    _Case(MINI, 16, 1024, dtype=torch.float16),
+    _Case(MINI, 3, 1000, None, dtype=torch.float16, padding="right"),
+    _Case(MINI, 1, 129, dtype=torch.float16),
+    _Case(MINI, 3, 1024, None, frozen="qb"),
+)
+
+
+def check_hopper_forward_tiles_match_the_default_forward(metrics: dict) -> None:
+    """On Hopper, after a fresh warm-up of Inkling-2-Mini's attention on the forward tiles and another with
+    ``HALO_INKLING2_FLEX_FORWARD_TILES`` off, each in bf16 and fp16, every case runs under ``error_on_recompile``,
+    compiling nothing, as a training call and as a forward-only call, on the forward tiles and then with the flag
+    off: the output, the five input gradients and the forward-only output hold equal values; elements that differ only
+    in the sign of zero go to ``metrics``. Both settings warm at the same length, so the backward's delta reduction,
+    which Inductor compiles outside the template and tunes by timing, is one tuned kernel on both sides and the
+    comparison holds the forward tiles alone. The controls: the warm-up with the flag off compiles graphs of its own,
+    so the forward tiles are a guard, and the comparison fails one ulp. On any other GPU the flag picks nothing: every
+    setting gives the narrower tiles."""
+    tiles = {}
+    for flag_value in ("1", "0"):
+        with flag(FORWARD_TILES, flag_value):
+            tiles[flag_value] = kernel._resolve_kernel_options(torch.bfloat16, mini=True)
+    metrics["forward_tiles"] = int(tiles["1"] is kernel._HOPPER_KERNEL_OPTIONS)
+    if tiles["1"] is not kernel._HOPPER_KERNEL_OPTIONS:
+        assert tiles == {"1": kernel._KERNEL_OPTIONS, "0": kernel._KERNEL_OPTIONS}, f"off Hopper: {tiles}"
+        log("  this GPU takes FlexAttention's default forward whatever the flag; nothing to compare")
+        return
+    assert tiles["0"] is kernel._HOPPER_BACKWARD_KERNEL_OPTIONS, f"premise: off, the backward tiles alone, not {tiles}"
+    failures: list[str] = []
+    zero_signs: Counter = Counter()
+    calls: list[tuple[int, dict]] = []
+    rows_per_call: set[int] = set()
+    compiled_flex = kernel._compiled_flex
+
+    def counted(query, key, value, **kwargs):
+        calls.append((query.shape[0], kwargs["kernel_options"]))
+        return compiled_flex(query, key, value, **kwargs)
+
+    def both_passes(case: _Case) -> dict[str, torch.Tensor]:
+        return {**_run_case(case), "forward_only": _run_case(case, train=False)["output"]}
+
+    last, compiled_after_warmup = None, 0
+    dtypes = sorted({case.dtype for case in _FORWARD_TILE_CASES}, key=str)
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(torch._dynamo.config, "recompile_limit", 64),
+        flag(ROW_SPLIT, "1"),
+        flag(ONE_CALL, "1"),
+        flag(FORWARD_TILES, "1"),
+        mock.patch.object(kernel, "_compiled_flex", counted),
+    ):
+        for dtype in dtypes:
+            _warm(MINI, dtype=dtype)
+        before = _graphs_compiled()
+        with flag(FORWARD_TILES, "0"):
+            for dtype in dtypes:
+                _warm(MINI, dtype=dtype)
+        warmed_off = _graphs_compiled() - before
+        for case in _FORWARD_TILE_CASES:
+            try:
+                before = _graphs_compiled()
+                with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+                    calls.clear()
+                    tiled = both_passes(case)
+                    rows_per_call.update(call_rows for call_rows, _ in calls)
+                    if any(options is not kernel._HOPPER_KERNEL_OPTIONS for _, options in calls):
+                        failures.append(f"{case.label()}: a call passed {[options for _, options in calls]}")
+                    with flag(FORWARD_TILES, "0"):
+                        default = both_passes(case)
+                compiled_after_warmup += _graphs_compiled() - before
+            except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+                failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+                continue
+            for name in default:
+                difference, count = _value_difference(tiled[name], default[name])
+                zero_signs[name] += count
+                if difference is not None:
+                    failures.append(f"{case.label()}: the forward tiles' {name}: {difference}")
+            last = tiled
+            del tiled, default
+            torch.cuda.empty_cache()
+    metrics["forward_tiles_zero_sign_only"] = sum(zero_signs.values())
+    metrics["forward_tiles_compiled_after_warmup"] = compiled_after_warmup
+    log(
+        f"  {len(_FORWARD_TILE_CASES)} cases, {len(failures)} failure(s); calls of {sorted(rows_per_call)} rows on "
+        f"the forward tiles; graphs the flag-off warm-up compiled {warmed_off}, past both warm-ups "
+        f"{compiled_after_warmup}; zero signs only {dict(zero_signs)}"
+    )
+    for failure in failures:
+        log(f"    {failure}")
+    assert last is not None, "no case ran"
+    assert warmed_off, "control: the flag off ran the forward tiles' graphs, so the forward tiles are no guard"
+    assert 1 in rows_per_call and max(rows_per_call) > 1, (
+        f"premise: one-row and several-row calls on the forward tiles, got {rows_per_call}"
+    )
+    assert compiled_after_warmup == 0, f"the cases compiled {compiled_after_warmup} graph(s) past the warm-ups"
+    # The last case freezes the query and the relative logits.
+    _check_the_comparison(last["key"])
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
@@ -1124,6 +1272,117 @@ def check_inkling2_runs_one_sliced_row_per_call(metrics: dict) -> None:
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
+# Job 37's sequences of (rows, length) batches one process may train on in turn. Unwarmed, the first two fill the flex
+# frame's cache up to Dynamo's recompile limit, and three rows of 1,500 tokens, which no sequence runs, need one more
+# entry; three Inkling-2-Mini sliding-layer calls at that length take the whole batch at once.
+_SEQUENCES = {
+    "blocks-8-first": ((16, 1024), (5, 4096), (1, 16384), (16, 1024)),
+    "short-to-long": ((1, 1024), (8, 2048), (2, 8192), (1, 32768)),
+    "blocks-24-first": ((1, 3000), (1, 128), (64, 256), (5, 1000)),
+}
+_NEW_POINT = (3, 1500)
+
+
+@functools.cache
+def _mini_layer(dtype: torch.dtype) -> torch.nn.Module:
+    """An attention layer of Inkling-2-Mini's own config on the kernel, in ``dtype``."""
+    config = inkling2_loop_configuration.Inkling2LoopTextConfig()
+    config._attn_implementation = INKLING2_RELATIVE_FLEX
+    return inkling2_loop_modeling.Inkling2LoopSlidingAttention(config, 0).to(DEV, dtype)
+
+
+def _mini_step(rows: int, length: int, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+    """A training step's two calls of one Inkling-2-Mini sliding layer over ``rows`` rows of ``length`` tokens, two
+    packed documents a row and the last row's tail padded, its inputs laid out as the layer hands them over: the
+    reentrant checkpoint's forward-only pass, then the recompute's training call and its backward. Returns the training
+    call's output and its five input gradients."""
+    heads, kv_heads, head_dim, extent = MINI
+    generator = torch.Generator(device=DEV).manual_seed(rows * 100_000 + length)
+
+    def leaf(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device=DEV, generator=generator).to(dtype).requires_grad_(True)
+
+    leaves = {
+        "query": leaf(rows, length, heads, head_dim),
+        "key": leaf(rows, length, kv_heads, head_dim),
+        "value": leaf(rows, length, kv_heads, head_dim),
+        "relative": leaf(rows, length, heads, extent),
+        "sinks": leaf(rows, length, heads),
+    }
+    weights = torch.randn(rows, length, heads, head_dim, device=DEV, generator=generator)
+    first = length - length // 3
+    position_ids = torch.cat([torch.arange(first), torch.arange(length - first)]).expand(rows, -1).contiguous().to(DEV)
+    attention_mask = torch.ones(rows, length, dtype=torch.long, device=DEV)
+    attention_mask[-1, length - max(1, length // 16) :] = 0
+    layer = _mini_layer(dtype)
+
+    def attend() -> torch.Tensor:
+        query, key, value, relative = (
+            (leaves[name] * 1).transpose(1, 2) for name in ("query", "key", "value", "relative")
+        )
+        out, _ = inkling2_relative_flex_attention(
+            layer,
+            query,
+            key,
+            value,
+            attention_mask,
+            layer.scaling,
+            sliding_window=layer.sliding_window,
+            position_bias=relative,
+            sinks=(leaves["sinks"] * 1).transpose(1, 2).unsqueeze(-1),
+            position_ids=position_ids,
+        )
+        return out
+
+    with torch.no_grad():
+        attend()
+    out = attend()
+    (out.float() * weights).sum().backward()
+    missing = [name for name, tensor in leaves.items() if tensor.grad is None]
+    assert not missing, f"no gradient reached {missing}"
+    return {"output": out.detach(), **{name: tensor.grad for name, tensor in leaves.items()}}
+
+
+def _cache_entries() -> tuple[int, int]:
+    """The compiled graphs Dynamo holds for FlexAttention's frame and the block mask's."""
+    return len(_debug_get_cache_entry_list(flex_attention)), len(_debug_get_cache_entry_list(create_block_mask))
+
+
+def check_forward_tiles_leave_the_unwarmed_compiles_as_they_were(metrics: dict) -> None:
+    """On Hopper, in one process unwarmed, as a single-card load leaves it: after a Dynamo reset each sequence and then
+    the new point run, each point a training step's two calls in bf16, once on the forward tiles and once with
+    ``HALO_INKLING2_FLEX_FORWARD_TILES`` off, the recompile limit raised so every compile counts. Each point compiles
+    as many graphs on the forward tiles as off them, and the flex and block-mask frames end each sequence holding as
+    many: the forward tiles add no kind of call to what a single-card run compiles mid-run, so they bring it no nearer
+    the recompile limit. The premise: each sequence's first point compiles. On any other GPU the flag picks nothing and
+    nothing is compared."""
+    if kernel._resolve_kernel_options(torch.bfloat16, mini=True) is not kernel._HOPPER_KERNEL_OPTIONS:
+        log("  this GPU takes FlexAttention's default forward whatever the flag; nothing to compare")
+        return
+    counts: dict[tuple[str, str], tuple[list[int], tuple[int, int]]] = {}
+    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ONE_CALL, "1"), flag(ROW_SPLIT, "1"):
+        for setting in ("1", "0"):
+            with flag(FORWARD_TILES, setting):
+                for name, sequence in _SEQUENCES.items():
+                    torch._dynamo.reset()
+                    compiled = []
+                    for point in (*sequence, _NEW_POINT):
+                        before = _graphs_compiled()
+                        _mini_step(*point, torch.bfloat16)
+                        compiled.append(_graphs_compiled() - before)
+                    counts[(setting, name)] = (compiled, _cache_entries())
+                    torch.cuda.empty_cache()
+    failures = []
+    for name in _SEQUENCES:
+        on, off = counts[("1", name)], counts[("0", name)]
+        log(f"  {name}: graphs per point and frames on the forward tiles {on}, off {off}")
+        metrics[f"unwarmed_flex_graphs_{name}"] = on[1][0]
+        assert on[0][0] and off[0][0], f"premise: {name}'s first point compiles"
+        if on != off:
+            failures.append(f"{name}: on the forward tiles {on}, off {off}")
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -1145,7 +1404,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "one_call_matches_per_row_calls", lambda: check_one_call_matches_per_row_calls(metrics))
     record_check(checks, "one_call_speed_and_memory", lambda: check_one_call_speed_and_memory(metrics))
-    # These three reset Dynamo, so no graph an earlier check compiled stands in for the warm-up.
+    # These five reset Dynamo, so no graph an earlier check compiled stands in for the warm-up.
     record_check(
         checks, "capped_calls_stay_on_the_warmed_graphs", lambda: check_capped_calls_stay_on_the_warmed_graphs(metrics)
     )
@@ -1155,7 +1414,17 @@ def run(ctx) -> dict:
         lambda: check_this_gpus_tiles_match_the_narrower_tiles(metrics),
     )
     record_check(
+        checks,
+        "hopper_forward_tiles_match_the_default_forward",
+        lambda: check_hopper_forward_tiles_match_the_default_forward(metrics),
+    )
+    record_check(
         checks, "inkling2_runs_one_sliced_row_per_call", lambda: check_inkling2_runs_one_sliced_row_per_call(metrics)
+    )
+    record_check(
+        checks,
+        "forward_tiles_leave_the_unwarmed_compiles_as_they_were",
+        lambda: check_forward_tiles_leave_the_unwarmed_compiles_as_they_were(metrics),
     )
     return {"checks": checks, "metrics": metrics}
 

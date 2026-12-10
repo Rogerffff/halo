@@ -49,7 +49,17 @@ _ATTENTION_CLASSES = (
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
 # Hopper's (SM90), for Inkling-2-Mini's layers: on an H200 their backward takes 19 to 26% less time on them, in the same
 # values. Measured on Hopper alone, they leave SM100 and every other architecture on the tiles above.
-_HOPPER_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32}
+_HOPPER_BACKWARD_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32}
+# With them, unless HALO_INKLING2_FLEX_FORWARD_TILES is off, Hopper's forward for the same layers: 64 queries a program
+# on 4 warps and 2 stages, where FlexAttention's 16-bit head_dim-128 default takes 128 on 8 warps and 3 stages. Each
+# query still sums over the same 64-key blocks in the same order, so the values hold; on an H200 the forward takes 3 to
+# 19% less time over Mini's call shapes.
+_HOPPER_KERNEL_OPTIONS = {
+    **_HOPPER_BACKWARD_KERNEL_OPTIONS,
+    "fwd_BLOCK_M": 64,
+    "fwd_num_warps": 4,
+    "fwd_num_stages": 2,
+}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -112,11 +122,16 @@ def _rows_per_call(length: int, heads: int, head_dim: int, extent: int) -> int:
 
 
 def _resolve_kernel_options(dtype: torch.dtype, *, mini: bool) -> dict[str, int] | None:
-    """The backward tiles of a call on ``dtype`` inputs on this process's GPU: ``None`` for FlexAttention's defaults on
-    fp32, Hopper's tiles for an Inkling-2-Mini layer on SM90, the narrower ones otherwise."""
+    """The tiles of a call on ``dtype`` inputs on this process's GPU: ``None`` for FlexAttention's defaults on fp32;
+    for an Inkling-2-Mini layer on SM90, Hopper's backward tiles and its forward tiles, or with
+    ``HALO_INKLING2_FLEX_FORWARD_TILES`` off the backward tiles alone; the narrower backward tiles otherwise."""
     if dtype == torch.float32:
         return None
-    return _HOPPER_KERNEL_OPTIONS if mini and is_hopper_gpu() else _KERNEL_OPTIONS
+    if not (mini and is_hopper_gpu()):
+        return _KERNEL_OPTIONS
+    if env_flag("HALO_INKLING2_FLEX_FORWARD_TILES", True):
+        return _HOPPER_KERNEL_OPTIONS
+    return _HOPPER_BACKWARD_KERNEL_OPTIONS
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:

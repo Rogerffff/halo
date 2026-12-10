@@ -43,6 +43,7 @@ DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 ROW_SPLIT = "HALO_INKLING2_FLEX_ROW_SPLIT"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
+FORWARD_TILES = "HALO_INKLING2_FLEX_FORWARD_TILES"
 # One attention call's query and key-value heads, head width and relative extent.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 4, 2, 16, 16
 # A values check passes an element within this many epsilons of its dtype, times the reference tensor's largest
@@ -1125,19 +1126,27 @@ def test_a_one_row_warmup_leaves_one_call_over_several_rows_to_compile(monkeypat
             model(input_ids=_ids(model, 3, 200), use_cache=False)
 
 
+def _hopper_tiles(forward: str):
+    """The options an Inkling-2-Mini layer takes on Hopper under ``HALO_INKLING2_FLEX_FORWARD_TILES=forward``."""
+    return kernel._HOPPER_KERNEL_OPTIONS if forward == "1" else kernel._HOPPER_BACKWARD_KERNEL_OPTIONS
+
+
+@pytest.mark.parametrize("forward", ["1", "0"], ids=["forward tiles", "forward tiles off"])
 @pytest.mark.parametrize(
     ("capability", "hopper"),
     [((9, 0), True), ((10, 0), False), ((10, 3), False), ((8, 0), False), ((12, 0), False), (None, False)],
     ids=["sm90", "sm100", "sm103", "sm80", "sm120", "no-cuda"],
 )
-def test_the_backward_tiles_follow_the_architecture(monkeypatch, capability, hopper):
-    """Inkling-2-Mini's layers take Hopper's wider tiles on Hopper; SM100, SM103, an architecture with no tiles of its
-    own and a host without CUDA keep the narrower ones, and so does every other layer everywhere; fp32 keeps
-    FlexAttention's defaults everywhere."""
+def test_the_tiles_follow_the_architecture(monkeypatch, capability, hopper, forward):
+    """Inkling-2-Mini's layers take Hopper's wider backward tiles on Hopper, with its forward tiles unless
+    ``HALO_INKLING2_FLEX_FORWARD_TILES`` is off; SM100, SM103, an architecture with no tiles of its own and a host
+    without CUDA keep the narrower backward tiles and FlexAttention's default forward whatever the flag, and so does
+    every other layer everywhere; fp32 keeps FlexAttention's defaults everywhere."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: capability is not None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    assert kernel._HOPPER_KERNEL_OPTIONS != kernel._KERNEL_OPTIONS, "premise: two sets of tiles"
-    expected = kernel._HOPPER_KERNEL_OPTIONS if hopper else kernel._KERNEL_OPTIONS
+    monkeypatch.setenv(FORWARD_TILES, forward)
+    assert kernel._HOPPER_BACKWARD_KERNEL_OPTIONS != kernel._KERNEL_OPTIONS, "premise: two sets of tiles"
+    expected = _hopper_tiles(forward) if hopper else kernel._KERNEL_OPTIONS
     for dtype in (torch.bfloat16, torch.float16):
         assert kernel._resolve_kernel_options(dtype, mini=True) is expected
         assert kernel._resolve_kernel_options(dtype, mini=False) is kernel._KERNEL_OPTIONS
@@ -1145,16 +1154,31 @@ def test_the_backward_tiles_follow_the_architecture(monkeypatch, capability, hop
     assert kernel._resolve_kernel_options(torch.float32, mini=False) is None
 
 
+def test_hoppers_forward_tiles_keep_each_querys_key_blocks():
+    """Hopper's options are its backward tiles plus forward-only options (``fwd_``, which FlexAttention's backward
+    lowering drops) that leave the forward's key block, ``BLOCK_N``, at the default: each query's online softmax and
+    its probability-value products then run over the same key blocks in the same order, the values' premise. Red if
+    the forward options touch a backward tile or the key block."""
+    backward = kernel._HOPPER_BACKWARD_KERNEL_OPTIONS
+    forward = {key: value for key, value in kernel._HOPPER_KERNEL_OPTIONS.items() if key not in backward}
+    assert {key: kernel._HOPPER_KERNEL_OPTIONS[key] for key in backward} == backward
+    assert forward and all(key.startswith("fwd_") for key in forward), forward
+    assert not {"fwd_BLOCK_N", "BLOCK_N"} & set(kernel._HOPPER_KERNEL_OPTIONS), kernel._HOPPER_KERNEL_OPTIONS
+
+
 @pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("forward", ["1", "0"], ids=["forward tiles", "forward tiles off"])
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("hopper", [True, False], ids=["sm90", "other"])
-def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper, family):
-    """The warm-up and a training and a scoring step pass every call the layer's tiles on this GPU: Hopper's on an
-    Inkling-2-Mini layer on Hopper, the narrower ones otherwise. On CUDA a step on other tiles than the warm-up's
-    compiles anew, the GPU test's control; the eager backend of a CPU run leaves them unguarded."""
+def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper, family, forward):
+    """The warm-up and a training and a scoring step pass every call the layer's tiles on this GPU: Hopper's, with its
+    forward tiles as ``HALO_INKLING2_FLEX_FORWARD_TILES`` says, on an Inkling-2-Mini layer on Hopper, the narrower ones
+    otherwise. On CUDA a step on other tiles than the warm-up's compiles anew, the GPU test's control; the eager
+    backend of a CPU run leaves them unguarded."""
     monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setenv(FORWARD_TILES, forward)
     mini = family == MINI
-    expected = kernel._HOPPER_KERNEL_OPTIONS if hopper and mini else kernel._KERNEL_OPTIONS
+    expected = _hopper_tiles(forward) if hopper and mini else kernel._KERNEL_OPTIONS
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     options: list = []
