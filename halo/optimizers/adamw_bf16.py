@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -57,9 +58,10 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# sm_90 (H100, H200), sm_100 (B200) and sm_103 (B300), where the multi-tensor launch is measured. Elsewhere, or under
+# HALO_ADAMW_BF16_MULTI_TENSOR_LAUNCH=0, each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone
+# tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -325,7 +327,10 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    if (
+        env_flag("HALO_ADAMW_BF16_MULTI_TENSOR_LAUNCH", True)
+        and torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+    ):
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
@@ -388,7 +393,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_90/100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
