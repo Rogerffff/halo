@@ -24,9 +24,8 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import softcapped_glu as kernels
-from halo.kernels.rounded_arithmetic import tanh_keeping_subnormals
+from halo.kernels.rounded_arithmetic import sigmoid_rn, tanh_keeping_subnormals
 from halo.kernels.softcapped_glu import (
-    _sigmoid,
     _softcapped_glu_tanh_grad,
     _softcapped_glu_terms,
     softcapped_glu,
@@ -112,7 +111,7 @@ def _transcendental_probe(x_ptr, tanh_ptr, sigmoid_ptr, n, BLOCK: tl.constexpr):
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
     tl.store(tanh_ptr + offs, tanh_keeping_subnormals(x), mask=mask)
-    tl.store(sigmoid_ptr + offs, _sigmoid(x), mask=mask)
+    tl.store(sigmoid_ptr + offs, sigmoid_rn(x), mask=mask)
 
 
 @triton.jit

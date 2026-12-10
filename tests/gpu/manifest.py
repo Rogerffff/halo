@@ -615,6 +615,8 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_causal_depthwise_conv.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),
+    # 900s: the tiny models' rows compile inkling2_relative_flex's graphs for each row shape.
+    "kernels/test_sigmoid_gate.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900),
     # 900s: three premises sweep every fp32 bit pattern, about 2**32 inputs each.
     "kernels/test_head_vector_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),

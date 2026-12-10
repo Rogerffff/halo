@@ -18,6 +18,9 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 # One `<id>:<controllers>:<path>` line per hierarchy (v2's has no controllers).
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
+# Per CUDA device index, whether it is Hopper, as ``is_hopper_process`` read it once CUDA had initialized.
+_hopper_devices: dict[int, bool] = {}
+
 
 def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
@@ -39,6 +42,20 @@ def is_blackwell_gpu() -> bool:
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def is_hopper_process() -> bool:
+    """Whether the current CUDA device (``torch.cuda.current_device()``, a rank's own under torchrun) is Hopper (SM90),
+    for a kernel gate that runs on every call. Once CUDA has initialized, each device's answer is read once and kept;
+    before that nothing is kept and the answer is :func:`is_hopper_gpu`'s (False on a host without CUDA). A caller
+    asks only for a call whose tensors are on CUDA, so a CPU call never reaches the driver."""
+    if not torch.cuda.is_initialized():
+        return is_hopper_gpu()
+    device = torch.cuda.current_device()
+    hopper = _hopper_devices.get(device)
+    if hopper is None:
+        hopper = _hopper_devices[device] = is_hopper_gpu()
+    return hopper
 
 
 def supports_flash_attention() -> bool:

@@ -136,10 +136,11 @@ changes.
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/models/families/inkling2.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/softcapped_glu.py`, `halo/models/families/inkling2_softcapped_glu.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
-| `halo/kernels/rounded_arithmetic.py`, `halo/kernels/unweighted_rms_norm.py` | `agent-docs/models/inkling2.md` |
+| `halo/kernels/rounded_arithmetic.py`, `halo/kernels/unweighted_rms_norm.py`, `halo/kernels/launch_layout.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/block_attention_residual.py`, `halo/models/families/inkling2_block_residual.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/tanh_gated_mix.py`, `halo/models/families/inkling2_message_gate.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/head_vector_norm.py`, `halo/models/families/inkling2_head_norm.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
+| `halo/kernels/sigmoid_gate.py`, `halo/models/families/inkling2_output_gate.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/kernels/causal_depthwise_conv.py`, `halo/models/families/inkling2_short_convolution.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
 | `halo/model_loading/parallel/frozen_experts.py`, `halo/distributed/expert_parallel/moe_layer/frozen_banks.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Frozen expert banks); a family's release layout also its `agent-docs/models/` page |
 | `halo/model_loading/checkpoint_coverage.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`; the full-weight loads under accelerate FSDP also `agent-docs/parallelism/data-parallelism.md` |

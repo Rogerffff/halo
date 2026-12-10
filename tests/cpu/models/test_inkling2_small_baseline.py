@@ -19,6 +19,7 @@ from halo.models.families import inkling2 as family
 from halo.models.families import inkling2_block_residual as block_residual
 from halo.models.families import inkling2_head_norm as head_norm
 from halo.models.families import inkling2_message_gate as message_gate
+from halo.models.families import inkling2_output_gate as output_gate
 from halo.models.families import inkling2_short_convolution as short_convolution
 from halo.models.families import inkling2_softcapped_glu as softcapped_glu
 from halo.models.families.inkling2 import (
@@ -46,6 +47,7 @@ KNOBS = (
     "HALO_SOFTCAPPED_GLU",
     "HALO_SHORT_CONVOLUTION_KERNELS",
     "HALO_INKLING2_NORM_KERNELS",
+    "HALO_INKLING2_OUTPUT_GATE_KERNELS",
 )
 # (module, name) of each check that admits a call to one of Halo's kernels, where the patched forwards look it up.
 PREDICATES = (
@@ -54,6 +56,7 @@ PREDICATES = (
     (softcapped_glu, "is_softcapped_glu_fusable"),
     (short_convolution, "is_short_convolution_fusable"),
     (head_norm, "is_head_norm_fusable"),
+    (output_gate, "is_output_gate_fusable"),
 )
 # (module, name, stand-in) of each kernel entry point a patched forward calls, the stand-in off the reference's values.
 KERNEL_ENTRIES = (
@@ -69,6 +72,7 @@ KERNEL_ENTRIES = (
     (short_convolution, "causal_depthwise_conv", lambda x, weight, mask, divisor: 2 * x),
     (head_norm, "head_vector_l2_clip", lambda x, threshold, scale=None, tau=None: 2 * x),
     (head_norm, "head_vector_rms_norm", lambda x, eps: 2 * x),
+    (output_gate, "sigmoid_gate", lambda x, gate: 2 * x),
 )
 # (module, name) of each warm-up's compiling call.
 KERNEL_WARMERS = (
@@ -77,13 +81,28 @@ KERNEL_WARMERS = (
     (softcapped_glu, "warm_softcapped_glu_kernels"),
     (short_convolution, "warm_causal_depthwise_conv_kernels"),
     (head_norm, "warm_head_vector_norm_kernels"),
+    (output_gate, "warm_sigmoid_gate_kernels"),
 )
 WARMUP_LOGGERS = {module.__name__ for module, _ in KERNEL_WARMERS}
+# The family modules whose kernels serve Hopper alone.
+HOPPER_GATED = (output_gate,)
+# The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
+KERNEL_CLASSES = (
+    "SoftcappedSwiGLU",
+    "L2Clip",
+    "ScaledL2Clip",
+    "LogScaledL2Clip",
+    "UnweightedRMSNorm",
+    "GatedOutputProjection",
+)
 
 
 @pytest.fixture(autouse=True)
 def _patched(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    # The kernels gated to Hopper see one, so Mini's control reaches them on a host without a GPU.
+    for module in HOPPER_GATED:
+        monkeypatch.setattr(module, "is_hopper_process", lambda: True)
     for knob in KNOBS:
         monkeypatch.setenv(knob, "1")
     apply_inkling2_patches()
@@ -120,10 +139,10 @@ def test_smalls_classes_carry_the_baseline_forwards_or_upstreams():
     assert inspect.getclosurevars(convolution).nonlocals["single_document"] is UPSTREAM_SHORT_CONVOLUTION_FORWARD
     dynamic = cls("DynamicShortConvolution").forward.__wrapped__
     assert dynamic.__code__ is build_dynamic_short_convolution_forward(None).__wrapped__.__code__
-    for name in ("SoftcappedSwiGLU", "L2Clip", "ScaledL2Clip", "LogScaledL2Clip", "UnweightedRMSNorm"):
+    for name in KERNEL_CLASSES:
         assert _is_upstreams(cls(name).forward, inkling2_modeling), name
     mini = functools.partial(_class, inkling2_loop_modeling, "Inkling2Loop")
-    for name in ("SoftcappedSwiGLU", "L2Clip", "ScaledL2Clip", "LogScaledL2Clip", "UnweightedRMSNorm"):
+    for name in KERNEL_CLASSES:
         assert not _is_upstreams(mini(name).forward, inkling2_loop_modeling), name
     mini_convolution = mini("ShortConvolution").forward.__wrapped__
     assert (

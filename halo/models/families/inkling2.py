@@ -1,8 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and the block and message attention residuals as plain matmuls. Mini's
-copies alone run on Halo's kernels where a call allows: the residuals' backward, the message gates, a static
-convolution's rows holding one document, the softcapped SwiGLU and the head-vector norms."""
+copies alone run on Halo's kernels where a call allows, the forwards ``_mini_kernel_forwards`` builds."""
 
 from __future__ import annotations
 
@@ -32,6 +31,7 @@ from halo.models.families.inkling2_message_gate import (
     is_message_gate_fusable,
     warm_message_gate,
 )
+from halo.models.families.inkling2_output_gate import build_output_gate_forward, warm_output_gates
 from halo.models.families.inkling2_short_convolution import (
     build_dynamic_short_convolution_forward,
     build_short_convolution_forward,
@@ -53,6 +53,7 @@ UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distan
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
 UPSTREAM_LOOP_SOFTCAPPED_SWIGLU_FORWARD = inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU.forward
+UPSTREAM_LOOP_GATED_OUTPUT_PROJECTION_FORWARD = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection.forward
 UPSTREAM_LOOP_SHORT_CONVOLUTION_FORWARD = inkling2_loop_modeling.Inkling2LoopShortConvolution.forward
 UPSTREAM_HEAD_NORM_FORWARDS = {
     f"Inkling2Loop{name}": getattr(inkling2_loop_modeling, f"Inkling2Loop{name}").forward
@@ -247,6 +248,9 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
     verify_upstream_parameters(
         cls("SoftcappedSwiGLU").forward, ("self", "gate", "up"), "build_softcapped_swiglu_forward"
     )
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward, ("self", "attn_output", "hidden_states"), "build_output_gate_forward"
+    )
     for name, parameters, build in HEAD_NORM_FORWARDS:
         verify_upstream_parameters(cls(name).forward, parameters, build.__name__)
     return {
@@ -257,6 +261,7 @@ def _mini_kernel_forwards(baseline: dict) -> dict:
             build_short_convolution_kernel_forward(cls("ShortConvolution").forward)
         ),
         "SoftcappedSwiGLU": build_softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward),
+        "GatedOutputProjection": build_output_gate_forward(cls("GatedOutputProjection").forward),
         **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS},
         **{name: build_value_norm_marking_forward(baseline[name]) for name in _DECODER_LAYERS + _LOOP_DECODER_LAYERS},
     }
@@ -280,6 +285,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_softcapped_swiglu)
     register_kernel_warmup(warm_short_convolutions)
     register_kernel_warmup(warm_head_norms)
+    register_kernel_warmup(warm_output_gates)
     if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
         _patch_module(
             inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)

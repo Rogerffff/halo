@@ -35,6 +35,14 @@ def div_rn(a, b):
 
 
 @triton.jit
+def sigmoid_rn(x):
+    """torch's CUDA sigmoid, ``1 / (1 + exp(-x))``. A subnormal ``exp(-x)`` the flush zeroes leaves ``1 + exp(-x)`` at
+    1 either way."""
+    one = tl.full([], 1.0, tl.float32)
+    return div_rn(one, add_rn(one, libdevice.exp(-x)))
+
+
+@triton.jit
 def fma_rn(a, b, c):
     return tl.inline_asm_elementwise(
         "fma.rn.f32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c], dtype=tl.float32, is_pure=True, pack=1

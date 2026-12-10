@@ -95,6 +95,8 @@ the default.
   - `HALO_INKLING2_MESSAGE_GATE_KERNELS=0`: the message gates of Inkling-2-Mini.
   - `HALO_INKLING2_NORM_KERNELS=0`: the query, key, value and relative-state norms
     of Inkling-2-Mini.
+  - `HALO_INKLING2_OUTPUT_GATE_KERNELS=0`: the attention output gates of
+    Inkling-2-Mini.
   - `HALO_SHORT_CONVOLUTION_KERNELS=0`: the static short convolutions of
     Inkling-2-Mini.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of

@@ -11,10 +11,17 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.language.extra import libdevice
 
+from halo.kernels.launch_layout import as_rows
 from halo.kernels.lowp.fake_quant_triton import mul_rn
-from halo.kernels.rounded_arithmetic import add_rn, div_rn, fma_rn, fp32_reciprocal, sub_rn, tanh_keeping_subnormals
+from halo.kernels.rounded_arithmetic import (
+    add_rn,
+    fma_rn,
+    fp32_reciprocal,
+    sigmoid_rn,
+    sub_rn,
+    tanh_keeping_subnormals,
+)
 
 # One program's tile: columns, a power of two as ``tl.arange`` takes, and rows.
 _BLOCK_M = 128
@@ -27,21 +34,13 @@ SUPPORTED_DTYPES = (torch.bfloat16,)
 
 
 @triton.jit
-def _sigmoid(x):
-    """torch's CUDA sigmoid, ``1 / (1 + exp(-x))``. A subnormal ``exp(-x)`` the flush zeroes leaves ``1 + exp(-x)`` at
-    1 either way."""
-    one = tl.full([], 1.0, tl.float32)
-    return div_rn(one, add_rn(one, libdevice.exp(-x)))
-
-
-@triton.jit
 def _softcapped_glu_terms(gate, up, gate_cap, inv_gate_cap, up_cap, inv_up_cap):
     """``t``, ``gate_cap * t``, ``sigmoid(gate)``, their product, ``tu`` and ``up_cap * tu``, for ``t = tanh(gate /
     gate_cap)`` and ``tu = tanh(up / up_cap)``: torch's CUDA division by a Python scalar multiplies by its fp32
     reciprocal."""
     t = tanh_keeping_subnormals(mul_rn(gate, inv_gate_cap))
     sg = mul_rn(t, gate_cap)
-    s = _sigmoid(gate)
+    s = sigmoid_rn(gate)
     tu = tanh_keeping_subnormals(mul_rn(up, inv_up_cap))
     return t, sg, s, mul_rn(sg, s), tu, mul_rn(tu, up_cap)
 
@@ -145,11 +144,6 @@ def _fp32_scalars(cap: float) -> tuple[float, float]:
     return torch.tensor(cap, dtype=torch.float32).item(), fp32_reciprocal(cap)
 
 
-def _as_rows(t: torch.Tensor) -> torch.Tensor:
-    """``[rows, width]`` with unit column stride, a view where the layout allows."""
-    return (t if t.stride(-1) == 1 else t.contiguous()).reshape(-1, t.shape[-1])
-
-
 def _grid(n_rows: int, width: int) -> tuple[int, int]:
     return triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M)
 
@@ -158,7 +152,7 @@ def _forward(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: floa
     out = torch.empty(gate.shape, device=gate.device, dtype=gate.dtype)
     if out.numel() == 0:
         return out
-    gate_rows, up_rows = _as_rows(gate), _as_rows(up)
+    gate_rows, up_rows = as_rows(gate), as_rows(up)
     n_rows, width = gate_rows.shape
     _softcapped_glu_fwd_kernel[_grid(n_rows, width)](
         gate_rows,
@@ -183,7 +177,7 @@ def _backward(
     dup = torch.empty(up.shape, device=up.device, dtype=up.dtype)
     if dgate.numel() == 0:
         return dgate, dup
-    gate_rows, up_rows, dout_rows = _as_rows(gate), _as_rows(up), _as_rows(grad_out)
+    gate_rows, up_rows, dout_rows = as_rows(gate), as_rows(up), as_rows(grad_out)
     n_rows, width = gate_rows.shape
     _softcapped_glu_bwd_kernel[_grid(n_rows, width)](
         gate_rows,
