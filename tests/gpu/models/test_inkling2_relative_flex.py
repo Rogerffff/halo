@@ -12,8 +12,10 @@ the relative-gradient budget when calls keep to it; calls capped to the 32-bit i
 call's and per-row calls' values on the warmed graphs, where the same batches uncapped compile; and on Hopper the wider
 backward tiles with the forward tiles give the narrower tiles' values on the warmed graphs, the forward tiles give
 FlexAttention's default forward's output, gradients and forward-only output, and one process unwarmed compiles as many
-graphs over sequences of batch shapes on the forward tiles as without them. Inkling 2's layers make one call per batch
-row on the narrower tiles under every setting of the two flags, in the values of each row run alone."""
+graphs over sequences of batch shapes on the forward tiles as without them. Each kernel switch, warmed cold on each
+setting, has the backward's delta reductions take the same launch configs on both and gives equal values. Inkling 2's
+layers make one call per batch row on the narrower tiles under every setting of the two flags, in the values of each
+row run alone."""
 
 import contextlib
 import functools
@@ -21,6 +23,7 @@ import os
 import statistics
 import time
 from collections import Counter
+from collections.abc import Callable
 from typing import NamedTuple
 from unittest import mock
 
@@ -30,6 +33,8 @@ import transformers.models.inkling2_loop.configuration_inkling2_loop as inkling2
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.utils import counters as dynamo_counters
+from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+from torch._inductor.utils import fresh_cache
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from halo.models.attention import inkling2_relative_flex as kernel
@@ -1291,11 +1296,14 @@ def _mini_layer(dtype: torch.dtype) -> torch.nn.Module:
     return inkling2_loop_modeling.Inkling2LoopSlidingAttention(config, 0).to(DEV, dtype)
 
 
-def _mini_step(rows: int, length: int, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+def _mini_step(
+    rows: int, length: int, dtype: torch.dtype, contiguous: dict[str, bool] | None = None
+) -> dict[str, torch.Tensor]:
     """A training step's two calls of one Inkling-2-Mini sliding layer over ``rows`` rows of ``length`` tokens, two
     packed documents a row and the last row's tail padded, its inputs laid out as the layer hands them over: the
     reentrant checkpoint's forward-only pass, then the recompute's training call and its backward. Returns the training
-    call's output and its five input gradients."""
+    call's output and its five input gradients. ``contiguous`` receives, per input but the sinks, whether its gradient
+    reaches the ``[rows, length, heads, width]`` tensor the call's input views as heads contiguous."""
     heads, kv_heads, head_dim, extent = MINI
     generator = torch.Generator(device=DEV).manual_seed(rows * 100_000 + length)
 
@@ -1317,9 +1325,11 @@ def _mini_step(rows: int, length: int, dtype: torch.dtype) -> dict[str, torch.Te
     layer = _mini_layer(dtype)
 
     def attend() -> torch.Tensor:
-        query, key, value, relative = (
-            (leaves[name] * 1).transpose(1, 2) for name in ("query", "key", "value", "relative")
-        )
+        staged = {name: leaves[name] * 1 for name in ("query", "key", "value", "relative")}
+        if contiguous is not None and torch.is_grad_enabled():
+            for name, tensor in staged.items():
+                tensor.register_hook(lambda grad, name=name: contiguous.__setitem__(name, grad.is_contiguous()))
+        query, key, value, relative = (tensor.transpose(1, 2) for tensor in staged.values())
         out, _ = inkling2_relative_flex_attention(
             layer,
             query,
@@ -1348,21 +1358,43 @@ def _cache_entries() -> tuple[int, int]:
     return len(_debug_get_cache_entry_list(flex_attention)), len(_debug_get_cache_entry_list(create_block_mask))
 
 
-def check_forward_tiles_leave_the_unwarmed_compiles_as_they_were(metrics: dict) -> None:
-    """On Hopper, in one process unwarmed, as a single-card load leaves it: after a Dynamo reset each sequence and then
-    the new point run, each point a training step's two calls in bf16, once on the forward tiles and once with
-    ``HALO_INKLING2_FLEX_FORWARD_TILES`` off, the recompile limit raised so every compile counts. Each point compiles
-    as many graphs on the forward tiles as off them, and the flex and block-mask frames end each sequence holding as
-    many: the forward tiles add no kind of call to what a single-card run compiles mid-run, so they bring it no nearer
-    the recompile limit. The premise: each sequence's first point compiles. On any other GPU the flag picks nothing and
-    nothing is compared."""
-    if kernel._resolve_kernel_options(torch.bfloat16, mini=True) is not kernel._HOPPER_KERNEL_OPTIONS:
-        log("  this GPU takes FlexAttention's default forward whatever the flag; nothing to compare")
+class _Switch(NamedTuple):
+    """A kernel switch whose two settings must give equal values: its name in checks and metrics, its ``HALO_``
+    variable, and whether this GPU's 16-bit Inkling-2-Mini calls take its on setting, read with it on."""
+
+    name: str
+    env: str
+    takes_effect: Callable[[], bool]
+
+
+_FORWARD_TILES_SWITCH = _Switch(
+    "forward_tiles",
+    FORWARD_TILES,
+    lambda: kernel._resolve_kernel_options(torch.bfloat16, mini=True) is kernel._HOPPER_KERNEL_OPTIONS,
+)
+
+
+def _takes_effect(switch: _Switch) -> bool:
+    with flag(switch.env, "1"):
+        if switch.takes_effect():
+            return True
+    log(f"  {switch.env} takes no effect on this GPU; nothing to compare")
+    return False
+
+
+def check_switch_leaves_the_unwarmed_compiles_as_they_were(metrics: dict, switch: _Switch) -> None:
+    """On Hopper, in one process with no warm-up: after a Dynamo reset each sequence and then the new point run, each
+    point a training step's two calls in bf16, once with ``switch`` on and once off, the recompile limit raised so
+    every compile counts. Each point compiles as many graphs on as off, and the flex and block-mask frames end each
+    sequence holding as many: the switch adds no kind of call to what an unwarmed run compiles mid-run, so it brings
+    it no nearer the recompile limit. The premise: each sequence's first point compiles. Where the switch takes no
+    effect nothing is compared."""
+    if not _takes_effect(switch):
         return
     counts: dict[tuple[str, str], tuple[list[int], tuple[int, int]]] = {}
     with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ONE_CALL, "1"), flag(ROW_SPLIT, "1"):
         for setting in ("1", "0"):
-            with flag(FORWARD_TILES, setting):
+            with flag(switch.env, setting):
                 for name, sequence in _SEQUENCES.items():
                     torch._dynamo.reset()
                     compiled = []
@@ -1375,12 +1407,170 @@ def check_forward_tiles_leave_the_unwarmed_compiles_as_they_were(metrics: dict) 
     failures = []
     for name in _SEQUENCES:
         on, off = counts[("1", name)], counts[("0", name)]
-        log(f"  {name}: graphs per point and frames on the forward tiles {on}, off {off}")
-        metrics[f"unwarmed_flex_graphs_{name}"] = on[1][0]
+        log(f"  {name}: graphs per point and frames with {switch.env} on {on}, off {off}")
+        metrics[f"{switch.name}_unwarmed_flex_graphs_{name}"] = on[1][0]
         assert on[0][0] and off[0][0], f"premise: {name}'s first point compiles"
         if on != off:
-            failures.append(f"{name}: on the forward tiles {on}, off {off}")
+            failures.append(f"{name}: with {switch.env} on {on}, off {off}")
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+def check_switch_hands_back_uncopied_gradients(
+    switch: _Switch, names: tuple[str, ...], points: tuple[tuple[int, int], ...]
+) -> None:
+    """On Hopper, a bf16 training step of Inkling-2-Mini's attention at each of ``points`` with ``switch`` on and then
+    off: on, the gradients of the inputs ``names`` reach the ``[rows, length, heads, width]`` tensors the layer views
+    as heads contiguous; off, they arrive transposed, so the switch changes the layout the layer's backward reads.
+    Where the switch takes no effect nothing is compared."""
+    if not _takes_effect(switch):
+        return
+    failures = []
+    with flag(ONE_CALL, "1"), flag(ROW_SPLIT, "1"):
+        for point in points:
+            arrived: dict[str, dict[str, bool]] = {"1": {}, "0": {}}
+            for setting, layouts in arrived.items():
+                with flag(switch.env, setting):
+                    _mini_step(*point, torch.bfloat16, layouts)
+            on, off = ({name: layouts[name] for name in names} for layouts in arrived.values())
+            log(f"  {point}: contiguous with {switch.env} on {on}, off {off}")
+            if not all(on.values()) or any(off.values()):
+                failures.append(f"{point}: contiguous gradients on {on}, off {off}")
+            torch.cuda.empty_cache()
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+def _is_delta_reduction(autotuner: CachingAutotuner) -> bool:
+    """Whether ``autotuner`` runs the attention backward's delta reduction: the persistent reduction over the head
+    width that Inductor compiles outside the FlexAttention template and tunes by timing at its first launch."""
+    hints = autotuner.size_hints or {}
+    return "PERSISTENT_REDUCTION" in str(autotuner.heuristic_type) and hints.get("r0_") == MINI[2]
+
+
+# XBLOCK 8 and 32 sum each row of a delta reduction in one order and XBLOCK 1 in another (one H200, launch configs
+# forced on one graph), so two delta reductions give the same bits when their block sizes fall in one class.
+_DELTA_CLASSES = {1: "XBLOCK 1", 8: "XBLOCK 8 or 32", 32: "XBLOCK 8 or 32"}
+
+
+class _DeltaChoice(NamedTuple):
+    """One delta reduction's first-launch timing: its ``size_hints`` rows, the XBLOCK it took and each candidate's
+    milliseconds."""
+
+    rows: int
+    xblock: int
+    milliseconds: dict[int, float]
+
+
+@contextlib.contextmanager
+def _delta_choices(choices: list[_DeltaChoice]):
+    """Inside, each delta reduction's first-launch timing appends its ``_DeltaChoice`` to ``choices``."""
+    benchmark = CachingAutotuner.benchmark_all_configs
+
+    def timed(autotuner, *args, **kwargs):
+        timings = benchmark(autotuner, *args, **kwargs)
+        if _is_delta_reduction(autotuner):
+            # As autotune_to_one_config picks: the first of the fastest.
+            chosen = min(timings, key=timings.get)
+            milliseconds = {launcher.config.kwargs["XBLOCK"]: ms for launcher, ms in timings.items()}
+            choices.append(_DeltaChoice(autotuner.size_hints["x"], chosen.config.kwargs["XBLOCK"], milliseconds))
+        return timings
+
+    with mock.patch.object(CachingAutotuner, "benchmark_all_configs", timed):
+        yield
+
+
+def check_switch_keeps_the_delta_choice_and_the_values(metrics: dict, switch: _Switch) -> None:
+    """On Hopper, after a Dynamo reset, Inkling-2-Mini's attention warmed in each dtype of the forward-tile cases with
+    ``switch`` on, and again with it off, each warm-up in Inductor cache directories of its own (``fresh_cache``), so
+    each setting compiles its graphs and times its backward's delta reductions anew at the same length. A delta
+    reduction, which Inductor compiles outside the FlexAttention template, takes the fastest of its XBLOCK candidates
+    at its first launch, and XBLOCK 1 sums a row in another order than 8 and 32: both settings' delta reductions take
+    block sizes of one class (``_DELTA_CLASSES``), each logged with its candidates' times. Then every forward-tile case
+    runs under ``error_on_recompile``, compiling nothing, as a training call and as a forward-only call with the
+    switch on and then off: the output, the five input gradients and the forward-only output hold equal values;
+    elements that differ only in the sign of zero go to ``metrics``. Values that differ while the classes differ are
+    reported apart, as the timing's draw and not the switch's. The controls: the off setting's warm-up compiles graphs
+    of its own, so the switch is a guard, and the comparison fails one ulp. Only the warm-up's length is timed: a
+    first call at another length times its own. Where the switch takes no effect nothing is compared."""
+    if not _takes_effect(switch):
+        return
+    choices: dict[str, list[_DeltaChoice]] = {"1": [], "0": []}
+    warmed: dict[str, int] = {}
+    failures: list[str] = []
+    across_classes: list[str] = []
+    zero_signs: Counter = Counter()
+    last, compiled_after_warmup = None, 0
+    dtypes = sorted({case.dtype for case in _FORWARD_TILE_CASES}, key=str)
+
+    def both_passes(case: _Case) -> dict[str, torch.Tensor]:
+        return {**_run_case(case), "forward_only": _run_case(case, train=False)["output"]}
+
+    torch._dynamo.reset()
+    with mock.patch.object(torch._dynamo.config, "recompile_limit", 64), flag(ROW_SPLIT, "1"), flag(ONE_CALL, "1"):
+        for setting in ("1", "0"):
+            before = _graphs_compiled()
+            with flag(switch.env, setting), fresh_cache(), _delta_choices(choices[setting]):
+                for dtype in dtypes:
+                    _warm(MINI, dtype=dtype)
+            warmed[setting] = _graphs_compiled() - before
+        classes = {
+            setting: sorted(
+                (choice.rows, _DELTA_CLASSES.get(choice.xblock, f"XBLOCK {choice.xblock}")) for choice in made
+            )
+            for setting, made in choices.items()
+        }
+        one_class = classes["1"] == classes["0"]
+        for case in _FORWARD_TILE_CASES:
+            try:
+                before = _graphs_compiled()
+                with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+                    with flag(switch.env, "1"):
+                        on = both_passes(case)
+                    with flag(switch.env, "0"):
+                        off = both_passes(case)
+                compiled_after_warmup += _graphs_compiled() - before
+            except Exception as error:  # noqa: BLE001 - one case's failure is reported with the rest
+                failures.append(f"{case.label()}: {type(error).__name__}: {str(error)[:500]}")
+                continue
+            for name in off:
+                difference, count = _value_difference(on[name], off[name])
+                zero_signs[name] += count
+                if difference is not None:
+                    reported = failures if one_class else across_classes
+                    reported.append(f"{case.label()}: {name} with {switch.env} on: {difference}")
+            last = on
+            del on, off
+            torch.cuda.empty_cache()
+    taken = {setting: sorted((choice.rows, choice.xblock) for choice in made) for setting, made in choices.items()}
+    metrics[f"{switch.name}_delta_one_class"] = int(one_class)
+    for setting, made in choices.items():
+        for choice in made:
+            log(
+                f"  {switch.env}={setting}: delta reduction over {choice.rows} rows took XBLOCK {choice.xblock} of "
+                f"{choice.milliseconds} ms"
+            )
+    metrics[f"{switch.name}_zero_sign_only"] = sum(zero_signs.values())
+    metrics[f"{switch.name}_compiled_after_warmup"] = compiled_after_warmup
+    log(
+        f"  {len(_FORWARD_TILE_CASES)} cases, {len(failures)} failure(s); graphs the warm-ups compiled on "
+        f"{warmed['1']}, off {warmed['0']}, past both {compiled_after_warmup}; frames {_cache_entries()}; zero signs "
+        f"only {dict(zero_signs)}"
+    )
+    for failure in failures:
+        log(f"    {failure}")
+    for difference in across_classes:
+        log(f"    with the delta reductions in different classes: {difference}")
+    assert taken["1"] and taken["0"], f"premise: each setting timed its delta reductions, got {taken}"
+    assert last is not None, "no case ran"
+    assert warmed["0"], f"control: {switch.env} off ran the on setting's graphs, so the switch is no guard"
+    assert compiled_after_warmup == 0, f"the cases compiled {compiled_after_warmup} graph(s) past the warm-ups"
+    # The last case freezes the query and the relative logits.
+    _check_the_comparison(last["key"])
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+    assert one_class, (
+        f"the delta reductions' block sizes fall in different classes, (rows, XBLOCK) on {taken['1']} and off "
+        f"{taken['0']}: the bitwise condition does not hold in this run, so its {len(across_classes)} value "
+        f"difference(s) say nothing of {switch.env}"
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
@@ -1424,7 +1614,12 @@ def run(ctx) -> dict:
     record_check(
         checks,
         "forward_tiles_leave_the_unwarmed_compiles_as_they_were",
-        lambda: check_forward_tiles_leave_the_unwarmed_compiles_as_they_were(metrics),
+        lambda: check_switch_leaves_the_unwarmed_compiles_as_they_were(metrics, _FORWARD_TILES_SWITCH),
+    )
+    record_check(
+        checks,
+        "forward_tiles_keep_the_delta_choice_and_the_values",
+        lambda: check_switch_keeps_the_delta_choice_and_the_values(metrics, _FORWARD_TILES_SWITCH),
     )
     return {"checks": checks, "metrics": metrics}
 
