@@ -17,7 +17,7 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.hardware import is_hopper_gpu
+from halo.hardware import is_hopper_process
 from halo.kernels.block_attention_residual import (
     OuterProductFactors,
     norm_gradient_products,
@@ -48,10 +48,12 @@ _warned_fallbacks: set[str] = set()
 
 class _NormalizedSources(NamedTuple):
     """A kernel-path call's sources as its backward reads them: the fp32 ``[..., n, H]`` stack of the finished blocks
-    and the partial block, and its norm."""
+    and the partial block, its norm and, where the forward hands it over, the ``[..., n, 1]`` norm factor (``None``
+    where the backward recomputes it)."""
 
     stacked: torch.Tensor
     normed: torch.Tensor
+    rstd: torch.Tensor | None
 
 
 class _SharedMessageSources(NamedTuple):
@@ -67,6 +69,11 @@ class _SharedMessageSources(NamedTuple):
 def uses_attention_residual_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
+
+
+def uses_saved_norm_factor() -> bool:
+    """Whether the kernel path's forward hands its norm factor to the backward where the GPU allows. Read per call."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR", True)
 
 
 def uses_shared_message_norm() -> bool:
@@ -178,9 +185,19 @@ def attention_residual_matmul_form(
     return _attend(normed, attention_residual_queries(module, loop_layer_idx))[1]
 
 
+def _saves_norm_factor() -> bool:
+    """Whether the forward writes upstream's unweighted RMS norm out op for op and keeps its norm factor for the
+    backward: on Hopper, where the written-out norm is measured to give the module call's bits (H200). Elsewhere the
+    forward calls the norm and the backward recomputes the factor by the same ops."""
+    return uses_saved_norm_factor() and is_hopper_process()
+
+
 def _normalized_sources(module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor) -> _NormalizedSources:
     stacked = _stacked_states(blocks, partial)
-    return _NormalizedSources(stacked, module.norm(stacked))
+    if _saves_norm_factor():
+        rstd = row_rstd(stacked, module.norm.eps)
+        return _NormalizedSources(stacked, stacked * rstd, rstd)
+    return _NormalizedSources(stacked, module.norm(stacked), None)
 
 
 def _message_read_sources(
@@ -244,7 +261,7 @@ def _forms_outer_products(n_queries: int, n_sources: int) -> bool:
     checked by the kernels' GPU test. Over one source the output's batched matmul is one row per token, whose zero
     products cuBLAS leaves signed, as H200 shows; under TF32 cuBLAS rounds the factors first; elsewhere it forms them,
     and a call of several queries sums over them in cuBLAS's order on every GPU."""
-    return n_queries == 1 and n_sources > 1 and not torch.backends.cuda.matmul.allow_tf32 and is_hopper_gpu()
+    return n_queries == 1 and n_sources > 1 and not torch.backends.cuda.matmul.allow_tf32 and is_hopper_process()
 
 
 def attention_residual_backward(
@@ -302,14 +319,14 @@ def attention_residual_backward(
 
 
 class _KernelBackwardResidual(torch.autograd.Function):
-    """The matmul form's values with no graph recorded, saving what its graph saves (the sources, their norm and the
-    weights) and the queries' view; the backward recomputes the norm factor by the forward's ops and runs
-    ``attention_residual_backward`` from them."""
+    """The matmul form's values with no graph recorded, saving what its graph saves (the sources, their norm factor
+    where the forward hands it over, their norm and the weights) and the queries' view; the backward recomputes a
+    factor not handed over by the forward's ops and runs ``attention_residual_backward`` from them."""
 
     @staticmethod
     def forward(ctx, module, blocks, partial, loop_layer_idx):
         sources, queries, weights, attended = _kernel_path_forward(module, blocks, partial, loop_layer_idx)
-        ctx.save_for_backward(sources.stacked, sources.normed, weights, queries)
+        ctx.save_for_backward(sources.stacked, sources.normed, sources.rstd, weights, queries)
         ctx.eps = module.norm.eps
         ctx.unbound = loop_layer_idx is None
         ctx.source_dtypes = (blocks.dtype, partial.dtype)
@@ -318,7 +335,7 @@ class _KernelBackwardResidual(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        stacked, normed, weights, queries = ctx.saved_tensors
+        stacked, normed, rstd, weights, queries = ctx.saved_tensors
         _, need_blocks, need_partial, _ = ctx.needs_input_grad
         block_dtype, partial_dtype = ctx.source_dtypes
         dblocks, dpartial = attention_residual_backward(
@@ -327,7 +344,7 @@ class _KernelBackwardResidual(torch.autograd.Function):
             normed,
             weights,
             queries,
-            row_rstd(stacked, ctx.eps),
+            row_rstd(stacked, ctx.eps) if rstd is None else rstd,
             unbound=ctx.unbound,
             block_dtype=block_dtype,
             partial_dtype=partial_dtype,
@@ -416,8 +433,9 @@ def warm_attention_residuals(model: nn.Module) -> None:
     outer = "in the kernels over two sources or more" if any(variant[1] for variant in variants) else "by cuBLAS"
     shared = uses_shared_message_norm()
     reads = "a pass's message reads normalizing once" if shared else "each message read normalizing"
+    factor = "handed over by the forward" if _saves_norm_factor() else "recomputed in the backward"
     _log_status(
         f"run their backward's elementwise steps on Halo's kernels where a call allows (a frozen query, CUDA inputs "
-        f"outside autocast), {reads}, a lone query's outer products formed {outer}; {len(variants)} warm-up calls "
-        f"took {time.perf_counter() - start:.1f} s"
+        f"outside autocast), the norm factor {factor}, {reads}, a lone query's outer products formed {outer}; "
+        f"{len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s"
     )

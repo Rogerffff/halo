@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""The block attention residual's kernels on CUDA (``--part checks``, the default): the premise of the Hopper rule
-(cuBLAS rounds a lone query's ``K = 1`` products over two sources or more once and makes every zero +0) and one source
-left to cuBLAS, each launch against its torch form bit for bit, layouts included, no compile after the warm-up, and the
-predicate on CUDA tensors. ``--part timing`` prints milliseconds per call at Inkling-2-Mini's call sites, kernel path
-against plain autograd, weighted by their count per step, and a tile and warp sweep."""
+"""The block attention residual's kernels on CUDA (``--part checks``, the default): the premises of the Hopper rules
+(cuBLAS rounds a lone query's ``K = 1`` products over two sources or more once and makes every zero +0; the forward's
+written-out norm gives the norm call's bits) and one source left to cuBLAS, each launch against its torch form bit for
+bit, layouts included, no compile after the warm-up, and the predicate on CUDA tensors. ``--part timing`` prints
+milliseconds per call at Inkling-2-Mini's call sites, kernel path against plain autograd, weighted by their count per
+step, and a tile and warp sweep."""
 
 import argparse
 import contextlib
@@ -208,7 +209,7 @@ def _nudged(factors: OuterProductFactors) -> OuterProductFactors:
 
 def _formed_on_hopper(n_sources: int) -> bool:
     """Whether the kernels form the outer products of a lone query's call over ``n_sources`` on Hopper."""
-    with mock.patch.object(residual_family, "is_hopper_gpu", return_value=True):
+    with mock.patch.object(residual_family, "is_hopper_process", return_value=True):
         return residual_family._forms_outer_products(1, n_sources)
 
 
@@ -259,6 +260,60 @@ def test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do():
     assert not failures, (
         "cuBLAS rounds a lone query's outer products apart from the kernels, or a control fails:\n"
         + "\n".join(failures)
+    )
+
+
+def _written_out_norm_misses(module, blocks, partial, label: str) -> list[str]:
+    """Where the forward's written-out norm parts from the module's norm call on one call's sources: the normalized
+    sources against the call's output, and the norm factor against the one autograd's product saves for its
+    backward."""
+    with mock.patch.object(residual_family, "_saves_norm_factor", return_value=True):
+        sources = residual_family._normalized_sources(module, blocks, partial)
+    graph_input = sources.stacked.detach().clone().requires_grad_()
+    normed = module.norm(graph_input)
+    return [
+        f"{label}: {name} {report}"
+        for name, got, want in (
+            ("normalized sources", sources.normed, normed.detach()),
+            ("norm factor", sources.rstd, normed.grad_fn._saved_other),
+        )
+        if (report := _bit_report(got, want))
+    ]
+
+
+def test_the_written_out_norm_is_the_norm_calls_bits():
+    """The premise of the saved norm factor: upstream's unweighted RMS norm written out as the forward runs it on
+    Hopper (``row_rstd``, then the product) gives the module call's normalized sources bit for bit, and its factor is
+    the one autograd's product saves, on bf16 finished blocks beside an fp32 or bf16 partial block, at the tiny model's
+    shapes and at Mini's width over one to five sources and ``PREMISE_TOKENS``, on training's values and on rows
+    holding zeros of either sign, tiny and large values. Asserted on Hopper, where the forward hands the factor over;
+    logged elsewhere, where the backward recomputes it. Red there when a torch build reduces the written-out ops apart
+    from the norm's. The control: sources one ulp off move the bits."""
+    module = _residual(1, MINI_WIDTH)
+    misses, cases = [], 0
+    for index, (tokens, sources, width) in enumerate(PREMISE_SHAPES):
+        generator = torch.Generator(device=DEV).manual_seed(index)
+        for partial_dtype in (torch.float32, torch.bfloat16):
+            blocks = torch.randn(1, tokens, sources - 1, width, generator=generator, device=DEV)
+            partial = torch.randn(1, tokens, width, generator=generator, device=DEV)
+            for kind in ("training", "adversarial"):
+                if kind == "adversarial":
+                    blocks = _scatter_scales(blocks, LAUNCH_LARGE, generator)
+                    partial = _scatter_scales(partial, LAUNCH_LARGE, generator)
+                label = f"{kind}, {partial_dtype} partial at (tokens, sources, width) {(tokens, sources, width)}"
+                misses += _written_out_norm_misses(module, blocks.to(torch.bfloat16), partial.to(partial_dtype), label)
+                cases += 1
+    blocks = torch.randn(1, 1024, 4, MINI_WIDTH, device=DEV).to(torch.bfloat16)
+    partial = torch.randn(1, 1024, MINI_WIDTH, device=DEV)
+    stacked = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
+    nudged = torch.nextafter(stacked, torch.tensor(math.inf, device=DEV))
+    control = _bit_report(nudged * residual_family.row_rstd(nudged, module.norm.eps), module.norm(stacked))
+    log(f"  the written-out norm parts from the norm call on {len(misses)} of {2 * cases} comparisons")
+    failures = misses if is_hopper_gpu() else []
+    if not control:
+        failures.append("control: sources one ulp off kept the bits")
+    assert not failures, "the written-out norm parts from the module's, or its control fails:\n" + "\n".join(
+        failures[:10]
     )
 
 
@@ -740,6 +795,7 @@ def run(ctx) -> dict:
         return {"checks": checks, "metrics": metrics}
     record_check(checks, "p3_cublas_outer_products", test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do)
     record_check(checks, "one_source_in_cublas", test_one_source_keeps_its_outer_products_in_cublas)
+    record_check(checks, "written_out_norm", test_the_written_out_norm_is_the_norm_calls_bits)
     record_check(checks, "launches_are_torch_forms", test_each_launch_is_its_torch_form_bit_for_bit)
     record_check(checks, "restrided_cast_copy_caught", test_a_cast_copy_in_contiguous_strides_is_caught)
     record_check(checks, "misaligned_operands", test_misaligned_operands_are_copied_and_misaligned_outputs_refused)

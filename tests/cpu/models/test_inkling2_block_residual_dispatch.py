@@ -45,6 +45,7 @@ from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
+FACTOR_KNOB = "HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR"
 HIDDEN = 64
 CUDA = torch.device("cuda", 0)
 LOOP_LAYERS = (2, 6)
@@ -313,31 +314,67 @@ def _saved_bytes(tensors, *excluded: torch.Tensor) -> int:
     return sum(nbytes for pointer, nbytes in storages.items() if pointer not in skipped)
 
 
+@pytest.mark.parametrize("hopper", [False, True], ids=["other GPU", "Hopper"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(("module", "sources"), [(1, 2), (3, 9), ("message", 2)])
-def test_the_kernel_path_runs_the_matmul_form_and_saves_what_its_graph_saves(module, sources, dtype):
+def test_the_kernel_path_runs_the_matmul_form_and_saves_what_its_graph_saves(
+    monkeypatch, module, sources, dtype, hopper
+):
     """C2. The kernel path's forward is the matmul form's values bit for bit, records no graph, and saves the fp32
-    sources, their norm and the softmax weights, as the forward computed them, and the queries as the view of the
-    parameter they are, in no more memory than the matmul form's graph keeps. Red when its forward is written apart
-    from the matmul form, saves another tensor or keeps more."""
+    sources, their norm and the softmax weights, as the forward computed them, the queries as the view of the
+    parameter they are and, on Hopper, the norm factor autograd's graph keeps for the norm's product, in no more memory
+    than the matmul form's graph keeps. Red when its forward is written apart from the matmul form, saves another
+    tensor, keeps more, or hands the backward a norm factor off autograd's or none on Hopper."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     module, loop_layer, queries = _module_and_queries(module)
     blocks, partial, _ = _call(sources, 1, dtype, cuda=False)
     blocks, partial = blocks.requires_grad_(), partial.requires_grad_()
     fused = family.attend_with_kernel_backward(module, blocks, partial, loop_layer)
     assert fused.grad_fn is not None and type(fused.grad_fn).__name__ == "_KernelBackwardResidualBackward"
     assert torch.equal(fused, family.attention_residual_matmul_form(module, blocks, partial, loop_layer))
-    stacked, normed, weights, saved_queries = _saved_by(
-        family.attend_with_kernel_backward, module, blocks, partial, loop_layer
-    )
+    saved = _saved_by(family.attend_with_kernel_backward, module, blocks, partial, loop_layer)
+    stacked, normed, *rstd, weights, saved_queries = saved
     expected_stacked = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
     assert torch.equal(stacked, expected_stacked)
-    assert torch.equal(normed, module.norm(expected_stacked))
+    graph_normed = module.norm(expected_stacked.detach().requires_grad_())
+    assert torch.equal(normed, graph_normed)
+    if hopper:
+        assert len(rstd) == 1 and torch.equal(rstd[0], graph_normed.grad_fn._saved_other)
+    else:
+        assert rstd == []
     scale = HIDDEN**-0.5
     assert torch.equal(weights, (normed @ queries.float().T * scale).softmax(dim=-2))
     assert saved_queries.data_ptr() == queries.data_ptr() and saved_queries.shape == queries.shape
     plain = _saved_by(family.attention_residual_matmul_form, module, blocks, partial, loop_layer)
-    kept = _saved_bytes((stacked, normed, weights), blocks, partial, module.query)
+    kept = _saved_bytes((stacked, normed, *rstd, weights), blocks, partial, module.query)
     assert 0 < kept <= _saved_bytes(plain, blocks, partial, module.query)
+
+
+@pytest.mark.parametrize(("knob", "hopper"), [("1", True), ("1", False), ("0", True), ("0", False)])
+def test_only_hopper_hands_the_norm_factor_to_the_backward(monkeypatch, torch_launches, knob, hopper):
+    """A. On Hopper, with ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR`` on, the forward writes the norm out and hands
+    its factor over, and the backward computes none; anywhere else, or with the knob at 0, the forward calls the norm
+    and the backward recomputes the factor once. Either way outputs and gradients are plain autograd's bit for bit.
+    Red when a GPU other than Hopper, where the written-out norm is unmeasured, takes it, when the knob stops turning
+    it off, or when the backward recomputes a factor it was handed."""
+    monkeypatch.setenv(FACTOR_KNOB, knob)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    saves = knob == "1" and hopper
+    assert family._saves_norm_factor() is saves
+    module, _, _ = _module_and_queries(1)
+    plain, fused = _plain_and_fused(module, 5, (torch.bfloat16, torch.float32))
+    _assert_bitwise(fused, plain)
+    blocks, partial, _ = _call(5, 1, cuda=False)
+    blocks, partial = blocks.requires_grad_(), partial.requires_grad_()
+    with (
+        mock.patch.object(family, "row_rstd", wraps=family.row_rstd) as factors,
+        mock.patch.object(module.norm, "forward", wraps=module.norm.forward) as norm_calls,
+    ):
+        (output,) = family.attend_with_kernel_backward(module, blocks, partial).unbind(-2)
+        in_forward = (factors.call_count, norm_calls.call_count)
+        output.sum().backward()
+    assert in_forward == ((1, 0) if saves else (0, 1)), f"norm factors and norm calls in the forward: {in_forward}"
+    assert factors.call_count - in_forward[0] == int(not saves), "norm factors the backward computed"
 
 
 @pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode], ids=["no_grad", "inference_mode"])
@@ -418,7 +455,7 @@ def _use_torch_launches(monkeypatch) -> list[bool]:
 
     monkeypatch.setattr(family, "norm_gradient_products", recorded)
     monkeypatch.setattr(family, "source_gradients", TORCH_LAUNCH_FORMS["source_gradients"])
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: False)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     return formed
 
@@ -468,7 +505,7 @@ def test_the_kernel_path_is_plain_autograd_bit_for_bit(
     the kernels (over two sources or more) or in torch's matmuls, on blocks sliced from a wider stack. Red when the call sites, the Function or
     the backward save, pass, order or return the wrong tensors (a swapped gradient, a lost view offset, a lone query's
     squeeze, an eps not the norm's, a cast or a view autograd does not make); the controls below are its own."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: outer)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: outer)
     module, _, queries = _module_and_queries(module)
     if eps is not None:
         module.norm.eps = eps
@@ -483,7 +520,7 @@ def test_the_kernel_path_is_plain_autograd_bit_for_bit(
 def test_a_lone_querys_offset_gradient_is_plain_autograd_bit_for_bit(torch_launches, monkeypatch, outer):
     """C3 with the lone query's gradient a view 4 bytes into a buffer, which the backward copies to the layout
     unbind's backward would stack."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: outer)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: outer)
     module, _, _ = _module_and_queries(1)
     plain, fused = _plain_and_fused(module, 5, (torch.bfloat16, torch.float32), offset=True)
     assert torch_launches.formed == [outer]
@@ -500,7 +537,7 @@ def test_a_lone_querys_offset_gradient_is_plain_autograd_bit_for_bit(torch_launc
 def test_a_one_token_call_is_plain_autograd_bit_for_bit(torch_launches, monkeypatch, module, sources, dtypes, outer):
     """C3 on one token, where autograd's cast copy of a source of another dtype (``.to``) keeps the stack's strides
     on its size-1 dimensions; the GPU test holds the kernels to these layouts."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: outer)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: outer)
     module, _, queries = _module_and_queries(module)
     plain, fused = _plain_and_fused(module, sources, dtypes, lead=(1, 1))
     assert torch_launches.formed == [outer and queries.shape[0] == 1]
@@ -751,7 +788,7 @@ def warmed(monkeypatch):
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: False)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
     monkeypatch.setattr(family, "warm_block_attention_residual_kernels", lambda *arguments: calls.append(arguments))
@@ -783,7 +820,7 @@ def test_finalizing_warms_every_variant_a_run_can_meet(
     and, on Hopper, the lone query's outer products in the kernels. The queries reach the kernels in fp32, so their
     dtype picks no variant. Red when a variant a run meets is left out, warmed twice, or skipped for a model not yet on
     its GPU."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     apply_inkling2_patches()
     model = _tiny("inkling2_loop_text", dtype).to(device)
     # This module's warm-up alone: another one the patches register would build its kernels on the faked device.
@@ -823,16 +860,26 @@ def test_only_a_lone_query_over_several_sources_on_hopper_at_full_precision_form
     """The rule the backward and the warm-up share. Red when another GPU, whose cuBLAS no test has checked, a call of
     several queries, whose matmuls sum, a call of one source, whose batched matmul cuBLAS rounds keeping a zero
     product's sign, or a TF32 run, whose matmuls round the factors first, takes the kernels' outer products."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
     assert family._forms_outer_products(queries, sources) is outer
+
+
+@pytest.mark.parametrize("hopper", [True, False])
+def test_both_hopper_gates_take_the_process_answer(monkeypatch, hopper):
+    """Both Hopper gates, the saved norm factor's and a lone query's outer products', take ``is_hopper_process``'s
+    answer, which reads each CUDA device once per process. Red when a gate reads the hardware another way."""
+    monkeypatch.setenv(FACTOR_KNOB, "1")
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    assert family._saves_norm_factor() is hopper and family._forms_outer_products(1, 2) is hopper
 
 
 def test_a_lone_querys_residual_warms_its_one_source_variant_too(warmed, monkeypatch):
     """On Hopper a lone query's residual meets both variants: the outer products in the kernels over two sources or
     more, in cuBLAS over one. Red when the warm-up keys a residual's variants by its query count alone, so a
     one-source call compiles its variant mid-step."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     monkeypatch.setattr(family, "attention_residual_layouts", lambda model: {(torch.bfloat16, HIDDEN, 1)})
     family.warm_attention_residuals(nn.Module())
     assert {(width, outer) for _, width, outer, _, _ in warmed} == {(HIDDEN, False), (HIDDEN, True)}, warmed
@@ -916,7 +963,7 @@ def test_a_minis_step_on_the_kernel_path_is_the_knob_off_step(monkeypatch, torch
     gradient are the knob-off step's bit for bit, as they are with the reads normalizing apart. Red when upstream's
     loop stops handing a pass's reads the same tensors (they stop sharing) or when the kernel path moves a bit in a
     whole step: its no-grad pass, recompute or backward."""
-    monkeypatch.setattr(family, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
     apply_inkling2_patches()
     model = _tiny("inkling2_loop_text")
