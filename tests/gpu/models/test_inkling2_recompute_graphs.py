@@ -3,8 +3,9 @@
 with the knob off. On Hopper: every recompute replayed from the second step under the eager attention, the
 relative-attention kernel and FlexAttention, the padding moving each step, the kernels reading the first pass's masks
 staged and refilled; no capture leaves a byte in the pool; a capture out of memory, a call that draws, and a memory
-check that fails each fall back in the knob-off bits; a rebound adapter tensor drops the plans; the pool goes with the
-model. On any other GPU: the knob changes nothing."""
+check that fails each fall back in the knob-off bits; a rebound adapter tensor drops the plans; a plan captured at
+the start of a forward under a hook, a merged adapter, LoRA dropout or another numeric setting than its key's goes
+before any replay; the pool goes with the model. On any other GPU: the knob changes nothing."""
 
 import contextlib
 import gc
@@ -12,6 +13,7 @@ import os
 
 import torch
 from peft import LoraConfig, get_peft_model
+from peft.tuners.lora import LoraLayer
 
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex
@@ -56,13 +58,13 @@ class _Resident(rcg.DeviceMemory):
         return super().allocated() + torch.cuda.get_device_properties(0).total_memory
 
 
-def _model(*, attention: str = "eager", memory=None):
+def _model(*, attention: str = "eager", memory=None, dropout: float = 0.0):
     """Tiny Mini on the GPU with both states."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(device=DEV, dtype=torch.bfloat16)
     excite_messages(model)
     model.config._attn_implementation = attention
-    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=LORA_TARGETS))
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, lora_dropout=dropout, target_modules=LORA_TARGETS))
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     model.train()
     backend = fpg.CudaGraphBackend()
@@ -83,8 +85,9 @@ def _batch(step: int, *, rows: int = 2, length: int = 37, padded: bool = False) 
     return {"input_ids": ids, "attention_mask": mask, "use_cache": False}
 
 
-def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool = False):
-    """Each step's loss and every gradient, an SGD step between. ``draw`` adds a CUDA draw before each step."""
+def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool = False, length=None):
+    """Each step's loss and every gradient, an SGD step between. ``draw`` adds a CUDA draw before each step;
+    ``length(step)``, each step's row length."""
     optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
     losses, grads = [], []
     for step in range(steps):
@@ -92,7 +95,8 @@ def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool 
             between(step)
         if draw:
             losses.append(torch.randn(16, device=DEV))
-        loss = model(**_batch(step, padded=padded)).logits.float().square().mean()
+        rows = _batch(step, padded=padded) if length is None else _batch(step, padded=padded, length=length(step))
+        loss = model(**rows).logits.float().square().mean()
         loss.backward()
         losses.append(loss.detach())
         grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
@@ -124,6 +128,11 @@ def _compare(train, **model_options):
 
 def _replays(state) -> list[int]:
     return [forward["replays"] for forward in state.counts()["forwards"]]
+
+
+def _every_forward(state) -> list[dict]:
+    """Each forward's counts, the latest one included."""
+    return [*state.counts()["forwards"], state.current]
 
 
 def _pool(memory, handle) -> tuple[int, int]:
@@ -229,6 +238,122 @@ def check_a_rebound_adapter_tensor_drops_the_plans() -> None:
     assert state.recaptures >= 1 and state.disabled is None and _replays(state)[-1] == CALLS, state.counts()
 
 
+def _fourth_layer(model):
+    return model.base_model.model.model.layers[3]
+
+
+def _gated_at_the_fifth_step(put_on, take_off):
+    """``train(model)`` for :func:`_compare`: rows of 37 tokens for three steps, then 53, a first sight whose records
+    the fifth step's start captures; ``put_on(model)`` before the fifth step, ``take_off(model, held)`` before the
+    sixth, seven steps."""
+
+    def train(model):
+        held = []
+
+        def between(step):
+            if step == 4:
+                held.append(put_on(model))
+            if step == 5:
+                take_off(model, held.pop())
+
+        return _train(model, 7, between=between, length=lambda step: 37 if step < 3 else 53)
+
+    return train
+
+
+def _assert_the_gated_starts_plans_went(state) -> None:
+    """The fifth step's start captured the fourth step's records and its refusal dropped them before any replay; the
+    sixth step recorded again and the seventh captured and replayed."""
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, 0, CALLS], forwards
+    assert forwards[4]["reason"] is not None and state.recaptures == 2 and state.disabled is None, state.counts()
+
+
+def check_plans_captured_under_a_hook_go_with_it() -> None:
+    """A forward hook doubling the fourth layer's MLP output, on for the fifth step alone, whose start captures the
+    fourth step's records: in the knob-off bits at every step. Without the drop the sixth and seventh steps replay
+    graphs that double it, which the knob-off recompute no longer does."""
+    got, want, state = _compare(
+        _gated_at_the_fifth_step(
+            lambda model: _fourth_layer(model).mlp.register_forward_hook(lambda module, args, out: out * 2),
+            lambda model, handle: handle.remove(),
+        )
+    )
+    _assert_same_bits(got, want)
+    _assert_the_gated_starts_plans_went(state)
+
+
+def check_plans_captured_under_a_merged_adapter_go_with_it() -> None:
+    """One LoRA projection of the fourth layer merged for the fifth step alone, whose start captures the fourth step's
+    records: in the knob-off bits at every step. Without the drop the sixth and seventh steps replay graphs that run
+    the base projection alone, without the adapter the unmerge restored."""
+
+    def lora(model):
+        return next(module for module in _fourth_layer(model).modules() if isinstance(module, LoraLayer))
+
+    got, want, state = _compare(
+        _gated_at_the_fifth_step(lambda model: lora(model).merge(), lambda model, held: lora(model).unmerge())
+    )
+    _assert_same_bits(got, want)
+    _assert_the_gated_starts_plans_went(state)
+
+
+def check_lora_dropout_from_the_first_step_runs_eager() -> None:
+    """LoRA dropout of 0.05 from the first step, six steps: the first pass refuses every forward, so the recompute
+    qualifies none, records nothing and captures nothing; in the knob-off bits, the dropout masks included."""
+    got, want, state = _compare(lambda model: _train(model, 6), dropout=0.05)
+    _assert_same_bits(got, want)
+    assert all(not f["captures"] and not f["replays"] for f in _every_forward(state)), _every_forward(state)
+    assert not state.plans and not state.records and state.recaptures == 0, state.counts()
+
+
+def check_plans_captured_under_a_raised_lora_dropout_go_with_it() -> None:
+    """LoRA dropout built at 0.05 and held at 0 (no draw), raised for the fifth step alone, whose start captures the
+    fourth step's records with the draws in them: in the knob-off bits at every step, the fifth step's masks
+    included (a capture's draws take the graph's own offsets, not the generator's). Without the drop the sixth step
+    replays graphs that apply a dropout mask the knob-off recompute, at 0, does not."""
+
+    def dropouts(model):
+        return [module for module in model.modules() if isinstance(module, torch.nn.Dropout)]
+
+    def set_p(model, p):
+        for module in dropouts(model):
+            module.p = p
+
+    def train(model):
+        set_p(model, 0.0)
+        return _gated_at_the_fifth_step(lambda model: set_p(model, 0.05), lambda model, held: set_p(model, 0.0))(model)
+
+    got, want, state = _compare(train, dropout=0.05)
+    _assert_same_bits(got, want)
+    _assert_the_gated_starts_plans_went(state)
+
+
+def check_plans_captured_under_another_setting_go() -> None:
+    """The fp32 matmul precision at "medium" for the second step alone (the layers run fp32 matmuls), whose start
+    captures the first step's records, keyed under "highest": those plans go, and so do the third step's, captured
+    under "highest" from the second step's records; the fourth step captures and replays. In the knob-off bits at
+    every step. Without the check the third step replays graphs captured at "medium" under its "highest" keys."""
+    previous = torch.get_float32_matmul_precision()
+
+    def train(model):
+        def between(step):
+            torch.set_float32_matmul_precision("medium" if step == 1 else previous)
+
+        return _train(model, 5, between=between)
+
+    try:
+        got, want, state = _compare(train)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+    _assert_same_bits(got, want)
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, CALLS, CALLS, CALLS, 0], forwards
+    assert [f["replays"] for f in forwards] == [0, 0, 0, CALLS, CALLS], forwards
+    assert state.recaptures == 2 and state.disabled is None, state.counts()
+
+
 def check_the_pool_goes_with_the_model() -> None:
     """Deleting the model frees its state, its pool and its graphs: the pool's segments go back to the device."""
     with _knob("1"):
@@ -272,6 +397,11 @@ def run(ctx) -> dict:
     record_check(checks, "drawing_recompute", check_a_recompute_that_draws_is_never_captured)
     record_check(checks, "memory_check", check_the_memory_check_turns_both_tiers_off_where_the_step_cannot_fit)
     record_check(checks, "rebound_tensor", check_a_rebound_adapter_tensor_drops_the_plans)
+    record_check(checks, "hook_at_capture", check_plans_captured_under_a_hook_go_with_it)
+    record_check(checks, "merged_at_capture", check_plans_captured_under_a_merged_adapter_go_with_it)
+    record_check(checks, "dropout_from_the_start", check_lora_dropout_from_the_first_step_runs_eager)
+    record_check(checks, "dropout_at_capture", check_plans_captured_under_a_raised_lora_dropout_go_with_it)
+    record_check(checks, "setting_at_capture", check_plans_captured_under_another_setting_go)
     record_check(checks, "pool_lifetime", check_the_pool_goes_with_the_model)
     return {"checks": checks}
 

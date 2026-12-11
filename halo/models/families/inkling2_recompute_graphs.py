@@ -34,6 +34,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     CudaGraphBackend,
     apply_first_pass_graphs,
     call_key,
+    call_settings,
     find_first_pass_graphs,
     find_mini_parts,
     find_process_refusal,
@@ -41,6 +42,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     is_out_of_memory,
     memory_savers_off,
     private_pools,
+    settings_of_key,
     span_elements,
     tensor_attributes,
 )
@@ -63,6 +65,9 @@ _GRAD_LAYOUT = "the upstream gradient's layout differs from the one captured"
 _NO_READING = "no forward without first-pass graphs reached its head"
 _LAYER_HOOK = "a hook on a decoder layer, which would read the recompute's unwritten output"
 _RESURVEYED = "the first pass's survey of the layers changed"
+_REFUSED_FORWARD_CAPTURED = "a forward that does not qualify captured at its start"
+_UNCHECKED_CAPTURES = "a forward raised between its start's captures and their check"
+_SETTINGS_SINCE_RECORD = "a setting changed between a structure's record and its capture"
 _REBINDS = "its forward rebinds a module's tensor attribute"
 # A replay would write the static copy, never the call's own tensor, which the eager recompute writes.
 _WRITES_INPUTS = "its recompute writes one of its inputs in place"
@@ -445,6 +450,8 @@ class RecomputeGraphs:
         self._checked_calls: int | None = None
         self.fingerprint = None
         self.captured_now: set = set()
+        # Whether this forward's verdict checked the plans its start captured.
+        self._captures_checked = True
         # The shape of the forwards the plans and records were made in: one shape's at a time.
         self.shape: tuple | None = None
         # Keys whose records went uncaptured, with the reason their recomputes run eager until one captures.
@@ -473,6 +480,9 @@ class RecomputeGraphs:
         if self._calls:
             self._calls_per_forward = self._calls
         self._calls, self._checked_at, self._checked_calls = 0, None, None
+        if not self._captures_checked and any(key in self.plans for key in self.captured_now):
+            self._drop_plans(_UNCHECKED_CAPTURES)
+        self._captures_checked = False
         self.captured_now = set()
         self.statics.loaded.clear()
         self.statics.copied.clear()
@@ -488,30 +498,47 @@ class RecomputeGraphs:
 
     def qualify(self, forward_before: int, positions) -> None:
         """After the first layer's first pass: whether this forward's calls take graphs, and the forward's position ids,
-        which tell its later calls from another forward's."""
+        which tell its later calls from another forward's. A forward that does not qualify drops the plans captured at
+        its start."""
         self.positions = weakref.ref(positions) if isinstance(positions, torch.Tensor) else None
         first_pass = self.first_pass
-        reason = None
+        # With the reason, whether the modules stood as a qualifying forward's (None: the first pass answers).
+        reason, stood = None, True
         if self.disabled is not None:
             reason = self.disabled
         elif not uses_recompute_graphs():
             reason = f"{_FLAG}=0"
         elif first_pass.forward_index == forward_before or first_pass.current is None:
-            reason = "the first pass checked no forward"
+            reason, stood = "the first pass checked no forward", False
         elif first_pass.current.get("structure") is not None:
-            reason = first_pass.current["structure"]
+            reason, stood = first_pass.current["structure"], None
         elif torch.is_anomaly_enabled():
-            reason = "under anomaly detection"
+            reason, stood = "under anomaly detection", False
             self._warn(f"runs eager: {reason}")
         elif any(_reads_output(ref()) for ref in self._layers):
+            # A capture calls the layer's forward, not the layer, so no capture ran this hook.
             reason = _LAYER_HOOK
             self._warn(f"runs eager: {_LAYER_HOOK}")
+        captured = {key: self.plans[key] for key in self.captured_now if key in self.plans}
+        if captured and stood is None:
+            # Ahead of the survey's fingerprint: a forward its position ids refused is walked here.
+            stood = first_pass.modules_stand()
         fingerprint = first_pass.survey.fingerprint if first_pass.survey is not None else None
         if fingerprint != self.fingerprint and any(key not in self.captured_now for key in self.plans):
             # The first pass dropped its graphs for the same change: a rebound tensor, a flipped grad flag.
             self._drop_plans(_RESURVEYED)
         # Plans captured at this forward's start take the survey its first layer just took: nothing ran between.
         self.fingerprint = fingerprint
+        # A plan captured here stays only where the state it ran under is what its key and this forward's verdict
+        # describe: no survey records a gate (a hook, a merged adapter, dropout) or a setting its key took a forward
+        # earlier, so nothing would drop it once that is undone.
+        if captured and not stood:
+            self._drop_plans(_REFUSED_FORWARD_CAPTURED)
+        elif any(
+            settings_of_key(key) != call_settings(plan.layer, first_pass.step_key) for key, plan in captured.items()
+        ):
+            self._drop_plans(_SETTINGS_SINCE_RECORD)
+        self._captures_checked = True
         self.eligible = reason is None
         self.current["reason"] = reason
 
@@ -665,7 +692,7 @@ class RecomputeGraphs:
 
     def _capture_ready(self) -> int:
         ready = [(key, record) for key, record in self.records.items() if record.is_ready()]
-        if not ready or self.disabled is not None or self.frozen:
+        if not ready or self.disabled is not None or self.frozen or not uses_recompute_graphs():
             return 0
         if self.first_pass.retired:
             # Ahead of the first pass's forward start, so a pool nothing holds any more does not hold this capture back.

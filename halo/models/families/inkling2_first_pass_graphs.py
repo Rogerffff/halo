@@ -440,18 +440,26 @@ class _Survey:
         return None
 
 
+def call_settings(layer: nn.Module, step_key: tuple) -> tuple:
+    """The settings a layer call's key ends with: the attention implementation, the training flag and the step's."""
+    return layer.self_attn.config._attn_implementation, layer.training, step_key
+
+
 def call_key(index: int | None, layer: nn.Module, inputs: CallInputs, step_key: tuple) -> tuple:
     """A layer call's structure, which a graph of either tier is captured and looked up under: the layer's index, every
-    input's layout and description, the attention implementation, the training flag and the step's settings."""
+    input's layout and description, then :func:`call_settings`."""
     return (
         index,
         tuple(inputs.layout),
         tuple(inputs.roles),
         tuple(inputs.descriptions),
-        layer.self_attn.config._attn_implementation,
-        layer.training,
-        step_key,
+        *call_settings(layer, step_key),
     )
+
+
+def settings_of_key(key: tuple) -> tuple:
+    """The :func:`call_settings` a :func:`call_key` ends with."""
+    return key[-3:]
 
 
 def forward_shape(args: tuple, kwargs: dict) -> tuple:
@@ -810,6 +818,8 @@ class FirstPassGraphs:
         self.released = 0
         # Forwards whose captures waited for a retired pool that still holds a live tensor.
         self.deferred = 0
+        # Whether this forward's position ids refused it before its walk of the layers' modules.
+        self._unwalked = False
         # Once no tier may capture: forward starts between two tries to release a pool still held, and those left.
         self._release_period = 1
         self._release_countdown = 0
@@ -828,6 +838,7 @@ class FirstPassGraphs:
             self.finished.append(self.current)
         self._follow_shape(forward_shape(args, kwargs))
         self._release_at_start()
+        self._unwalked = False
         self.forward_index += 1
         self.replayed.clear()
         positions = kwargs.get(POSITION_IDS)
@@ -883,6 +894,16 @@ class FirstPassGraphs:
             self._release_period *= 2
             self._release_countdown = self._release_period
 
+    def modules_stand(self) -> bool:
+        """Whether this forward's layers' modules hold nothing a graph would miss: it qualified, or only its position
+        ids refused it and its walk of the modules (taken now where those refused it first) found nothing."""
+        structure = self.current["structure"] if self.current is not None else None
+        if structure is None or not self._unwalked:
+            return structure is None and self.current is not None
+        self._unwalked = False
+        layers = [ref() for ref in self._layers]
+        return all(layer is not None for layer in layers) and self._structure_reason(layers) is None
+
     def register_structure_reader(self, reader: Callable[[], bool]) -> None:
         """``reader``, a bound method held weakly, answers at each forward's start whether its owner reads that
         forward's structure verdict: the layers are walked where one does, whatever this tier's knob says."""
@@ -909,6 +930,7 @@ class FirstPassGraphs:
         # The positions first, with the last walk's kernel sizes: a packed row costs no walk.
         reason = self._positions_reason(positions)
         if reason is not None:
+            self._unwalked = True
             return reason
         kernel_sizes = self.kernel_sizes
         reason = self._structure_reason(layers)
