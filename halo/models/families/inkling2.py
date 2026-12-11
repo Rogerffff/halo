@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, warm_single_process_relative_flex
 from halo.models.families.inkling2_block_residual import (
     attend_with_kernel_backward,
     attention_residual_matmul_form,
@@ -306,7 +306,9 @@ def _patch_module(modeling, prefix: str, forwards: dict) -> None:
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once: the baseline forwards on both, Mini's kernel
-    forwards over them on Mini alone, and the load-time warm-ups of Mini's kernels registered."""
+    forwards over them on Mini alone, and the load-time warm-ups of Mini's kernels registered, the relative-attention
+    kernel's among them for a single process."""
+    register_kernel_warmup(warm_single_process_relative_flex)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_softcapped_swiglu)

@@ -31,6 +31,7 @@ from halo.kernels.inkling2_relative_attention import (
     relative_attention_unsupported,
     variant_key,
 )
+from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -727,13 +728,17 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 
 
 def warm_inkling2_relative_flex_kernels(
-    model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
+    model: torch.nn.Module,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    calls: set[_WarmupCall] | None = None,
 ) -> None:
-    """Compile the block-mask graphs and, per attention signature of the model, the training and forward-only graphs
-    of a one-row call and, when an Inkling-2-Mini layer's batch rows share calls, of a several-row call, or the
-    relative-attention kernel's forward and backward where those layers run it, so no rank compiles one mid-run.
-    Rank-local; the caller fences it."""
-    calls = _warmup_calls(model)
+    """Compile the block-mask graphs and, per attention signature of the model (or of ``calls``, a subset of them),
+    the training and forward-only graphs of a one-row call and, when an Inkling-2-Mini layer's batch rows share calls,
+    of a several-row call, or the relative-attention kernel's forward and backward where those layers run it, so no
+    rank compiles one mid-run. Rank-local; the caller fences it."""
+    calls = _warmup_calls(model) if calls is None else calls
     if not calls:
         return
     if device is None:
@@ -792,3 +797,34 @@ def warm_inkling2_relative_flex_kernels(
         logger.info(
             f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and {BACKWARD_CONFIG}"
         )
+
+
+def warm_single_process_relative_flex(model: torch.nn.Module) -> None:
+    """In a single process with CUDA, :func:`warm_inkling2_relative_flex_kernels` of the calls that run the
+    relative-attention kernel alone (Inkling-2-Mini's, on Hopper with ``HALO_INKLING2_ATTENTION_KERNEL`` on, in a
+    dtype and layout it takes, with the block masks they build), at the dtype of the model's attention parameters, not
+    a run's autocast dtype. Every other call compiles at its first call, as a single process does on the base; the
+    loader's fenced warm-up warms every call where several processes load. Rank-local, no collective."""
+    if get_global_world_size() > 1 or not torch.cuda.is_available():
+        return
+    dtype = next(
+        (
+            parameter.dtype
+            for module in model.modules()
+            if isinstance(module, _ATTENTION_CLASSES)
+            for parameter in module.parameters()
+            if parameter.is_floating_point()
+        ),
+        None,
+    )
+    if dtype is None:
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    calls = {
+        call
+        for call in _warmup_calls(model)
+        if call.mini
+        and _uses_relative_attention_kernel(dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent)
+    }
+    if calls:
+        warm_inkling2_relative_flex_kernels(model, dtype=dtype, device=device, calls=calls)

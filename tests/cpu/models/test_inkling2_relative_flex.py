@@ -20,6 +20,7 @@ from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
 from halo.model_loading.parallel import whole_model
+from halo.models import kernel_warmups
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
@@ -1408,9 +1409,46 @@ def test_the_warmup_skips_a_model_on_another_attention(family):
             warm_inkling2_relative_flex_kernels(model, dtype=torch.float32, device=torch.device("cpu"))
 
 
-def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
+# (processes, CUDA, Hopper, the kernel's switch, the attention's dtype, family, warm-ups).
+_LOADS = {
+    "several behind the fence": (2, True, True, "1", torch.bfloat16, MINI, 1),
+    "one process on the kernel": (1, True, True, "1", torch.bfloat16, MINI, 1),
+    "one fp32 process": (1, True, True, "1", torch.float32, MINI, 0),
+    "one process with the kernel off": (1, True, True, "0", torch.bfloat16, MINI, 0),
+    "one process off Hopper": (1, True, False, "1", torch.bfloat16, MINI, 0),
+    "one process of Inkling 2": (1, True, True, "1", torch.bfloat16, INKLING2, 0),
+    "one process without CUDA": (1, False, True, "1", torch.bfloat16, MINI, 0),
+}
+
+
+@pytest.mark.parametrize("load", list(_LOADS))
+def test_every_load_warms_the_kernel_once(monkeypatch, load):
+    """A load's registered warm-ups and its fenced attention warm-up warm between them, at the dtype of the
+    attention's parameters: every call once behind the fence where several processes load; in a single process,
+    where the fence warms nothing, the calls that run the relative-attention kernel alone (Mini's, on Hopper with the
+    kernel on, in a dtype it takes), every other call compiling at its first call as on the base. Red where a single
+    process reaches its first step with a kernel call unwarmed or warms a FlexAttention call, or several processes
+    warm twice."""
+    world, cuda, hopper, switch, dtype, family, warms = _LOADS[load]
+    apply_inkling2_patches()
+    model = _model(dtype, family)
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     warmed = []
-    monkeypatch.setattr(whole_model, "get_global_world_size", lambda: 2)
+
+    def warm(model, *, dtype, device=None, calls=None):
+        warmed.append((model, dtype, calls))
+
+    monkeypatch.setenv("HALO_INKLING2_ATTENTION_KERNEL", switch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    # The tiny model's layout and the host stand in as the kernel takes them; its dtype check stays.
+    monkeypatch.setattr(
+        kernel, "relative_attention_unsupported", lambda dtype, *_: None if dtype.itemsize == 2 else "fp32"
+    )
+    for module in (whole_model, kernel):
+        monkeypatch.setattr(module, "get_global_world_size", lambda: world)
+        monkeypatch.setattr(module, "warm_inkling2_relative_flex_kernels", warm)
     monkeypatch.setattr(whole_model, "barrier_on_exit", lambda _: contextlib.nullcontext())
     for other in (
         "warm_fa4_kernels",
@@ -1419,11 +1457,13 @@ def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
         "_warm_frozen_bank_kernels",
     ):
         monkeypatch.setattr(whole_model, other, lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        whole_model, "warm_inkling2_relative_flex_kernels", lambda model, *, dtype: warmed.append((model, dtype))
-    )
-    whole_model.warm_attention_kernels("model", dtype=torch.bfloat16)
-    assert warmed == [("model", torch.bfloat16)]
+    # The attention's registered warm-ups alone: the family's others compile on a CUDA device the host lacks.
+    ours = [warmup for warmup in kernel_warmups._warmups if warmup.__module__ == kernel.__name__]
+    monkeypatch.setattr(kernel_warmups, "_warmups", ours)
+    kernel_warmups.warm_registered_kernels(model)
+    whole_model.warm_attention_kernels(model, dtype=dtype)
+    # The fence warms every call; a single process the kernel's, here every call of Mini's model.
+    assert warmed == [(model, dtype, None if world > 1 else kernel._warmup_calls(model))] * warms, warmed
 
 
 def test_every_spec_kernel_has_its_registrar():
