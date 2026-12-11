@@ -1,6 +1,6 @@
 """Inkling-2-Mini's decoder layers' first pass under reentrant gradient checkpointing, the no-grad forward before each
-recompute, as CUDA graphs behind ``HALO_INKLING2_FIRST_PASS_GRAPHS``, beside the head's softcap kernel that frees the
-memory the pools hold: which forwards qualify, the keys and guards, the state Mini's first layer holds, the warm-up.
+recompute, as CUDA graphs behind ``HALO_INKLING2_FIRST_PASS_GRAPHS``: which forwards qualify, the keys and guards, the
+state Mini's first layer holds, the warm-up and its warning when a kernel that frees the pools' memory is off.
 A replay assumes nothing changes after capture that no forward compares: a value past one plain dict, list or tuple of
 a layer module's attributes, inside a subclass of one (an OrderedDict, a set) or inside an object such as the config."""
 
@@ -25,6 +25,7 @@ from halo.env import env_flag, env_snapshot
 from halo.hardware import is_hopper_process
 from halo.log import info_logger, warn_once
 from halo.models.attention.inkling2_relative_flex import block_mask_cache, block_mask_capture
+from halo.models.families.inkling2_block_residual import uses_attention_residual_kernels, uses_shared_message_norm
 from halo.models.families.inkling2_logit_softcap import is_head_softcap_on_kernel
 from halo.models.families.inkling2_short_convolution import carry_position_caches, crossing_taps, has_restart
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -705,8 +706,7 @@ class FirstPassGraphs:
     """The first pass's graphs of one Mini model, held by its first decoder layer: the planner, the graphs and pools,
     the survey of the layers' modules the graphs were captured under, and the counts of the latest forwards. It holds
     no strong reference to a layer or the model, so deleting the model frees it, its graphs and its pools. ``backend``
-    captures and replays; ``verified_device`` and ``head_on_kernel`` answer for the hidden states and the head (seams
-    for tests)."""
+    captures and replays; ``verified_device`` answers for the hidden states (a seam for tests)."""
 
     def __init__(
         self,
@@ -715,11 +715,9 @@ class FirstPassGraphs:
         *,
         backend,
         verified_device: Callable[[torch.Tensor], bool] = _default_verified_device,
-        head_on_kernel: Callable[[nn.Module], bool] = is_head_softcap_on_kernel,
     ):
         self.backend = backend
         self._verified_device = verified_device
-        self._head_on_kernel = head_on_kernel
         self._layers = [weakref.ref(layer) for layer in layers]
         self._index = {id(layer): index for index, layer in enumerate(layers)}
         self._head = weakref.ref(head)
@@ -777,9 +775,6 @@ class FirstPassGraphs:
             return "hidden states off a Hopper GPU"
         if hidden_states.dtype != torch.bfloat16:
             return "hidden states not bf16"
-        head = self._head()
-        if head is None or not self._head_on_kernel(head):
-            return "the head's softcap kernel, which frees the memory the pools take, is off"
         if get_global_world_size() > 1:
             return "more than one process"
         if torch.compiler.is_compiling():
@@ -1006,6 +1001,9 @@ class FirstPassGraphs:
         pool.clear()
         self.pools.remove(pool)
         self._count_recapture()
+        # Now, not only at the next forward: this forward goes on to capture into a new pool, and the evicted one's
+        # segments would sit beside both live pools until then. A block a backward still holds goes at the next.
+        self.backend.release()
         self.pending_release = True
 
     def _forget(self, key: tuple) -> None:
@@ -1236,7 +1234,6 @@ def apply_first_pass_graphs(
     *,
     backend,
     verified_device: Callable[[torch.Tensor], bool] = _default_verified_device,
-    head_on_kernel: Callable[[nn.Module], bool] = is_head_softcap_on_kernel,
 ) -> FirstPassGraphs | None:
     """``model``'s state, set on its first decoder layer if it has none: the state, or None for a model that is not
     Inkling-2-Mini's with its head. Idempotent."""
@@ -1246,9 +1243,7 @@ def apply_first_pass_graphs(
     layers, head = parts
     state = layers[0].__dict__.get(_STATE_ATTR)
     if state is None:
-        state = FirstPassGraphs(
-            layers, head, backend=backend, verified_device=verified_device, head_on_kernel=head_on_kernel
-        )
+        state = FirstPassGraphs(layers, head, backend=backend, verified_device=verified_device)
         layers[0].__dict__[_STATE_ATTR] = state
     return state
 
@@ -1271,6 +1266,20 @@ def _inactive_reason() -> str | None:
     return None
 
 
+def memory_savers_off(head: nn.Module) -> list[str]:
+    """The knobs of the kernels that free the memory the graphs' pools take, of those this run has off: the head's
+    softcap kernel (one fp32 copy of the logits fewer) and the attention residuals' shared message norm (which runs on
+    their kernels). Together they free more per token than the graphs' pools take."""
+    off = []
+    if not is_head_softcap_on_kernel(head):
+        off.append("HALO_INKLING2_LOGIT_SOFTCAP_KERNELS")
+    if not uses_attention_residual_kernels():
+        off.append("HALO_ATTENTION_RESIDUAL_KERNELS")
+    elif not uses_shared_message_norm():
+        off.append("HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM")
+    return off
+
+
 def warm_first_pass_graphs(model: nn.Module) -> None:
     """For Inkling-2-Mini with its head, on a single Hopper process with the knob on: the capture stream's cuBLAS
     workspaces made and the state set on the first decoder layer, and a line on rank 0 saying so or why not. Captures
@@ -1286,5 +1295,13 @@ def warm_first_pass_graphs(model: nn.Module) -> None:
     if is_global_main_process():
         logger.info(
             "Inkling-2-Mini's first pass replays CUDA graphs where a training forward qualifies (single process, bf16, "
-            "LoRA without dropout, unpacked rows, the head's softcap kernel on); every other forward runs eager."
+            "LoRA without dropout, unpacked rows); every other forward runs eager."
         )
+        off = memory_savers_off(_mini_parts(model)[1])
+        if off and uses_first_pass_graphs():
+            logger.warning(
+                "Inkling-2-Mini's first pass replays CUDA graphs with %s off: those kernels pay for the graphs' pools, "
+                "so a step's peak may now pass the peak without the graphs. Turn them back on, or set %s=0.",
+                " and ".join(off),
+                _FLAG,
+            )

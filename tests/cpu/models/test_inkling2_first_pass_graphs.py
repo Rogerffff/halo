@@ -70,7 +70,6 @@ def _model(*, dtype=torch.bfloat16, dropout=0.0, scopes=True):
 
 def _state(model, backend=None, **seams):
     seams.setdefault("verified_device", lambda hidden: True)
-    seams.setdefault("head_on_kernel", lambda head: True)
     return fpg.apply_first_pass_graphs(model, backend=backend or FakeGraphBackend(), **seams)
 
 
@@ -300,7 +299,6 @@ def _rebinding_family(model):
 GATES = {
     "knob off": (lambda model, mp: mp.setenv(KNOB, "0"), {}, f"{KNOB}=0"),
     "off a verified GPU": (None, {"verified_device": lambda hidden: False}, "off a Hopper GPU"),
-    "head kernel off": (None, {"head_on_kernel": lambda head: False}, "softcap kernel"),
     "more than one process": (lambda model, mp: mp.setattr(fpg, "get_global_world_size", lambda: 2), {}, "process"),
     "a submodule hook": (lambda model, mp: _hook_a_submodule(model), {}, "a hook on"),
     "a global hook": (
@@ -970,6 +968,26 @@ def test_pools_evict_the_least_recently_run_and_the_budget_stops_new_captures(mo
     assert replays[-2:] == [0, 0]
 
 
+def test_an_evicted_pool_is_released_in_the_forward_that_evicts_it(monkeypatch):
+    """A third structure's capturing forward evicts a pool and releases it there, before its own capture, so three
+    pools' segments are never held at once. Red if the release waits for the next forward's start."""
+    lengths = [11, 11, 13, 13, 17, 17]
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    released = []
+    evict = state._evict
+
+    def watched(pool):
+        before = backend.releases
+        evict(pool)
+        released.append(backend.releases - before)
+
+    monkeypatch.setattr(state, "_evict", watched)
+    _train(model, len(lengths), batch=lambda step: _batch(step, length=lengths[step]))
+    assert released and all(count == 1 for count in released), released
+
+
 def test_nothing_reads_free_memory_before_a_capture(monkeypatch, reference):
     """Whether a structure captures never depends on a memory reading."""
     source = pathlib.Path(fpg.__file__).read_text()
@@ -1051,7 +1069,6 @@ def _toy_state(backend=None):
         head,
         backend=backend or FakeGraphBackend(),
         verified_device=lambda hidden: True,
-        head_on_kernel=lambda head: True,
     )
     return state, layers, head
 
@@ -1291,6 +1308,28 @@ def test_an_output_lying_in_an_input_slot_is_refused():
 
 
 # --- the pieces other modules expose for it ---------------------------------------------------------------------------
+
+
+def test_a_kernel_that_frees_the_pools_memory_off_warns_and_keeps_the_graphs(monkeypatch, caplog, reference):
+    """The head's softcap kernel off: every forward still captures and replays in the knob-off bits, and the warm-up
+    warns with the knob that turns it back on. Red if the graphs still hang on the kernel, or the warning is gone."""
+    monkeypatch.setattr(fpg, "is_head_softcap_on_kernel", lambda head: False)
+    want = reference(3)
+    model = _model()
+    state = _state(model)
+    _same_bits(_train(model, 3), want)
+    assert (_forwards(state)[1]["captures"], _forwards(state)[1]["replays"]) == (CALLS, CALLS)
+    caplog.set_level("INFO", logger=fpg.__name__)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(fpg, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(fpg, "CudaGraphBackend", FakeGraphBackend)
+    fpg.warm_first_pass_graphs(tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(torch.bfloat16))
+    assert "HALO_INKLING2_LOGIT_SOFTCAP_KERNELS off" in caplog.text
+    monkeypatch.setenv("HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM", "0")
+    assert fpg.memory_savers_off(model) == [
+        "HALO_INKLING2_LOGIT_SOFTCAP_KERNELS",
+        "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM",
+    ]
 
 
 def test_the_head_softcap_predicate_reads_the_knob_the_dtype_and_the_module(monkeypatch):
