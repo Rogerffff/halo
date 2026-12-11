@@ -32,6 +32,9 @@ _HEAD_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopForConditionalGeneration,
 )
 _SOFTCAP_CLASSES = (inkling2_loop_modeling.Inkling2LoopSoftcap,)
+# The head module's attribute holding what a training forward's head reports to once the forward returned
+# (``note_head()``).
+HEAD_MEMORY_ATTR = "_halo_head_memory"
 _warned_fallbacks: set[str] = set()
 
 
@@ -196,9 +199,11 @@ def _knob_dispatch(upstream, copy):
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        if not uses_head_copy(self):
-            return upstream(self, *args, **kwargs)
-        return copy(self, *args, **kwargs)
+        output = copy(self, *args, **kwargs) if uses_head_copy(self) else upstream(self, *args, **kwargs)
+        holder = self.__dict__.get(HEAD_MEMORY_ATTR)
+        if holder is not None and self.training and torch.is_grad_enabled():
+            holder.note_head()
+        return output
 
     return forward
 

@@ -73,7 +73,7 @@ _GLOBAL_HOOK_DICTS = (
     "_global_backward_pre_hooks",
 )
 _POSITION_IDS = "position_ids"
-_FIRST_SIGHT = "first sight"
+FIRST_SIGHT = "first sight"
 _LIVE = "an output of its graph is still referenced, by a backward not run yet or by its caller"
 _MOVED = "an input read in place moved"
 _DRAWS = "its forward draws random numbers"
@@ -171,7 +171,7 @@ def _describe(value) -> tuple:
     return ("O", type(value).__qualname__)
 
 
-def _span_elements(tensor: torch.Tensor) -> int:
+def span_elements(tensor: torch.Tensor) -> int:
     """The elements from a tensor's first to past its last: what a slot holds of its storage."""
     if tensor.numel() == 0:
         return 0
@@ -179,10 +179,10 @@ def _span_elements(tensor: torch.Tensor) -> int:
 
 
 def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
-    return tensor.data_ptr(), tensor.data_ptr() + _span_elements(tensor) * tensor.element_size()
+    return tensor.data_ptr(), tensor.data_ptr() + span_elements(tensor) * tensor.element_size()
 
 
-def _is_out_of_memory(error: BaseException | None) -> bool:
+def is_out_of_memory(error: BaseException | None) -> bool:
     return isinstance(error, torch.OutOfMemoryError) or (error is not None and "out of memory" in str(error))
 
 
@@ -200,7 +200,7 @@ def _numeric_settings() -> tuple:
     )
 
 
-def _tensor_attributes(layer: nn.Module) -> tuple:
+def tensor_attributes(layer: nn.Module) -> tuple:
     """The tensors ``layer``'s modules hold as plain attributes, by identity: a forward that rebinds one has a Python
     effect a replay skips."""
     return tuple(
@@ -428,7 +428,7 @@ class _Survey:
         return None
 
 
-class _Inputs:
+class CallInputs:
     """A first-pass call's inputs flat, in the order the forward takes them: the leaves, their layout and
     descriptions, the position ids' leaf, and why no graph can stand behind the call, if it cannot."""
 
@@ -501,7 +501,7 @@ class _Planner:
         elif self.frozen:
             reason = "the capture budget is spent"
         elif self.seen[key] < CAPTURE_AT_SIGHT:
-            reason = _FIRST_SIGHT
+            reason = FIRST_SIGHT
         if reason is not None:
             self.broken = True
             return "eager", key, reason
@@ -733,6 +733,7 @@ class FirstPassGraphs:
         self.kernel_sizes: tuple[int, ...] = ()
         self.forward_index = 0
         self.step_key: tuple = ()
+        self._structure_readers: list[weakref.WeakMethod] = []
         self.current: dict | None = None
         self.finished: deque = deque(maxlen=KEPT_FORWARD_COUNTS)
         self.pending_release = False
@@ -756,20 +757,34 @@ class FirstPassGraphs:
         self.forward_index += 1
         self.replayed.clear()
         positions = kwargs.get(_POSITION_IDS)
-        reason = self._ineligible_reason(layer, args, positions)
+        # Walked where either tier reads the verdict: the recompute's graphs read it whatever this knob says.
+        walk = (self.disabled is None and uses_first_pass_graphs()) or any(
+            reader() is not None and reader()() for reader in self._structure_readers
+        )
+        structure = self._structure_of_forward(layer, args, positions) if walk else None
+        reason = self.disabled or (None if uses_first_pass_graphs() else f"{_FLAG}=0") or structure
         self.step_key = (env_snapshot("HALO_"), _numeric_settings())
-        self.current = {"replays": 0, "captures": 0, "eager": 0, "eager_live": 0, "reason": reason}
+        self.current = {
+            "replays": 0,
+            "captures": 0,
+            "eager": 0,
+            "eager_live": 0,
+            "reason": reason,
+            "structure": structure,
+        }
         self.planner.begin_forward(reason is None)
         _forward.current = _Forward(
             self, positions if isinstance(positions, torch.Tensor) else None, reason is None, self.step_key
         )
         return self if reason is None else None
 
-    def _ineligible_reason(self, layer: nn.Module, args: tuple, positions) -> str | None:
-        if self.disabled is not None:
-            return self.disabled
-        if not uses_first_pass_graphs():
-            return f"{_FLAG}=0"
+    def register_structure_reader(self, reader: Callable[[], bool]) -> None:
+        """``reader``, a bound method held weakly, answers at each forward's start whether its owner reads that
+        forward's structure verdict: the layers are walked where one does, whatever this tier's knob says."""
+        self._structure_readers.append(weakref.WeakMethod(reader))
+
+    def _structure_of_forward(self, layer: nn.Module, args: tuple, positions) -> str | None:
+        """Why no graph can stand behind this forward's layer calls, whichever tier and whatever its knob, or None."""
         hidden_states = args[0] if args and isinstance(args[0], torch.Tensor) else None
         if hidden_states is None or not self._verified_device(hidden_states):
             return "hidden states off a Hopper GPU"
@@ -862,7 +877,7 @@ class FirstPassGraphs:
 
     def run(self, layer: nn.Module, upstream, args: tuple, kwargs: dict):
         """The layer's first-pass call: eager, captured then replayed, or replayed, as the planner says."""
-        inputs = _Inputs(args, kwargs)
+        inputs = CallInputs(args, kwargs)
         index = self._index.get(id(layer))
         if index is None or inputs.unsupported is not None:
             self.planner.broken = True
@@ -895,7 +910,7 @@ class FirstPassGraphs:
             if failure.get("disable"):
                 # Here, once the capture's frames are cleared, so the release returns what it allocated before this
                 # forward's eager calls and its head need it.
-                self._disable(failure["disable"])
+                self.disable(failure["disable"])
             return self._eager(layer, upstream, inputs, None, failure["reason"])
         self.planner.graphs[key] = graph
         self.current["captures"] += 1
@@ -903,10 +918,10 @@ class FirstPassGraphs:
         out = self._replay(graph, key, inputs)
         if self.backend.random_position() != position:
             # Its eager sight drew none, so its draws depend on the step: this replay drew them as an eager call would.
-            self._disable("a captured call draws random numbers; every later call runs upstream's path")
+            self.disable("a captured call draws random numbers; every later call runs upstream's path")
         return out
 
-    def _miss(self, graph: _Graph, inputs: _Inputs) -> str | None:
+    def _miss(self, graph: _Graph, inputs: CallInputs) -> str | None:
         for index, address in graph.pointers:
             if inputs.leaves[index].data_ptr() != address:
                 return _MOVED
@@ -917,7 +932,7 @@ class FirstPassGraphs:
             return _LIVE
         return None
 
-    def _eager(self, layer: nn.Module, upstream, inputs: _Inputs, key: tuple | None, reason: str):
+    def _eager(self, layer: nn.Module, upstream, inputs: CallInputs, key: tuple | None, reason: str):
         self.current["eager"] += 1
         if reason == _LIVE:
             self.current["eager_live"] += 1
@@ -925,15 +940,15 @@ class FirstPassGraphs:
             return inputs.call(upstream, layer)
         # A call that may capture later: a forward rebinding a module's tensor attribute has an effect no replay makes,
         # and one that draws random numbers is never captured.
-        before, position = _tensor_attributes(layer), self.backend.random_position()
+        before, position = tensor_attributes(layer), self.backend.random_position()
         out = inputs.call(upstream, layer)
-        if _tensor_attributes(layer) != before:
+        if tensor_attributes(layer) != before:
             self.planner.refuse(key, "its forward rebinds a module's tensor attribute")
         elif self.backend.random_position() != position:
             self.planner.refuse(key, _DRAWS)
         return out
 
-    def _replay(self, graph: _Graph, key: tuple, inputs: _Inputs):
+    def _replay(self, graph: _Graph, key: tuple, inputs: CallInputs):
         self._withdraw_masks(graph)
         self._stage(graph, inputs.leaves)
         self.backend.replay(graph.graph)
@@ -1043,7 +1058,7 @@ class FirstPassGraphs:
             return "chained"
         return "slot"
 
-    def _capture(self, layer: nn.Module, upstream, inputs: _Inputs, key: tuple, pool: _Pool):
+    def _capture(self, layer: nn.Module, upstream, inputs: CallInputs, key: tuple, pool: _Pool):
         # The body keeps the static arguments alone once planned: the call's own inputs, the previous layers' outputs
         # among them, must not outlive the capture through it.
         pointers, slots, plan = [], [], {"inputs": inputs}
@@ -1066,7 +1081,7 @@ class FirstPassGraphs:
                     if kind != "slot":
                         statics.append(leaf)
                         continue
-                    offset, span = leaf.storage_offset(), _span_elements(leaf)
+                    offset, span = leaf.storage_offset(), span_elements(leaf)
                     klass = (leaf.dtype, offset + span)
                     slot_key, slot = pool.slot(leaf.dtype, offset + span, occurrences[klass], leaf.device)
                     occurrences[klass] += 1
@@ -1094,7 +1109,7 @@ class FirstPassGraphs:
             failure = {
                 "reason": f"capture failed: {type(error or end_error).__name__}: {str(error or end_error)[:200]}"
             }
-            if _is_out_of_memory(error) or _is_out_of_memory(end_error):
+            if is_out_of_memory(error) or is_out_of_memory(end_error):
                 failure["disable"] = "a capture ran out of memory; every later call runs upstream's path"
             elif end_error is not None:
                 failure["disable"] = "a capture did not end cleanly; every later call runs upstream's path"
@@ -1135,7 +1150,9 @@ class FirstPassGraphs:
                 logger, _warned, reason, "Inkling-2-Mini's first-pass graphs are dropped and recaptured: %s.", reason
             )
 
-    def _disable(self, reason: str) -> None:
+    def disable(self, reason: str) -> None:
+        """Every graph and pool released, and no later forward captures or replays: ``reason`` is what each forward
+        reports. The recompute's graphs call it too when the memory check after a capture fails."""
         self.disabled = reason
         self.planner.broken = True
         for pool in self.pools:
@@ -1211,7 +1228,7 @@ def build_first_pass_graph_forward(upstream):
     return forward
 
 
-def _mini_parts(model: nn.Module) -> tuple[list[nn.Module], nn.Module] | None:
+def find_mini_parts(model: nn.Module) -> tuple[list[nn.Module], nn.Module] | None:
     """A Mini model's decoder layers in order and its head, or None when ``model`` holds no Mini head or its first layer
     loops (a forward would then call it more than once)."""
     head = next((module for module in model.modules() if isinstance(module, _HEAD_CLASSES)), None)
@@ -1237,7 +1254,7 @@ def apply_first_pass_graphs(
 ) -> FirstPassGraphs | None:
     """``model``'s state, set on its first decoder layer if it has none: the state, or None for a model that is not
     Inkling-2-Mini's with its head. Idempotent."""
-    parts = _mini_parts(model)
+    parts = find_mini_parts(model)
     if parts is None:
         return None
     layers, head = parts
@@ -1250,13 +1267,13 @@ def apply_first_pass_graphs(
 
 def find_first_pass_graphs(model: nn.Module) -> FirstPassGraphs | None:
     """``model``'s state, or None when it has none."""
-    parts = _mini_parts(model)
+    parts = find_mini_parts(model)
     return parts[0][0].__dict__.get(_STATE_ATTR) if parts is not None else None
 
 
-def _inactive_reason() -> str | None:
-    if not uses_first_pass_graphs():
-        return f"{_FLAG}=0"
+def find_process_refusal() -> str | None:
+    """Why this process runs no CUDA graph of Mini's, whatever either tier's knob says (no CUDA, a GPU other than Hopper,
+    more than one process), or None."""
     if not torch.cuda.is_available():
         return "no CUDA device"
     if not is_hopper_process():
@@ -1264,6 +1281,12 @@ def _inactive_reason() -> str | None:
     if get_global_world_size() > 1:
         return "more than one process"
     return None
+
+
+def _inactive_reason() -> str | None:
+    if not uses_first_pass_graphs():
+        return f"{_FLAG}=0"
+    return find_process_refusal()
 
 
 def memory_savers_off(head: nn.Module) -> list[str]:
@@ -1284,7 +1307,7 @@ def warm_first_pass_graphs(model: nn.Module) -> None:
     """For Inkling-2-Mini with its head, on a single Hopper process with the knob on: the capture stream's cuBLAS
     workspaces made and the state set on the first decoder layer, and a line on rank 0 saying so or why not. Captures
     nothing: each call structure captures at its second sight. Any other model does nothing. Rank-local."""
-    if _mini_parts(model) is None:
+    if find_mini_parts(model) is None:
         return
     reason = _inactive_reason()
     if reason is not None:
@@ -1297,7 +1320,7 @@ def warm_first_pass_graphs(model: nn.Module) -> None:
             "Inkling-2-Mini's first pass replays CUDA graphs where a training forward qualifies (single process, bf16, "
             "LoRA without dropout, unpacked rows); every other forward runs eager."
         )
-        off = memory_savers_off(_mini_parts(model)[1])
+        off = memory_savers_off(find_mini_parts(model)[1])
         if off and uses_first_pass_graphs():
             logger.warning(
                 "Inkling-2-Mini's first pass replays CUDA graphs with %s off: those kernels pay for the graphs' pools, "

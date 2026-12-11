@@ -51,6 +51,13 @@ REVIEWED_SCOPE_USERS = {
     ("halo/models/families/qwen4_exp/sparse_attention.py", "select_qsa_keys", "slot"),
     ("halo/models/gradient_checkpointing.py", "counts_toward_expert_load", "active_recompute_scope"),
     ("halo/models/families/inkling2_first_pass_graphs.py", "_state_of_call", "active_recompute_scope"),
+    # The recompute's graphs store into their slot in Mini's first pass, from a wrapper outside the first pass's, which
+    # runs whether or not that call replays.
+    ("halo/models/families/inkling2_recompute_graphs.py", "_state_of_first_pass", "active_recompute_scope"),
+    ("halo/models/families/inkling2_recompute_graphs.py", "build_recompute_graph_forward", "active_recompute_scope"),
+    ("halo/models/families/inkling2_recompute_graphs.py", "build_recompute_graph_forward", "slot"),
+    ("halo/models/families/inkling2_recompute_graphs.py", "forward", "active_recompute_scope"),
+    ("halo/models/families/inkling2_recompute_graphs.py", "forward", "slot"),
 }
 
 
@@ -161,7 +168,14 @@ def test_training_steps_replay_every_call_from_the_third_forward_in_the_knob_off
     state = _state(model)
     _same_bits(_train(model, 5), want)
     forwards = _forwards(state)
-    assert forwards[0] == {"replays": 0, "captures": 0, "eager": CALLS, "eager_live": 0, "reason": None}
+    assert forwards[0] == {
+        "replays": 0,
+        "captures": 0,
+        "eager": CALLS,
+        "eager_live": 0,
+        "reason": None,
+        "structure": None,
+    }
     assert (forwards[1]["captures"], forwards[1]["replays"]) == (CALLS, CALLS)
     assert all(f["replays"] == CALLS and f["eager"] == 0 and f["eager_live"] == 0 for f in forwards[2:])
 

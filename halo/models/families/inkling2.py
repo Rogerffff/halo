@@ -35,6 +35,7 @@ from halo.models.families.inkling2_message_gate import (
     warm_message_gate,
 )
 from halo.models.families.inkling2_output_gate import build_output_gate_forward, warm_output_gates
+from halo.models.families.inkling2_recompute_graphs import build_recompute_graph_forward, warm_recompute_graphs
 from halo.models.families.inkling2_residual_add import (
     RESIDUAL_ADD_FORWARDS,
     build_residual_add_forward,
@@ -281,9 +282,11 @@ def _mini_kernel_forwards() -> dict:
         "GatedOutputProjection": build_output_gate_forward(cls("GatedOutputProjection").forward),
         **{name: build(cls(name).forward) for name, _, build in HEAD_NORM_FORWARDS + HEAD_FORWARDS},
         **{
-            name: build_first_pass_graph_forward(
-                build_value_norm_marking_forward(
-                    _decoder_layer_forward(build_residual_add_forward(cls(name).forward, copy))
+            name: build_recompute_graph_forward(
+                build_first_pass_graph_forward(
+                    build_value_norm_marking_forward(
+                        _decoder_layer_forward(build_residual_add_forward(cls(name).forward, copy))
+                    )
                 )
             )
             for name, _, copy in RESIDUAL_ADD_FORWARDS
@@ -313,6 +316,8 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_logit_softcaps)
     register_kernel_warmup(warm_residual_adds)
     register_kernel_warmup(warm_first_pass_graphs)
+    # After the first pass's: the recompute's state reads the first pass's, and makes it where that knob is off.
+    register_kernel_warmup(warm_recompute_graphs)
     if inkling2_modeling.Inkling2TopKRouter.forward is not _router_forward:
         _patch_module(
             inkling2_modeling, "Inkling2", _baseline_forwards(inkling2_modeling, "Inkling2", _DECODER_LAYERS)
