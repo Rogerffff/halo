@@ -220,6 +220,106 @@ def test_rows_shorter_than_two_tiles_pad_with_tokens_that_reach_themselves_alone
         assert torch.equal(per_score[row, length:, length:], torch.eye(padded - length, dtype=torch.bool))
 
 
+# Each form a forward's calls read their masks in, by the function that builds and reads them and its split:
+# FlexAttention's calls of three rows, of one, and a row's own mask; the relative-attention kernel's one call and its
+# calls per row.
+_ENTRY_KINDS = {
+    "flex, one call": (kernel._block_masks, 3),
+    "flex, per row": (kernel._block_masks, 1),
+    "flex, a row's own mask": (kernel._block_masks, None),
+    "kernel, one call": (kernel._kernel_masks, True),
+    "kernel, per row": (kernel._kernel_masks, False),
+}
+_STAGED_WINDOW, _STAGED_ROWS = 300, 3
+
+
+def _entry_of(kind: str, position_ids, padding_mask, length: int = _MASK_LENGTH):
+    """The masks of ``kind`` a forward over ``position_ids`` reads, built where it has none: its cache's key and
+    entry."""
+    build, split = _ENTRY_KINDS[kind]
+    build(position_ids, padding_mask, _STAGED_WINDOW, _STAGED_ROWS, length, split)
+    ((key, entry),) = kernel.block_mask_cache(position_ids).items()
+    return key, entry
+
+
+def _tensors_of(entry) -> list:
+    return [tensor for call in entry[2] for tensor in kernel._call_tensors(call)]
+
+
+def _same_masks(got, want) -> None:
+    for value, expected in zip(_tensors_of(got), _tensors_of(want), strict=True):
+        assert (value is None and expected is None) or torch.equal(value, expected)
+    for mine, reference in zip(got[2], want[2], strict=True):
+        rows = 1 if mine.first.dim() == 1 else mine.first.shape[0]
+        assert torch.equal(
+            create_mask(mine.block_mask.mask_mod, rows, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu"),
+            create_mask(reference.block_mask.mask_mod, rows, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("kind", list(_ENTRY_KINDS))
+def test_staged_masks_take_a_later_forwards_masks_in_place_and_build_none(monkeypatch, kind):
+    """Masks staged from one forward onto another position-ids tensor, then refilled from a forward with other
+    documents and padding: every bound and table the staged masks hold equals the later forward's, their mask function
+    reads the refilled bounds, reading them through the target builds no mask, and the earlier forward's masks stay as
+    they were. A refill noted for the same entry copies nothing until the notes go; a forward of another length
+    refills nothing. Red if a refill leaves a bound or a table behind, a staged copy shares the earlier forward's
+    tensors, or the target builds its own."""
+    build, split = _ENTRY_KINDS[kind]
+    earlier = _packed_positions((260, 219, 41))
+    later = torch.arange(_MASK_LENGTH).unsqueeze(0)
+    padding = _left_padded(_STAGED_ROWS, _MASK_LENGTH)
+    key, source = _entry_of(kind, earlier, None)
+    kept = [None if tensor is None else tensor.clone() for tensor in _tensors_of(source)]
+    target, staged = earlier.clone(), {}
+    assert kernel.stage_block_masks(earlier, target, padding, staged) == [key]
+    _, want = _entry_of(kind, later, padding)
+    copied = {}
+    assert kernel.refill_block_masks(later, staged, [key], copied) and copied[key] is want
+    builds = []
+    compiled = kernel._compiled_block_mask
+    monkeypatch.setattr(
+        kernel, "_compiled_block_mask", lambda *args, **kwargs: builds.append(1) or compiled(*args, **kwargs)
+    )
+    got = build(target, padding, _STAGED_WINDOW, _STAGED_ROWS, _MASK_LENGTH, split)
+    entry = kernel.block_mask_cache(target)[key]
+    assert not builds and got is entry[2 if build is kernel._kernel_masks else 1] and entry[2] is staged[key]
+    _same_masks(entry, want)
+    for value, before in zip(_tensors_of(source), kept, strict=True):
+        assert (value is None and before is None) or torch.equal(value, before)
+    staged[key][0].first.zero_()
+    assert kernel.refill_block_masks(later, staged, [key], copied) and not staged[key][0].first.any()
+    copied.clear()
+    assert kernel.refill_block_masks(later, staged, [key], copied)
+    _same_masks(entry, want)
+    shorter = torch.arange(_MASK_LENGTH - 130).unsqueeze(0)
+    _entry_of(kind, shorter, None, _MASK_LENGTH - 130)
+    assert not kernel.refill_block_masks(shorter, staged, [key], {})
+
+
+def test_masks_shaped_otherwise_or_of_another_form_are_never_staged_or_refilled():
+    """An entry of another form beside the masks (a two-element entry, a call that is no ``CallMasks``) is left out of
+    the staging, and nothing raises; a later entry under the staged key whose bounds are shaped otherwise refills
+    nothing and leaves the staged copies as they were. Red if the staging takes an entry it cannot refill, or a refill
+    copies into tensors of another shape."""
+    earlier = torch.arange(_MASK_LENGTH).unsqueeze(0)
+    key, _ = _entry_of("kernel, one call", earlier, None)
+    cache = kernel.block_mask_cache(earlier)
+    cache[("another", 1)] = (None, ["masks"])
+    cache[("another", 2)] = (None, [], ["masks"])
+    staged = {}
+    assert kernel.stage_block_masks(earlier, earlier.clone(), None, staged) == [key] and list(staged) == [key]
+    later = torch.arange(_MASK_LENGTH).unsqueeze(0)
+    _, entry = _entry_of("kernel, one call", later, _left_padded(_STAGED_ROWS, _MASK_LENGTH))
+    call = entry[2][0]
+    longer = call._replace(first=torch.zeros(_STAGED_ROWS, _MASK_LENGTH + 1, dtype=torch.int32))
+    kernel.block_mask_cache(later)[key] = (entry[0], entry[1], [longer])
+    kept = [None if tensor is None else tensor.clone() for tensor in kernel._call_tensors(staged[key][0])]
+    assert not kernel.refill_block_masks(later, staged, [key], {})
+    for value, before in zip(kernel._call_tensors(staged[key][0]), kept, strict=True):
+        assert (value is None and before is None) or torch.equal(value, before)
+
+
 def test_one_forward_builds_each_block_mask_once():
     position_ids = _packed_positions()
     first = kernel._block_masks(position_ids, None, 16, 1, sum(DOCUMENTS), 1)

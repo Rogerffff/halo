@@ -121,7 +121,9 @@ class _WarmupCall(NamedTuple):
 
 
 class BlockMaskCache(dict):
-    """A forward's block masks, kept on its ``position_ids`` and keyed as :func:`_block_masks` keys them. Under
+    """A forward's block masks, kept on its ``position_ids`` and keyed as :func:`_block_masks` and :func:`_kernel_masks`
+    key them, each entry the padding mask they were built under, the calls' block masks in order and the calls'
+    :class:`CallMasks` (each mask with the bounds its function reads). Under
     :func:`block_mask_capture` it notes the capture that builds each mask and the masks a capture reads that another
     built, so a graph replays only behind its masks' builders; outside one it is a plain dict."""
 
@@ -244,6 +246,12 @@ def _block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=rows, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
+def _bounded_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
+    """The block mask over ``first`` and ``valid``: one row's, without a batch axis, where they are ``[seq]``, else a
+    call's over their rows."""
+    return _row_block_mask(first, valid) if first.dim() == 1 else _block_mask(first, valid)
+
+
 def _call_bounds(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -283,18 +291,17 @@ def _block_masks(
     # A call over part of the batch takes its bounds as tensors of their own: a graph compiled on a view guards on the
     # batch size of its base.
     if rows_per_call is None:
-        block_masks = [
-            _row_block_mask(row_first.clone(), row_valid.clone())
-            for row_first, row_valid in zip(first, valid, strict=True)
-        ]
+        bounds = [(row_first.clone(), row_valid.clone()) for row_first, row_valid in zip(first, valid, strict=True)]
     elif rows_per_call >= batch:
-        block_masks = [_block_mask(first, valid)]
+        bounds = [(first, valid)]
     else:
-        block_masks = [
-            _block_mask(call_first.clone(), call_valid.clone())
+        bounds = [
+            (call_first.clone(), call_valid.clone())
             for call_first, call_valid in zip(first.split(rows_per_call), valid.split(rows_per_call), strict=True)
         ]
-    cache[key] = (padding_mask, block_masks)
+    calls = [CallMasks(_bounded_block_mask(*bound), *bound) for bound in bounds]
+    block_masks = [call.block_mask for call in calls]
+    cache[key] = (padding_mask, block_masks, calls)
     return block_masks
 
 
@@ -321,7 +328,7 @@ def _kernel_masks(
     key = (_KERNEL_MASKS, window, batch, length, one_call)
     entry = cache.get(key)
     if entry is not None and entry[0] is padding_mask:
-        return entry[1]
+        return entry[2]
     first, valid = _call_bounds(position_ids, padding_mask, window, batch, length)
     rows_per_call = _rows_per_mask(first.shape[-1]) if one_call else 1
     if rows_per_call >= batch:
@@ -331,8 +338,88 @@ def _kernel_masks(
         for call_first, call_valid in zip(first.split(rows_per_call), valid.split(rows_per_call), strict=True):
             call_first, call_valid = call_first.clone(), call_valid.clone()
             calls.append(CallMasks(_block_mask(call_first, call_valid), call_first, call_valid))
-    cache[key] = (padding_mask, calls)
+    cache[key] = (padding_mask, [call.block_mask for call in calls], calls)
     return calls
+
+
+def _entry_calls(entry) -> list[CallMasks] | None:
+    """A cache entry's :class:`CallMasks`, or None for an entry of any other form."""
+    if not (isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[2], list)):
+        return None
+    calls = entry[2]
+    known = all(isinstance(call, CallMasks) and isinstance(call.block_mask, BlockMask) for call in calls)
+    return calls if known else None
+
+
+def _call_tensors(call: CallMasks) -> tuple:
+    """A call's bounds, then its block mask's tensors in order, None where the mask holds none."""
+    tables = (value for value in call.block_mask.as_tuple() if value is None or isinstance(value, torch.Tensor))
+    return (call.first, call.valid, *tables)
+
+
+def _copied_call(call: CallMasks) -> CallMasks:
+    first, valid = call.first.clone(), call.valid.clone()
+    return CallMasks(_bounded_block_mask(first, valid), first, valid)
+
+
+def stage_block_masks(source: torch.Tensor, target: torch.Tensor, padding_mask, staged: dict) -> list:
+    """The keys of the masks ``source``'s forward built, each set on ``target``'s cache with ``padding_mask`` as a copy
+    over bounds of its own, shared through ``staged`` by key: a CUDA graph reading masks through ``target`` builds
+    none, and :func:`refill_block_masks` writes a later forward's into the copies in place. An entry of another form
+    is left out, so a graph reading it builds its own."""
+    cache = block_mask_cache(target)
+    keys = []
+    for key, entry in block_mask_cache(source).items():
+        calls = _entry_calls(entry)
+        if calls is None:
+            continue
+        own = staged.get(key)
+        if own is None:
+            own = staged[key] = [_copied_call(call) for call in calls]
+        cache[key] = (padding_mask, [call.block_mask for call in own], own)
+        keys.append(key)
+    return keys
+
+
+def _same_layout(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return a.shape == b.shape and a.dtype == b.dtype
+
+
+def _fits(calls: list, own: list) -> bool:
+    """Whether ``calls`` hold tensors laid out as the staged ``own`` hold, under masks of the same lengths and blocks,
+    so they copy in place."""
+    return len(calls) == len(own) and all(
+        call.block_mask.seq_lengths == mine.block_mask.seq_lengths
+        and call.block_mask.BLOCK_SIZE == mine.block_mask.BLOCK_SIZE
+        and all(_same_layout(a, b) for a, b in zip(_call_tensors(call), _call_tensors(mine), strict=True))
+        for call, mine in zip(calls, own, strict=True)
+    )
+
+
+def refill_block_masks(source: torch.Tensor, staged: dict, keys: list, copied: dict) -> bool:
+    """The masks ``source``'s forward built at ``keys``, copied into their staged copies in place and noted in
+    ``copied`` by key; a key noted as copied from the same entry is skipped (the caller clears the notes where an entry
+    may be rewritten in place). False, copying nothing, where a mask is missing, of another form or shaped otherwise."""
+    cache = block_mask_cache(source)
+    pending = []
+    for key in keys:
+        entry = cache.get(key)
+        if entry is not None and copied.get(key) is entry:
+            continue
+        calls = _entry_calls(entry)
+        if calls is None or not _fits(calls, staged[key]):
+            return False
+        pending.append((key, entry, calls))
+    with torch.no_grad():
+        for key, entry, calls in pending:
+            for own, call in zip(staged[key], calls, strict=True):
+                for target, value in zip(_call_tensors(own), _call_tensors(call), strict=True):
+                    if target is not None:
+                        target.copy_(value)
+            copied[key] = entry
+    return True
 
 
 def _relative_score_mod(position_bias: torch.Tensor, *, natural: bool = False):

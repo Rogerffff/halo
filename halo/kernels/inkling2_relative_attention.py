@@ -182,8 +182,9 @@ BACKWARD_CONFIG = BackwardConfig(32, 128, 128, 32, 8, 3, 8, 4)
 
 
 class CallMasks(NamedTuple):
-    """One call's bounds and block mask: ``first`` and ``valid`` int32 ``[rows, length]`` (the first key each query
-    reaches, and which keys are not padding), ``block_mask`` built from them at :data:`SPARSE_BLOCK`."""
+    """One call's bounds and block mask: ``first`` and ``valid`` int32 ``[rows, length]`` (``[length]`` under a
+    FlexAttention mask without a batch axis), the first key each query reaches and which keys are not padding, and
+    ``block_mask`` built from them at :data:`SPARSE_BLOCK`."""
 
     block_mask: BlockMask
     first: torch.Tensor
