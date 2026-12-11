@@ -7,6 +7,7 @@ runs on the tiny Inkling-2-Mini too, the control that it sees the kernels where 
 import functools
 import inspect
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from halo.models.families import inkling2_head_norm as head_norm
 from halo.models.families import inkling2_logit_softcap as logit_softcap
 from halo.models.families import inkling2_message_gate as message_gate
 from halo.models.families import inkling2_output_gate as output_gate
+from halo.models.families import inkling2_recompute_graphs as recompute_graphs
 from halo.models.families import inkling2_residual_add as residual_add
 from halo.models.families import inkling2_short_convolution as short_convolution
 from halo.models.families import inkling2_softcapped_glu as softcapped_glu
@@ -96,8 +98,27 @@ KERNEL_WARMERS = (
     (logit_softcap, "warm_logit_softcap_kernels"),
     (residual_add, "warm_upcast_add_kernels"),
     (first_pass_graphs, "CudaGraphBackend"),
+    (recompute_graphs, "_warm_device_thread"),
 )
 WARMUP_LOGGERS = {module.__name__ for module, _ in KERNEL_WARMERS}
+# How many times each warmer runs for the tiny bf16 Mini, the attention residuals on a GPU other than Hopper: the
+# residuals once per partial block's dtype (bf16, and fp32 at the MLP input), the convolutions once per (taps,
+# channels) and the head norms once per head width, two of each in the tiny model; every other warmer once, the graph
+# tiers' backend and device thread among them, which the second tier takes from the first.
+MINI_WARMS = {
+    "warm_block_attention_residual_kernels": 2,
+    "warm_tanh_gated_mix_kernels": 1,
+    "warm_softcapped_glu_kernels": 1,
+    "warm_causal_depthwise_conv_kernels": 2,
+    "warm_head_vector_norm_kernels": 2,
+    "warm_sigmoid_gate_kernels": 1,
+    "warm_logit_softcap_kernels": 1,
+    "warm_upcast_add_kernels": 1,
+    "CudaGraphBackend": 1,
+    "_warm_device_thread": 1,
+}
+# What each warmer's stand-in returns: as a backend, the capture stream the recompute's device warm-up reads.
+STAND_IN_BACKEND = SimpleNamespace(stream=None)
 # The family modules whose kernels serve Hopper alone.
 HOPPER_GATED = (output_gate, logit_softcap, residual_add, first_pass_graphs)
 # The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
@@ -265,25 +286,31 @@ def test_every_warmups_status_line_survives_a_warning_root():
 @pytest.mark.parametrize(("name", "warms"), [(SMALL, False), (MINI, True)])
 def test_the_warmups_compile_and_say_nothing_for_a_small_model(monkeypatch, caplog, name, warms):
     """Every registered warm-up, on a CUDA device the host lacks and with upstream's convolution on causal-conv1d:
-    Inkling-2-Small's model compiles no kernel and logs no status line; Inkling-2-Mini's compiles each kernel and
-    logs one line per warm-up, the control. Red when a warm-up reads Small's modules."""
+    Inkling-2-Small's model compiles no kernel, makes no workspace and logs no status line; Inkling-2-Mini's, in bf16,
+    runs each warmer as often as ``MINI_WARMS`` says, one graph-tier backend and one device warm-up among them, and
+    logs one line per warm-up, the control. Red when a warm-up reads Small's modules, or Mini's misses or repeats
+    one."""
     compiled = {warmer: 0 for _, warmer in KERNEL_WARMERS}
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(block_residual, "is_hopper_process", lambda: False)
     monkeypatch.setattr(short_convolution, "_upstream_runs_the_package", lambda module: True)
+
+    def counted(*_, warmer: str):
+        compiled[warmer] += 1
+        return STAND_IN_BACKEND
+
     for module, warmer in KERNEL_WARMERS:
-        monkeypatch.setattr(
-            module, warmer, lambda *_, warmer=warmer: compiled.__setitem__(warmer, compiled[warmer] + 1)
-        )
+        monkeypatch.setattr(module, warmer, functools.partial(counted, warmer=warmer))
     torch.manual_seed(0)
-    model = tiny_family_model(TINY_MOE_FAMILIES[name])
+    # bf16, the run dtype every kernel takes, the head's softcap among them.
+    model = tiny_family_model(TINY_MOE_FAMILIES[name]).to(torch.bfloat16)
     with caplog.at_level(logging.INFO):
         warm_registered_kernels(model)
     lines = [record.getMessage() for record in caplog.records if record.name in WARMUP_LOGGERS]
     if warms:
-        assert all(compiled.values()) and len(lines) == len(KERNEL_WARMERS), (compiled, lines)
+        assert compiled == MINI_WARMS and len(lines) == len(KERNEL_WARMERS), (compiled, lines)
     else:
         assert set(compiled.values()) == {0} and lines == [], (compiled, lines)
 
