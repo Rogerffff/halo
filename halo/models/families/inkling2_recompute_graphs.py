@@ -957,7 +957,8 @@ def _no_state():
 
 def _state_of_first_pass(layer: nn.Module, kwargs: dict) -> RecomputeGraphs | None:
     """The state a first-pass call belongs to: a training forward's first pass under a reentrant checkpoint (grad off
-    inside a scope whose caller had it on), at its first layer or behind it (the same position ids)."""
+    inside a scope whose caller had it on), at its first layer or behind it (the same position ids, and one of its
+    model's layers: another model's, a copy's, fed the same position ids, takes no key that would stand for them all)."""
     scope = active_recompute_scope()
     if scope is None or scope.is_recompute or not scope.grad_enabled or torch.is_grad_enabled():
         return None
@@ -968,7 +969,7 @@ def _state_of_first_pass(layer: nn.Module, kwargs: dict) -> RecomputeGraphs | No
     state = held() if held is not None else None
     if state is None or state.positions is None or kwargs.get(POSITION_IDS) is not state.positions():
         return None
-    return state
+    return state if id(layer) in state._index else None
 
 
 def build_recompute_graph_forward(upstream):

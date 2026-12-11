@@ -911,6 +911,28 @@ def test_a_forward_that_raises_after_its_start_captured_leaves_no_plan_unchecked
     assert state.recaptures == 2, state.counts()
 
 
+def test_a_copy_fed_the_same_position_ids_takes_no_key_of_the_recompute():
+    """A deep copy of the model trained beside it, after it in each step and fed the same position ids tensor: the
+    copy's layers are none of the state's, so every key the state records, captures or replays under names one of its
+    own model's layers, and its steps replay as alone. Red if another model's layer reaches the recompute, under the
+    key with no layer index that all such layers would share."""
+    model = _model()
+    _, state = _states(model)
+    twin = copy.deepcopy(model)
+    positions = torch.arange(11).expand(2, 11)
+    keys = set()
+    for step in range(4):
+        rows = {**_batch(step), "position_ids": positions}
+        loss = model(**rows).logits.float().square().mean() + twin(**rows).logits.float().square().mean()
+        keys.update(state.records)
+        loss.backward()
+        keys.update(state.records, state.plans)
+        model.zero_grad()
+        twin.zero_grad()
+    assert keys and all(key[0] is not None for key in keys), sorted(key[0] for key in keys if key[0] is None)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, CALLS], _every_forward(state)
+
+
 def test_a_refused_forward_that_captured_nothing_keeps_the_plans(reference):
     """A submodule hook on for the fourth step alone, every structure captured before it: that step runs eager and
     captures nothing at its start, so the plans stay and the fifth step replays them, with no recapture. Red if every
