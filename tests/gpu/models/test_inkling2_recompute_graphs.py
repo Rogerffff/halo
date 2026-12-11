@@ -354,6 +354,21 @@ def check_plans_captured_under_another_setting_go() -> None:
     assert state.recaptures == 2 and state.disabled is None, state.counts()
 
 
+def check_a_gradient_hook_on_a_parameter_runs_eager() -> None:
+    """A hook doubling a LoRA weight's gradient on the fourth layer from the first step: the first pass's survey finds
+    it and both tiers run upstream's path, in the knob-off bits. Without the gate the recompute's capture runs the hook
+    inside its backward graph and the accumulation runs it again, so the weight's gradient comes out doubled twice."""
+
+    def train(model):
+        weight = next(p for n, p in model.named_parameters() if ".layers.3." in n and "lora_A" in n)
+        weight.register_hook(lambda grad: grad * 2)
+        return _train(model, 4)
+
+    got, want, state = _compare(train)
+    _assert_same_bits(got, want)
+    assert not any(f["captures"] or f["replays"] for f in _every_forward(state)), _every_forward(state)
+
+
 def check_the_pool_goes_with_the_model() -> None:
     """Deleting the model frees its state, its pool and its graphs: the pool's segments go back to the device."""
     with _knob("1"):
@@ -402,6 +417,7 @@ def run(ctx) -> dict:
     record_check(checks, "dropout_from_the_start", check_lora_dropout_from_the_first_step_runs_eager)
     record_check(checks, "dropout_at_capture", check_plans_captured_under_a_raised_lora_dropout_go_with_it)
     record_check(checks, "setting_at_capture", check_plans_captured_under_another_setting_go)
+    record_check(checks, "gradient_hook", check_a_gradient_hook_on_a_parameter_runs_eager)
     record_check(checks, "pool_lifetime", check_the_pool_goes_with_the_model)
     return {"checks": checks}
 

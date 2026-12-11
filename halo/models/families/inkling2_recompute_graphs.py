@@ -39,6 +39,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     find_mini_parts,
     find_process_refusal,
     forward_shape,
+    input_versions,
     is_out_of_memory,
     memory_savers_off,
     private_pools,
@@ -399,11 +400,6 @@ def _reads_output(layer: nn.Module | None) -> bool:
     return layer is not None and bool(layer._forward_hooks or layer._backward_hooks or layer._backward_pre_hooks)
 
 
-def _versions(args: tuple, kwargs: dict) -> list[int]:
-    """The version counters of a call's tensor leaves: an in-place write moves one."""
-    return [leaf._version for leaf in CallInputs(args, kwargs).leaves if isinstance(leaf, torch.Tensor)]
-
-
 class RecomputeGraphs:
     """The recompute's graphs of one Mini model, held by its first decoder layer: the plans in one private pool, the
     records waiting for a capture, the statics, and the counts. Captures go through the first pass's backend, and a
@@ -596,7 +592,7 @@ class RecomputeGraphs:
         self._count_eager(reason)
         record = slot.get("record") if key not in self.refused else None
         attributes, position = tensor_attributes(layer), self.backend.random_position()
-        versions = _versions(args, kwargs)
+        versions = input_versions(CallInputs(args, kwargs))
         output = upstream(layer, *args, **kwargs)
         if tensor_attributes(layer) != attributes:
             self._refuse(key, _REBINDS)
@@ -604,7 +600,7 @@ class RecomputeGraphs:
             self._refuse(key, _DRAWS)
         elif not isinstance(output, torch.Tensor):
             self._refuse(key, _MULTIPLE_OUTPUTS)
-        elif _versions(args, kwargs) != versions:
+        elif input_versions(CallInputs(args, kwargs)) != versions:
             self._refuse(key, _WRITES_INPUTS)
         elif record is not None and record.untaken:
             self._refuse(key, _UNTAKEN)

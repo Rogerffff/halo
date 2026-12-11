@@ -244,6 +244,77 @@ def test_a_call_that_starts_drawing_at_its_capture_turns_the_graphs_off(monkeypa
     assert all(not f["replays"] for f in _forwards(state)[2:]), _forwards(state)
 
 
+# Settings outside the HALO_ knobs that pick a kernel (and so the numbers), each with the call that sets it.
+_KERNEL_SETTINGS = {
+    "tf32": (
+        lambda: torch.backends.cuda.matmul.allow_tf32,
+        lambda v: setattr(torch.backends.cuda.matmul, "allow_tf32", v),
+    ),
+    "math_sdp": (torch.backends.cuda.math_sdp_enabled, torch.backends.cuda.enable_math_sdp),
+    "flash_sdp": (torch.backends.cuda.flash_sdp_enabled, torch.backends.cuda.enable_flash_sdp),
+    "mem_efficient_sdp": (torch.backends.cuda.mem_efficient_sdp_enabled, torch.backends.cuda.enable_mem_efficient_sdp),
+    "cudnn_sdp": (torch.backends.cuda.cudnn_sdp_enabled, torch.backends.cuda.enable_cudnn_sdp),
+}
+
+
+@pytest.mark.parametrize("name", [*_KERNEL_SETTINGS, "default_dtype"])
+def test_a_setting_that_picks_a_kernel_moves_the_step_key(name):
+    """Each setting a kernel's choice reads, flipped, gives another step key, so a call under it takes a key of its
+    own. Red if a setting that changes the numbers is left out of the key."""
+    before = fpg._numeric_settings()
+    if name == "default_dtype":
+        previous = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            assert fpg._numeric_settings() != before
+        finally:
+            torch.set_default_dtype(previous)
+        return
+    read, write = _KERNEL_SETTINGS[name]
+    value = read()
+    write(not value)
+    try:
+        assert fpg._numeric_settings() != before
+    finally:
+        write(value)
+    assert fpg._numeric_settings() == before
+
+
+class _HalvesItsInput(nn.Module):
+    """A module that halves its first input in place in a no-grad pass: in a decoder layer's attention input, one of
+    the layer call's own tensors."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, first, *args, **kwargs):
+        if not torch.is_grad_enabled():
+            first.mul_(0.5)
+        return self.inner(first, *args, **kwargs)
+
+
+def test_a_call_whose_forward_writes_its_input_is_never_captured(monkeypatch):
+    """The last layer's attention input halves the call's block states in place in the first pass: that layer's call
+    writes one of its inputs, so it is refused at its first sight and runs eager in every step, while every other call
+    replays from the third forward; in the knob-off bits. Red if the call captures: its replay would halve the static
+    copy, not the caller's tensor."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        layer = _layers(model)[7]
+        layer.attention_input = _HalvesItsInput(layer.attention_input)
+        state = _state(model)
+        return _train(model, 4), state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    assert state.counts()["refused"] == {fpg._WRITES_INPUTS: 1}, state.counts()["refused"]
+    assert [f["replays"] for f in _forwards(state)][2:] == [CALLS - 1], _forwards(state)
+
+
 def test_a_dropout_gate_refuses_no_call_for_its_draws(monkeypatch):
     """LoRA dropout turns its forwards eager by its gate, before any call reaches the state, so their draws refuse no
     call: once the dropout is 0, the calls capture."""

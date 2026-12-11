@@ -933,6 +933,46 @@ def test_a_copy_fed_the_same_position_ids_takes_no_key_of_the_recompute():
     assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, CALLS], _every_forward(state)
 
 
+def test_a_parameter_replaced_over_its_own_storage_drops_the_plans(reference):
+    """Before the third step a LoRA weight of the fourth layer is replaced by another parameter over the same storage,
+    as a wrapper re-registering parameters would: the survey sees another object, the plans go, and the recompute
+    hands the gradient to the live parameter; in the knob-off bits (the optimizer, built on the old object, moves that
+    weight in neither run). Red if a plan keeps handing the gradient to the parameter it captured."""
+
+    def between(step, model):
+        if step == 2:
+            lora = next(module for module in _decoder_layers(model)[3].modules() if isinstance(module, LoraLayer))
+            lora.lora_A["default"].weight = nn.Parameter(lora.lora_A["default"].weight.data)
+
+    want = reference(5, between=between)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 5, between=between), want)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, 0, CALLS, CALLS], _every_forward(state)
+    assert state.recaptures == 1, state.counts()
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_a_gradient_hook_on_a_parameter_runs_every_forward_eager(reference, start):
+    """A hook doubling a LoRA weight's gradient on the fourth layer, from the first step or, after the graphs were
+    captured, from the third: the first pass's survey finds it and both tiers run upstream's path while it holds, so
+    it runs once per accumulation, as with the knob off, and the gradients match. Red if the recompute captures or
+    replays with it: its capture runs the hook on the gradient it hands out, and the accumulation runs it again."""
+
+    def between(step, model):
+        if step == start:
+            weight = next(p for n, p in model.named_parameters() if ".layers.3." in n and "lora_A" in n)
+            weight.register_hook(lambda grad: grad * 2)
+
+    want = reference(4, between=between)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 4, between=between), want)
+    forwards = _every_forward(state)[start:]
+    assert all("a gradient hook on weight" in (f["reason"] or "") for f in forwards), forwards
+    assert not any(f["captures"] or f["replays"] for f in forwards), forwards
+
+
 def test_a_refused_forward_that_captured_nothing_keeps_the_plans(reference):
     """A submodule hook on for the fourth step alone, every structure captured before it: that step runs eager and
     captures nothing at its start, so the plans stay and the fifth step replays them, with no recapture. Red if every

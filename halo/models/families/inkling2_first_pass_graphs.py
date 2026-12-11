@@ -78,6 +78,7 @@ RETIRED_POOL_WAITS = "a retired pool still holds a live tensor"
 _LIVE = "an output of its graph is still referenced, by a backward not run yet or by its caller"
 _MOVED = "an input read in place moved"
 _DRAWS = "its forward draws random numbers"
+_WRITES_INPUTS = "its forward writes one of its inputs in place"
 # torch's error for a draw while a CUDA generator is left in capture mode outside a capture.
 _GENERATOR_CAPTURING = "Offset increment outside graph capture"
 
@@ -209,7 +210,18 @@ def _numeric_settings() -> tuple:
         torch.backends.cudnn.allow_tf32,
         torch.backends.cudnn.deterministic,
         torch.backends.cudnn.benchmark,
+        torch.backends.cuda.preferred_blas_library(),
+        torch.backends.cuda.flash_sdp_enabled(),
+        torch.backends.cuda.mem_efficient_sdp_enabled(),
+        torch.backends.cuda.math_sdp_enabled(),
+        torch.backends.cuda.cudnn_sdp_enabled(),
+        torch.get_default_dtype(),
     )
+
+
+def input_versions(inputs: CallInputs) -> list[int]:
+    """The version counters of a call's tensor leaves: an in-place write moves one."""
+    return [leaf._version for leaf in inputs.leaves if isinstance(leaf, torch.Tensor)]
 
 
 def tensor_attributes(layer: nn.Module) -> tuple:
@@ -242,12 +254,17 @@ def _layout(tensor: torch.Tensor) -> tuple:
 
 def _tensor_signature(modules: list[nn.Module], tensor_keys: list[tuple[str, ...]]) -> list:
     """Every parameter, buffer and tensor attribute at ``tensor_keys`` of ``modules``, in order: a plain tensor's
-    address, dtype, shape, strides and grad flag, any other value's type."""
+    address, dtype, shape, strides and grad flag, a parameter's identity and whether it holds a gradient hook too, any
+    other value's type."""
     signature = []
     for module, keys in zip(modules, tensor_keys, strict=True):
-        tensors = (
-            [*module._parameters.values(), *module._buffers.values()] if module._parameters or module._buffers else []
-        )
+        # A parameter by identity and its gradient hooks as well: the recompute's graphs hand a gradient to the object
+        # they captured, and a hook added later has to take the survey again.
+        for parameter in module._parameters.values():
+            plain = type(parameter) in _PLAIN_TENSORS
+            hooked = plain and bool(parameter._backward_hooks)
+            signature.append((id(parameter), _layout(parameter), hooked) if plain else type(parameter))
+        tensors = list(module._buffers.values())
         if keys:
             tensors.extend(map(module.__dict__.get, keys))
         for tensor in tensors:
@@ -434,6 +451,9 @@ class _Survey:
                     return f"{name} is a {type(tensor).__name__}"
                 if tensor.requires_grad and id(tensor) not in adapters:
                     return "a trained parameter outside the LoRA adapters"
+                if tensor._backward_hooks:
+                    # The recompute's capture runs it on the gradient it hands out, and accumulation runs it again.
+                    return f"a gradient hook on {name}, which a replay of the recompute would run twice"
             for name in keys:
                 if type(module.__dict__[name]) not in _PLAIN_TENSORS:
                     return f"{name} is a {type(module.__dict__[name]).__name__}"
@@ -1077,14 +1097,16 @@ class FirstPassGraphs:
             self.current["eager_live"] += 1
         if key is None or key in self.planner.graphs or key in self.planner.refused:
             return inputs.call(upstream, layer)
-        # A call that may capture later: a forward rebinding a module's tensor attribute has an effect no replay makes,
-        # and one that draws random numbers is never captured.
-        before, position = tensor_attributes(layer), self.backend.random_position()
+        # A call that may capture later: a forward rebinding a module's tensor attribute or writing one of its inputs
+        # has an effect no replay makes (a replay writes the static copy), and one that draws is never captured.
+        before, position, versions = tensor_attributes(layer), self.backend.random_position(), input_versions(inputs)
         out = inputs.call(upstream, layer)
         if tensor_attributes(layer) != before:
             self.planner.refuse(key, "its forward rebinds a module's tensor attribute")
         elif self.backend.random_position() != position:
             self.planner.refuse(key, _DRAWS)
+        elif input_versions(inputs) != versions:
+            self.planner.refuse(key, _WRITES_INPUTS)
         return out
 
     def _replay(self, graph: _Graph, key: tuple, inputs: CallInputs):
