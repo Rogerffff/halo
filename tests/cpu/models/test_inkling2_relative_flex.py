@@ -19,6 +19,7 @@ from torch._dynamo.utils import counters as dynamo_counters
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo import hardware
 from halo.model_loading.parallel import whole_model
 from halo.models import kernel_warmups
 from halo.models.attention import inkling2_relative_flex as kernel
@@ -69,6 +70,18 @@ def fresh_dynamo():
     torch._dynamo.reset()
     yield
     torch._dynamo.reset()
+
+
+@pytest.fixture(params=["fresh process", "Hopper host"])
+def host(request, monkeypatch):
+    """A process before CUDA initializes, as on a host without CUDA, and one on a Hopper host whose CUDA has
+    initialized and whose ``is_hopper_process`` already keeps "Hopper" for the device, as the CPU tests meet it in the
+    H200 image once an earlier test touched CUDA."""
+    if request.param == "Hopper host":
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(hardware, "_hopper_devices", {0: True})
+    return request.param
 
 
 # Inkling 2, and Inkling-2-Mini, whose looped layers call the kernel once per pass.
@@ -599,6 +612,9 @@ def test_each_input_reaches_the_rows_through_one_split(monkeypatch):
     assert nodes["0"]["SliceBackward0"] - nodes["1"]["SliceBackward0"] == 4 * batch, (nodes["0"], nodes["1"])
 
 
+# A fresh Dynamo: past its recompile limit on FlexAttention, which a long run of tests reaches, a call runs eager and
+# names no kernel backward.
+@pytest.mark.usefixtures("fresh_dynamo")
 def test_one_call_runs_one_kernel_backward_and_neither_splits_nor_concatenates(monkeypatch):
     """Per-row calls run a kernel backward per row, split each input and concatenate the output and the normalizer;
     one call does neither. Reverted to per-row calls, the one-call side counts the batch size in kernel backwards."""
@@ -620,7 +636,7 @@ def _probe_calls(monkeypatch, family: str, flags: tuple[str, str], batch: int = 
     built for one row and for a call's rows, and the kernel backwards and splits behind the output."""
     for name, value in zip((ONE_CALL, ROW_SPLIT), flags, strict=True):
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: True)
     tiles = {id(kernel._KERNEL_OPTIONS): "narrower", id(kernel._HOPPER_KERNEL_OPTIONS): "Hopper's"}
     seen = {"rows": [], "query nodes": [], "tiles": [], "row masks": 0, "call masks": 0}
     compiled, row_mask, call_mask = kernel._compiled_flex, kernel._row_block_mask, kernel._block_mask
@@ -663,6 +679,7 @@ def _probe_calls(monkeypatch, family: str, flags: tuple[str, str], batch: int = 
     return seen
 
 
+@pytest.mark.usefixtures("fresh_dynamo")
 @pytest.mark.parametrize("flags", _FLAGS, ids=[f"one call {a}, row split {b}" for a, b in _FLAGS])
 def test_inkling2_layers_run_one_sliced_row_per_call_on_the_narrower_tiles_whatever_the_flags(monkeypatch, flags):
     """An Inkling 2 layer makes a kernel call per batch row, each on a slice of every input under a mask built for that
@@ -1239,13 +1256,16 @@ def _hopper_tiles(forward: str):
     [((9, 0), True), ((10, 0), False), ((10, 3), False), ((8, 0), False), ((12, 0), False), (None, False)],
     ids=["sm90", "sm100", "sm103", "sm80", "sm120", "no-cuda"],
 )
-def test_the_tiles_follow_the_architecture(monkeypatch, capability, hopper, forward):
+def test_the_tiles_follow_the_architecture(monkeypatch, host, capability, hopper, forward):
     """Inkling-2-Mini's layers take Hopper's wider backward tiles on Hopper, with its forward tiles unless
     ``HALO_INKLING2_FLEX_FORWARD_TILES`` is off; SM100, SM103, an architecture with no tiles of its own and a host
     without CUDA keep the narrower backward tiles and FlexAttention's default forward whatever the flag, and so does
-    every other layer everywhere; fp32 keeps FlexAttention's defaults everywhere."""
+    every other layer everywhere; fp32 keeps FlexAttention's defaults everywhere. In a fresh process and on a Hopper
+    host whose process already keeps its answer alike."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: capability is not None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    # The architecture posed here replaces the answer a process keeps per device once CUDA has initialized.
+    monkeypatch.setattr(hardware, "_hopper_devices", {})
     monkeypatch.setenv(FORWARD_TILES, forward)
     assert kernel._HOPPER_BACKWARD_KERNEL_OPTIONS != kernel._KERNEL_OPTIONS, "premise: two sets of tiles"
     expected = _hopper_tiles(forward) if hopper else kernel._KERNEL_OPTIONS
@@ -1277,7 +1297,7 @@ def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper, family,
     forward tiles as ``HALO_INKLING2_FLEX_FORWARD_TILES`` says, on an Inkling-2-Mini layer on Hopper, the narrower ones
     otherwise. On CUDA a step on other tiles than the warm-up's compiles anew, the GPU test's control; the eager
     backend of a CPU run leaves them unguarded."""
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: hopper)
     monkeypatch.setenv(FORWARD_TILES, forward)
     mini = family == MINI
     expected = _hopper_tiles(forward) if hopper and mini else kernel._KERNEL_OPTIONS
@@ -1303,7 +1323,7 @@ def test_the_warmup_compiles_the_tiles_its_gpu_runs(monkeypatch, hopper, family,
 def test_the_bias_layout_follows_the_architecture_and_the_dtype(monkeypatch, hopper, setting):
     """Inkling-2-Mini's 16-bit calls read the relative logits in the patch's own layout on Hopper unless
     ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off; other GPUs and fp32 read the transposed view whatever the flag."""
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: hopper)
     monkeypatch.setenv(BIAS_LAYOUT, setting)
     for dtype in (torch.bfloat16, torch.float16):
         assert kernel._uses_natural_bias_layout(dtype) is (hopper and setting == "1"), dtype
@@ -1347,7 +1367,7 @@ def test_mini_reads_the_relative_logits_in_the_patchs_layout_in_the_same_bits(mo
     calls read the transposed view either way. Each call's output and input gradients hold the same bits on both, as
     each score reads the same element and each gradient entry sums the same contributions. Red if the patch's layout
     is read at another element."""
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: True)
     monkeypatch.setenv(ONE_CALL, "1")
     monkeypatch.setenv(ROW_SPLIT, "1")
     # Calls of two rows at the shortest padded length, of one past it: whole batches and split ones.
@@ -1378,7 +1398,7 @@ def test_the_warmup_reads_the_relative_logits_as_the_steps_do(monkeypatch, setti
     """On Hopper, the warm-up of a bf16 Inkling-2-Mini model and its training and scoring steps read the relative
     logits in one layout, the patch's own unless ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off, so the steps run on the
     warmed graphs."""
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: True)
     monkeypatch.setenv(BIAS_LAYOUT, setting)
     reads = _bias_reads(monkeypatch)
     model = _model(torch.bfloat16, MINI).train()
@@ -1407,6 +1427,52 @@ def test_the_warmup_skips_a_model_on_another_attention(family):
         model.config._attn_implementation = INKLING2_RELATIVE_FLEX
         with pytest.raises(AssertionError, match="warmed"):
             warm_inkling2_relative_flex_kernels(model, dtype=torch.float32, device=torch.device("cpu"))
+
+
+# The inputs the relative-attention kernel's entry refuses and FlexAttention takes.
+_REFUSED_INPUTS = {
+    "relative logits in fp32": lambda q, k, v, bias: (q, k, v, bias.float()),
+    "key and value in fp32": lambda q, k, v, bias: (q, k.float(), v.float(), bias),
+    "a value twice the key's width": lambda q, k, v, bias: (q, k, torch.cat([v, v], dim=-1), bias),
+    "relative logits strided in their last dimension": lambda q, k, v, bias: (
+        q,
+        k,
+        v,
+        torch.stack([bias, bias], dim=-1).flatten(-2)[..., ::2],
+    ),
+}
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("refused", list(_REFUSED_INPUTS))
+def test_a_refused_call_is_the_kernel_off_call_bit_for_bit(monkeypatch, refused):
+    """On CPU, FlexAttention on Dynamo's eager backend: a Mini call whose inputs the relative-attention kernel refuses
+    runs, on a stubbed Hopper, and gives the output a run with ``HALO_INKLING2_ATTENTION_KERNEL=0`` gives, bit for bit,
+    in the same calls. Red where a refused call raises or takes another path."""
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(kernel, "relative_attention_unsupported", lambda *args: None)
+    monkeypatch.setattr(kernel, "_warned_refusals", set())
+    module = kernel._MINI_ATTENTION_CLASSES[0].__new__(kernel._MINI_ATTENTION_CLASSES[0])
+    generator = torch.Generator().manual_seed(5)
+    rows, length = 2, 200
+    inputs = (
+        torch.randn(rows, HEADS, length, HEAD_DIM, generator=generator).to(torch.bfloat16),
+        torch.randn(rows, KV_HEADS, length, HEAD_DIM, generator=generator).to(torch.bfloat16),
+        torch.randn(rows, KV_HEADS, length, HEAD_DIM, generator=generator).to(torch.bfloat16),
+        torch.randn(rows, length, HEADS, EXTENT, generator=generator).to(torch.bfloat16).transpose(1, 2),
+    )
+    query, key, value, bias = _REFUSED_INPUTS[refused](*inputs)
+    sinks = torch.randn(rows, HEADS, length, 1, generator=generator).to(torch.bfloat16)
+    outputs, made = {}, {}
+    for switch in ("1", "0"):
+        monkeypatch.setenv("HALO_INKLING2_ATTENTION_KERNEL", switch)
+        made[switch] = []
+        with kernel_on_cpu(made[switch], backend="eager"), torch.no_grad():
+            outputs[switch], _ = kernel.inkling2_relative_flex_attention(
+                module, query, key, value, None, HEAD_DIM**-0.5, position_bias=bias, sinks=sinks
+            )
+    assert made["1"] == made["0"] and made["1"], made
+    assert outputs["1"].dtype == outputs["0"].dtype and torch.equal(outputs["1"], outputs["0"])
 
 
 # (processes, CUDA, Hopper, the kernel's switch, the attention's dtype, family, warm-ups).
@@ -1441,7 +1507,7 @@ def test_every_load_warms_the_kernel_once(monkeypatch, load):
     monkeypatch.setenv("HALO_INKLING2_ATTENTION_KERNEL", switch)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(kernel, "is_hopper_process", lambda: hopper)
     # The tiny model's layout and the host stand in as the kernel takes them; its dtype check stays.
     monkeypatch.setattr(
         kernel, "relative_attention_unsupported", lambda dtype, *_: None if dtype.itemsize == 2 else "fp32"

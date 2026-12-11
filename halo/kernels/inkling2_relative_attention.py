@@ -215,6 +215,27 @@ def relative_attention_unsupported(
     return None
 
 
+def relative_attention_refusal(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, bias: torch.Tensor
+) -> str | None:
+    """Why :func:`relative_attention` refuses these inputs, taken as it takes them, else ``None``, naming no shape:
+    inputs in more than one dtype, key and value of different shapes, or relative logits off ``[rows, length, heads,
+    rel_extent]`` or strided in their last dimension."""
+    if not query.dtype == key.dtype == value.dtype == bias.dtype:
+        return (
+            f"the relative-attention kernel takes query, key, value and the relative logits in one dtype, got "
+            f"{query.dtype}, {key.dtype}, {value.dtype}, {bias.dtype}"
+        )
+    rows, heads, length, _ = query.shape
+    if key.shape != value.shape:
+        return "the relative-attention kernel takes key and value of one shape"
+    if tuple(bias.shape[:3]) != (rows, length, heads):
+        return "the relative-attention kernel takes relative logits [rows, length, heads, rel_extent]"
+    if bias.stride(-1) != 1:
+        return "the relative-attention kernel takes relative logits contiguous in their last dimension"
+    return None
+
+
 @triton.jit
 def _next_block_offset(loop_iter, col_indices, total_blocks, MULTIPLE: tl.constexpr, BLOCK: tl.constexpr):
     """FlexAttention's step to the next tile: within a mask block one tile, past its last tile to the next listed
@@ -643,8 +664,8 @@ def _note_variant(variant: tuple) -> None:
         logger,
         _compiled_variants,
         variant,
-        "inkling2_relative_attention compiles variant %s, which load-time warm-up did not cover; this rank compiles it "
-        "now and stalls its peers at the next collective.",
+        "inkling2_relative_attention compiles variant %s now, which the load-time warm-up did not cover; in a run of "
+        "several processes, the others wait for this one at their next collective.",
         variant,
     )
 
@@ -760,22 +781,16 @@ def relative_attention(
     ``key``/``value`` ``[rows, kv_heads, length, head_dim]`` and ``bias`` the relative logits ``[rows, length, heads,
     rel_extent]`` (last dimension contiguous): a score at distance ``d < rel_extent`` adds ``bias[r, q, h, d]``, one at
     or past it nothing. ``masks`` bounds each query's keys. Raises ``ValueError`` where
-    :func:`relative_attention_unsupported` gives a reason, the inputs' dtypes differ or ``masks`` does not cover the
-    call."""
+    :func:`relative_attention_unsupported` or :func:`relative_attention_refusal` gives a reason, or ``masks`` does not
+    cover the call."""
     rows, heads, length, head_dim = query.shape
-    reason = relative_attention_unsupported(query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1])
+    reason = relative_attention_unsupported(
+        query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1]
+    ) or relative_attention_refusal(query, key, value, bias)
     if reason is not None:
-        raise ValueError(reason)
-    if not query.dtype == key.dtype == value.dtype == bias.dtype:
         raise ValueError(
-            f"relative_attention takes query, key, value and the relative logits in one dtype, got {query.dtype}, "
-            f"{key.dtype}, {value.dtype}, {bias.dtype}"
-        )
-    if key.shape != value.shape or tuple(bias.shape[:3]) != (rows, length, heads) or bias.stride(-1) != 1:
-        raise ValueError(
-            f"relative_attention takes key/value [rows, kv_heads, length, head_dim] and the relative logits "
-            f"[rows, length, heads, rel_extent] with a contiguous last dimension, got {tuple(key.shape)}, "
-            f"{tuple(value.shape)}, {tuple(bias.shape)} strides {bias.stride()}"
+            f"{reason}: query {tuple(query.shape)}, key {tuple(key.shape)}, value {tuple(value.shape)}, relative logits "
+            f"{tuple(bias.shape)} with strides {bias.stride()}"
         )
     _validate_masks(masks, rows, length)
     _note_variant(variant_key(query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1], scale))

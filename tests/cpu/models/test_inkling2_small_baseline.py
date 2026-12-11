@@ -15,6 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import fused_glu
 from halo.models import kernel_warmups
+from halo.models.attention import inkling2_relative_flex as relative_flex
 from halo.models.families import inkling2 as family
 from halo.models.families import inkling2_block_residual as block_residual
 from halo.models.families import inkling2_first_pass_graphs as first_pass_graphs
@@ -252,9 +253,12 @@ def test_with_every_check_passing_small_reaches_no_kernel_and_keeps_its_bits(mon
 
 
 def test_every_warmups_status_line_survives_a_warning_root():
-    """Each kernel warm-up's status line is the record of whether a run takes the kernel, so its module's logger holds
-    INFO of its own: a root left at WARNING prints it."""
-    unpinned = sorted(name for name in WARMUP_LOGGERS if logging.getLogger(name).level != logging.INFO)
+    """Each warm-up the family registers logs the record of whether a run takes its kernel, so its module's logger
+    holds INFO of its own: a root left at WARNING prints it."""
+    modules = {warmup.__module__ for warmup in kernel_warmups._warmups}
+    expected = WARMUP_LOGGERS | {relative_flex.__name__}
+    assert modules >= expected, sorted(expected - modules)
+    unpinned = sorted(name for name in modules if logging.getLogger(name).level != logging.INFO)
     assert not unpinned, f"loggers without their INFO pin: {unpinned}"
 
 

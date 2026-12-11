@@ -1,11 +1,14 @@
 """Halo's relative-attention kernel off CUDA: the torch sources it was derived from still hash as pinned;
 Inkling-2-Mini's calls reach it on Hopper for inputs it takes unless ``HALO_INKLING2_ATTENTION_KERNEL`` is off, and
-FlexAttention otherwise, Inkling 2's never; its calls take the whole batch up to the block masks' 32-bit build, the
-tensors on its binaries' alignment; the warm-up runs it and registers its signature where Mini's calls will run it."""
+FlexAttention otherwise, Inkling 2's never, and inputs its entry refuses with one warning; its calls take the whole
+batch up to the block masks' 32-bit build, the tensors on its binaries' alignment; the warm-up runs it and registers its
+signature where Mini's calls will run it, and says why where they do not."""
 
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -83,7 +86,7 @@ def _call(module, batch: int = 3, length: int = 300, dtype: torch.dtype = torch.
 
 def _on_hopper(monkeypatch, supported: bool = True) -> None:
     """A Hopper process whose device the kernel takes: the CPU stands in for its CUDA device."""
-    monkeypatch.setattr(attention, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: True)
     if supported:
         monkeypatch.setattr(attention, "relative_attention_unsupported", lambda *args: None)
 
@@ -132,7 +135,7 @@ def test_mini_calls_take_the_kernel_on_hopper_unless_the_flag_is_off(monkeypatch
 )
 def test_mini_calls_keep_flex_where_the_kernel_does_not_run(monkeypatch, calls, hopper, supported, dtype):
     monkeypatch.delenv(KERNEL, raising=False)
-    monkeypatch.setattr(attention, "is_hopper_gpu", lambda: hopper)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: hopper)
     if not supported:
         # The real check refuses a CPU device.
         assert attention.relative_attention_unsupported(dtype, torch.device("cpu"), HEADS, KV_HEADS, HEAD_DIM, EXTENT)
@@ -250,6 +253,211 @@ def test_relative_attention_refuses_inputs_of_mixed_dtypes(monkeypatch):
         relative_kernel.relative_attention(query, key, key, bias, None, 0.1)
 
 
+# Inputs the kernel's entry refuses and FlexAttention takes, as the base tree's attention ran every Mini call on it.
+_REFUSED = {
+    "relative logits in fp32": lambda q, k, v, bias: (q, k, v, bias.float()),
+    "key and value in fp32": lambda q, k, v, bias: (q, k.float(), v.float(), bias),
+    "a value twice the key's width": lambda q, k, v, bias: (q, k, torch.cat([v, v], dim=-1), bias),
+    "relative logits strided in their last dimension": lambda q, k, v, bias: (
+        q,
+        k,
+        v,
+        torch.stack([bias, bias], dim=-1).flatten(-2)[..., ::2],
+    ),
+}
+
+
+@pytest.mark.parametrize("refused", list(_REFUSED))
+def test_mini_calls_the_kernel_refuses_run_on_flex_with_one_warning(monkeypatch, calls, caplog, refused):
+    """On Hopper, a Mini call whose inputs the kernel's entry would refuse runs on FlexAttention in the calls and rows
+    a run with the kernel off takes, and two such calls of different lengths warn once with the entry's reason and the
+    compile no warm-up covered. Red where such a call reaches the kernel, whose entry raises, takes another path of
+    FlexAttention, or each call warns. The values of that path on real FlexAttention are the next test's."""
+    _on_hopper(monkeypatch)
+    monkeypatch.setattr(attention, "_warned_refusals", set())
+    batch, reasons, rows = 2, set(), {}
+    generator = torch.Generator().manual_seed(3)
+    with caplog.at_level(logging.WARNING, logger=attention.__name__):
+        for switch in ("1", "0"):
+            monkeypatch.setenv(KERNEL, switch)
+            calls.flex_rows.clear()
+            for length in (300, 280):
+                inputs = (
+                    torch.randn(batch, HEADS, length, HEAD_DIM, generator=generator, dtype=torch.bfloat16),
+                    torch.randn(batch, KV_HEADS, length, HEAD_DIM, generator=generator, dtype=torch.bfloat16),
+                    torch.randn(batch, KV_HEADS, length, HEAD_DIM, generator=generator, dtype=torch.bfloat16),
+                    torch.randn(batch, length, HEADS, EXTENT, generator=generator, dtype=torch.bfloat16).transpose(
+                        1, 2
+                    ),
+                )
+                query, key, value, bias = _REFUSED[refused](*inputs)
+                sinks = torch.randn(batch, HEADS, length, 1, dtype=torch.bfloat16)
+                inkling2_relative_flex_attention(
+                    MINI_MODULE, query, key, value, None, HEAD_DIM**-0.5, sliding_window=WINDOW, position_bias=bias,
+                    sinks=sinks,
+                )  # fmt: skip
+                reasons.add(relative_kernel.relative_attention_refusal(query, key, value, bias.transpose(1, 2)))
+            rows[switch] = list(calls.flex_rows)
+    assert calls.kernel_rows == [] and rows["1"] == rows["0"] and rows["1"], (calls.kernel_rows, rows)
+    (reason,) = reasons
+    warned = [message for message in caplog.messages if "runs a call on FlexAttention" in message]
+    assert len(warned) == 1 and warned[0].endswith(f": {reason}."), warned
+    assert "no load-time warm-up compiled" in warned[0], warned
+
+
+def test_the_refusal_names_each_input_the_kernel_cannot_take(monkeypatch):
+    """Each check of ``relative_attention_refusal`` alone, and the kernel's entry raising its reason with the call's
+    shapes: inputs in more than one dtype, key and value of different shapes, relative logits off ``[rows, length,
+    heads, rel_extent]`` and relative logits strided in their last dimension. Red when a check is dropped."""
+    monkeypatch.setattr(relative_kernel, "relative_attention_unsupported", lambda *args: None)
+    query = torch.zeros(2, HEADS, 300, HEAD_DIM, dtype=torch.bfloat16)
+    key = torch.zeros(2, KV_HEADS, 300, HEAD_DIM, dtype=torch.bfloat16)
+    bias = torch.zeros(2, 300, HEADS, EXTENT, dtype=torch.bfloat16)
+    assert relative_kernel.relative_attention_refusal(query, key, key, bias) is None
+    cases = {
+        "in one dtype": (query, key, key, bias.float()),
+        "key and value of one shape": (query, key, torch.cat([key, key], dim=-1), bias),
+        "[rows, length, heads, rel_extent]": (query, key, key, bias[:, :-1]),
+        "contiguous in their last dimension": (query, key, key, torch.stack([bias, bias], -1).flatten(-2)[..., ::2]),
+    }
+    for reason, inputs in cases.items():
+        assert reason in relative_kernel.relative_attention_refusal(*inputs), reason
+        with pytest.raises(ValueError, match=re.escape(reason)):
+            relative_kernel.relative_attention(*inputs, None, 0.1)
+
+
+def test_misshapen_relative_logits_stop_at_the_dispatch(monkeypatch, calls):
+    """The dispatch raises its own error on relative logits off ``[batch, heads, q_len, rel_extent]`` before it asks
+    the kernel's refusal, whose shape check so serves the kernel's direct callers alone. Red when the dispatch's
+    check goes: such a call would reach the refusal, warn and run on FlexAttention."""
+    _on_hopper(monkeypatch)
+    query = torch.zeros(2, HEADS, 300, HEAD_DIM, dtype=torch.bfloat16)
+    key = torch.zeros(2, KV_HEADS, 300, HEAD_DIM, dtype=torch.bfloat16)
+    bias = torch.zeros(2, 299, HEADS, EXTENT, dtype=torch.bfloat16).transpose(1, 2)
+    with (
+        mock.patch.object(attention, "relative_attention_refusal", side_effect=AssertionError("refusal asked")),
+        pytest.raises(ValueError, match="compact"),
+    ):
+        inkling2_relative_flex_attention(
+            MINI_MODULE, query, key, key, None, 0.1, sliding_window=WINDOW, position_bias=bias,
+            sinks=torch.zeros(2, HEADS, 300, 1, dtype=torch.bfloat16),
+        )  # fmt: skip
+    assert calls.flex_rows == [] and calls.kernel_rows == []
+
+
+def test_a_cpu_call_never_asks_whether_the_gpu_is_hopper(monkeypatch):
+    """``is_hopper_process`` is asked only for a call the kernel otherwise takes, so a CPU call never reaches the
+    driver; on CUDA it decides. Red when the Hopper check comes ahead of the device's."""
+    monkeypatch.delenv(KERNEL, raising=False)
+    monkeypatch.setattr(attention, "is_hopper_process", mock.Mock(side_effect=AssertionError("asked the GPU")))
+    cpu = torch.device("cpu")
+    assert "CUDA device" in attention._kernel_inactive_reason(torch.bfloat16, cpu, HEADS, KV_HEADS, HEAD_DIM, EXTENT)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: False)
+    cuda = torch.device("cuda")
+    assert "not Hopper" in attention._kernel_inactive_reason(torch.bfloat16, cuda, HEADS, KV_HEADS, HEAD_DIM, EXTENT)
+
+
+@pytest.mark.parametrize("main", [True, False], ids=["rank 0", "another rank"])
+def test_the_registration_line_prints_on_rank_0_alone(monkeypatch, caplog, main):
+    """The module's logger holds INFO, so the registration's line would print on every rank; it prints on global rank
+    0 alone. Red when another rank logs it."""
+    monkeypatch.setattr(attention, "is_global_main_process", lambda: main)
+    registered = {}
+    # Empty registries stand in for transformers', which the process registered into on import.
+    for name in ("ALL_ATTENTION_FUNCTIONS", "ALL_MASK_ATTENTION_FUNCTIONS"):
+        monkeypatch.setattr(attention, name, type("Registry", (dict,), {"register": dict.__setitem__})())
+        registered[name] = getattr(attention, name)
+    with caplog.at_level(logging.INFO, logger=attention.__name__):
+        attention.register_inkling2_relative_flex()
+    assert all(attention.INKLING2_RELATIVE_FLEX in registry for registry in registered.values())
+    assert len([m for m in caplog.messages if "Registered attention" in m]) == int(main), caplog.messages
+
+
+@pytest.mark.parametrize("switch", ["1", "0"], ids=["kernel on", "kernel off"])
+def test_a_single_process_warms_the_kernels_calls_alone_and_says_why_the_rest_stay(monkeypatch, caplog, switch):
+    """In a single process the warm-up compiles the kernel's calls alone, and rank 0 says once why Mini's other calls
+    stay on FlexAttention, here with the kernel switched off, where it compiles nothing. Red when the single process
+    warms a FlexAttention call or keeps quiet about why."""
+    warmed = []
+    monkeypatch.setenv(KERNEL, switch)
+    monkeypatch.setattr(attention, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(attention, "relative_attention_unsupported", lambda *args: None)
+    signature = attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5, True)
+    monkeypatch.setattr(attention, "_warmup_calls", lambda model: {signature})
+    monkeypatch.setattr(
+        attention, "warm_inkling2_relative_flex_kernels", lambda model, **kwargs: warmed.append(kwargs)
+    )
+    # A bf16 layer stands for the attention, whose parameters give the warm-up its dtype.
+    monkeypatch.setattr(attention, "_ATTENTION_CLASSES", (torch.nn.Linear,))
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2, dtype=torch.bfloat16))
+    with caplog.at_level(logging.INFO, logger=attention.__name__):
+        attention.warm_single_process_relative_flex(model)
+    lines = [message for message in caplog.messages if "run on FlexAttention" in message]
+    if switch == "1":
+        assert [kwargs["calls"] for kwargs in warmed] == [{signature}] and lines == [], (warmed, lines)
+    else:
+        assert warmed == [] and len(lines) == 1 and f"{KERNEL}=0" in lines[0], (warmed, lines)
+
+
+def test_a_variant_the_warmup_missed_warns_without_claiming_peers(monkeypatch, caplog):
+    """The warning for a variant the warm-up did not register holds in one process and in several: other processes
+    wait for the compile only where a run has them, and a second call of the variant warns no more."""
+    monkeypatch.setattr(relative_kernel, "_compiled_variants", set())
+    with caplog.at_level(logging.WARNING, logger=relative_kernel.__name__):
+        relative_kernel._note_variant(("variant",))
+        relative_kernel._note_variant(("variant",))
+    (message,) = caplog.messages
+    assert "in a run of several processes, the others wait" in message, message
+    assert "stalls its peers" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("hopper", "flag", "dtype", "reason"),
+    [
+        (False, "1", torch.bfloat16, "not Hopper"),
+        (True, "0", torch.bfloat16, f"{KERNEL}=0"),
+        (True, "1", torch.float32, "bf16 or fp16"),
+        (True, "1", torch.bfloat16, None),
+    ],
+    ids=["another GPU", "the flag off", "fp32", "on the kernel"],
+)
+@pytest.mark.parametrize("main", [True, False], ids=["rank 0", "another rank"])
+def test_the_warmup_says_once_why_mini_stays_on_flex(monkeypatch, caplog, hopper, flag, dtype, reason, main):
+    """The warm-up logs one INFO line on global rank 0 naming why Mini's layers stay on FlexAttention, for two
+    signatures alike, and none where they take the kernel; another rank logs no status line. Red where the line is
+    missing, repeated, wrong or printed by every rank."""
+    signatures = {
+        attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5, True),
+        attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, 0.5, True),
+    }
+    monkeypatch.setenv(KERNEL, flag)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: hopper)
+    # The CPU stands in for the CUDA device the kernel needs.
+    cuda = torch.device("cuda")
+    unsupported = relative_kernel.relative_attention_unsupported
+    monkeypatch.setattr(
+        attention, "relative_attention_unsupported", lambda dtype, _, *rest: unsupported(dtype, cuda, *rest)
+    )
+    monkeypatch.setattr(attention, "_warmup_calls", lambda model: signatures)
+    monkeypatch.setattr(attention, "_attention_on_kernel", lambda query, *args: query.transpose(1, 2).float() * 0)
+    monkeypatch.setattr(attention, "_attention_in_calls", lambda query, *args, **kwargs: query.transpose(1, 2) * 0)
+    monkeypatch.setattr(attention, "register_warmed_variant", lambda variant: None)
+    monkeypatch.setattr(attention, "is_global_main_process", lambda: main)
+    with caplog.at_level(logging.INFO, logger=attention.__name__):
+        attention.warm_inkling2_relative_flex_kernels(None, dtype=dtype, device=torch.device("cpu"))
+    status = [record.getMessage() for record in caplog.records if record.name == attention.__name__]
+    lines = [line for line in status if "run on FlexAttention" in line]
+    if not main:
+        assert status == [], status
+    elif reason is None:
+        assert status and lines == [], status
+    else:
+        assert len(lines) == 1 and reason in lines[0], lines
+
+
 def test_the_kernel_refuses_what_it_cannot_run():
     cuda = torch.device("cuda")
     unsupported = relative_kernel.relative_attention_unsupported
@@ -295,14 +503,14 @@ def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signa
 
 
 def test_the_kernel_flag_is_read_through_env_flag(monkeypatch):
-    monkeypatch.setattr(attention, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(attention, "is_hopper_process", lambda: True)
     cuda = torch.device("cuda")
     monkeypatch.setenv(KERNEL, "off")
     assert not attention._uses_relative_attention_kernel(torch.bfloat16, cuda, HEADS, KV_HEADS, HEAD_DIM, EXTENT)
     monkeypatch.setenv(KERNEL, "on")
     assert attention._uses_relative_attention_kernel(torch.bfloat16, cuda, HEADS, KV_HEADS, HEAD_DIM, EXTENT)
     assert not attention._uses_relative_attention_kernel(torch.bfloat16, cuda, HEADS, KV_HEADS, HEAD_DIM, 1000)
-    with mock.patch.object(attention, "is_hopper_gpu", lambda: False):
+    with mock.patch.object(attention, "is_hopper_process", lambda: False):
         assert not attention._uses_relative_attention_kernel(torch.bfloat16, cuda, HEADS, KV_HEADS, HEAD_DIM, EXTENT)
 
 

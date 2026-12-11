@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-import logging
 import threading
 from collections.abc import Hashable, Iterator
 from typing import NamedTuple
@@ -21,19 +20,22 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_hopper_gpu
+from halo.hardware import is_hopper_process
 from halo.kernels.inkling2_relative_attention import (
     BACKWARD_CONFIG,
     FORWARD_CONFIG,
     CallMasks,
     register_warmed_variant,
     relative_attention,
+    relative_attention_refusal,
     relative_attention_unsupported,
     variant_key,
 )
-from halo.runtime.ranks import get_global_world_size
+from halo.log import info_logger, warn_once
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
-logger = logging.getLogger(__name__)
+# INFO: the warm-up's status line is the record of whether a run's attention takes the relative-attention kernel.
+logger = info_logger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # On (the default), Inkling-2-Mini's 16-bit calls on Hopper run Halo's relative-attention kernel; off, FlexAttention as
@@ -107,6 +109,8 @@ _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 # The CUDA graph capture recording on this thread, whose builds and reads the block-mask caches note
 # (:func:`block_mask_capture`).
 _mask_capture = threading.local()
+# The reasons the relative-attention kernel refused a call's inputs, each warned about once.
+_warned_refusals: set[str] = set()
 
 
 class _WarmupCall(NamedTuple):
@@ -215,7 +219,7 @@ def _resolve_kernel_options(dtype: torch.dtype, *, mini: bool) -> dict[str, int]
     ``HALO_INKLING2_FLEX_FORWARD_TILES`` off the backward tiles alone; the narrower backward tiles otherwise."""
     if dtype == torch.float32:
         return None
-    if not (mini and is_hopper_gpu()):
+    if not (mini and is_hopper_process()):
         return _KERNEL_OPTIONS
     if env_flag("HALO_INKLING2_FLEX_FORWARD_TILES", True):
         return _HOPPER_KERNEL_OPTIONS
@@ -443,7 +447,7 @@ def _uses_natural_bias_layout(dtype: torch.dtype) -> bool:
     so the patch's backward takes it without a transposing copy: on Hopper (SM90), for 16-bit inputs, unless
     ``HALO_INKLING2_FLEX_BIAS_LAYOUT`` is off. The GPU test holds the two layouts to equal values on Hopper alone, so
     other GPUs keep the transposed read."""
-    return dtype != torch.float32 and is_hopper_gpu() and env_flag("HALO_INKLING2_FLEX_BIAS_LAYOUT", True)
+    return dtype != torch.float32 and is_hopper_process() and env_flag("HALO_INKLING2_FLEX_BIAS_LAYOUT", True)
 
 
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
@@ -583,15 +587,27 @@ def _attention_in_calls(
     return _sink_scaled(out, lse, sinks, length)
 
 
+def _kernel_inactive_reason(
+    dtype: torch.dtype, device: torch.device, heads: int, kv_heads: int, head_dim: int, extent: int
+) -> str | None:
+    """Why an Inkling-2-Mini call of this layout runs FlexAttention instead of Halo's relative-attention kernel, None
+    where it runs the kernel: ``HALO_INKLING2_ATTENTION_KERNEL`` off, inputs the kernel does not take (CUDA, 16-bit,
+    a head width its GPU test holds, a relative extent that is a multiple of 16), or a GPU other than Hopper (SM90),
+    asked last, so a CPU call never reaches the driver. Measured on Hopper alone, so every other GPU keeps
+    FlexAttention."""
+    if not env_flag(_KERNEL_FLAG, True):
+        return f"{_KERNEL_FLAG}=0"
+    reason = relative_attention_unsupported(dtype, device, heads, kv_heads, head_dim, extent)
+    if reason is None and not is_hopper_process():
+        return "the GPU is not Hopper (SM90), the one the kernel was measured on"
+    return reason
+
+
 def _uses_relative_attention_kernel(
     dtype: torch.dtype, device: torch.device, heads: int, kv_heads: int, head_dim: int, extent: int
 ) -> bool:
-    """Whether an Inkling-2-Mini call runs Halo's relative-attention kernel: on Hopper (SM90), for inputs it takes
-    (16-bit, a head width its GPU test holds, a relative extent that is a multiple of 16), unless
-    ``HALO_INKLING2_ATTENTION_KERNEL`` is off. Measured on Hopper alone, so every other GPU keeps FlexAttention."""
-    if not (env_flag(_KERNEL_FLAG, True) and is_hopper_gpu()):
-        return False
-    return relative_attention_unsupported(dtype, device, heads, kv_heads, head_dim, extent) is None
+    """Whether an Inkling-2-Mini call of this layout runs Halo's relative-attention kernel."""
+    return _kernel_inactive_reason(dtype, device, heads, kv_heads, head_dim, extent) is None
 
 
 def _attention_on_kernel(
@@ -693,7 +709,16 @@ def inkling2_relative_flex_attention(
     if _uses_relative_attention_kernel(
         query.dtype, query.device, query.shape[1], key.shape[1], query.shape[-1], extent
     ):
-        return _attention_on_kernel(*inputs), None
+        refusal = relative_attention_refusal(query, key, value, position_bias.transpose(1, 2))
+        if refusal is None:
+            return _attention_on_kernel(*inputs), None
+        # FlexAttention takes what the kernel refuses (mixed dtypes, strided relative logits): the call runs there.
+        message = (
+            "Inkling-2-Mini runs a call on FlexAttention, whose graphs for it no load-time warm-up compiled, so its "
+            "first such call compiles them; in a run of several processes, the others wait at their next collective: "
+            "%s."
+        )
+        warn_once(logger, _warned_refusals, refusal, message, refusal)
     if env_flag(_ONE_CALL_FLAG, True):
         rows_per_call = _rows_per_call(max(length, _MIN_ROW_LENGTH), query.shape[1], query.shape[-1], extent)
     else:
@@ -705,10 +730,11 @@ def register_inkling2_relative_flex() -> str:
     if INKLING2_RELATIVE_FLEX not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_mask)
-        logger.info(
-            f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on compiled "
-            "block-sparse FlexAttention."
-        )
+        if is_global_main_process():
+            logger.info(
+                f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on compiled "
+                "block-sparse FlexAttention."
+            )
     return INKLING2_RELATIVE_FLEX
 
 
@@ -727,6 +753,21 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
+def _log_flex_reasons(calls: set[_WarmupCall], dtype: torch.dtype, device: torch.device) -> None:
+    """On global rank 0, one line naming why the Inkling-2-Mini calls among ``calls`` that stay on FlexAttention do."""
+    reasons = {
+        reason
+        for call in calls
+        if call.mini
+        and (reason := _kernel_inactive_reason(dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent))
+    }
+    if reasons and is_global_main_process():
+        logger.info(
+            "Inkling-2-Mini's attention layers run on FlexAttention, not Halo's relative-attention kernel: %s.",
+            "; ".join(sorted(reasons)),
+        )
+
+
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module,
     *,
@@ -737,7 +778,8 @@ def warm_inkling2_relative_flex_kernels(
     """Compile the block-mask graphs and, per attention signature of the model (or of ``calls``, a subset of them),
     the training and forward-only graphs of a one-row call and, when an Inkling-2-Mini layer's batch rows share calls,
     of a several-row call, or the relative-attention kernel's forward and backward where those layers run it, so no
-    rank compiles one mid-run. Rank-local; the caller fences it."""
+    rank compiles one mid-run. Global rank 0 logs what compiled and why Inkling-2-Mini's layers stay on FlexAttention
+    where they do. Rank-local; the caller fences it."""
     calls = _warmup_calls(model) if calls is None else calls
     if not calls:
         return
@@ -788,15 +830,18 @@ def warm_inkling2_relative_flex_kernels(
                 out = _attention_by_row(*inputs)
             if records_grad:
                 out.sum().backward()
-    several = one_call and any(call.mini for call in calls)
-    shapes = "one-row and several-row" if several else "one-row"
-    logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} kernels of {len(calls)} call(s) ({shapes}, training and forward-only)"
-    )
-    if on_kernel_calls:
+    if is_global_main_process():
+        shapes = "one-row and several-row" if one_call and any(call.mini for call in calls) else "one-row"
         logger.info(
-            f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and {BACKWARD_CONFIG}"
+            f"Compiled the {INKLING2_RELATIVE_FLEX} kernels of {len(calls)} call(s) ({shapes}, training and "
+            f"forward-only)"
         )
+        if on_kernel_calls:
+            logger.info(
+                f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and "
+                f"{BACKWARD_CONFIG}"
+            )
+    _log_flex_reasons(calls, dtype, device)
 
 
 def warm_single_process_relative_flex(model: torch.nn.Module) -> None:
@@ -804,7 +849,8 @@ def warm_single_process_relative_flex(model: torch.nn.Module) -> None:
     relative-attention kernel alone (Inkling-2-Mini's, on Hopper with ``HALO_INKLING2_ATTENTION_KERNEL`` on, in a
     dtype and layout it takes, with the block masks they build), at the dtype of the model's attention parameters, not
     a run's autocast dtype. Every other call compiles at its first call, as a single process does on the base; the
-    loader's fenced warm-up warms every call where several processes load. Rank-local, no collective."""
+    loader's fenced warm-up warms every call where several processes load. Global rank 0 logs why Mini's calls that
+    stay on FlexAttention do. Rank-local, no collective."""
     if get_global_world_size() > 1 or not torch.cuda.is_available():
         return
     dtype = next(
@@ -820,11 +866,12 @@ def warm_single_process_relative_flex(model: torch.nn.Module) -> None:
     if dtype is None:
         return
     device = torch.device("cuda", torch.cuda.current_device())
+    mini_calls = {call for call in _warmup_calls(model) if call.mini}
     calls = {
         call
-        for call in _warmup_calls(model)
-        if call.mini
-        and _uses_relative_attention_kernel(dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent)
+        for call in mini_calls
+        if _uses_relative_attention_kernel(dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent)
     }
     if calls:
         warm_inkling2_relative_flex_kernels(model, dtype=dtype, device=device, calls=calls)
+    _log_flex_reasons(mini_calls - calls, dtype, device)

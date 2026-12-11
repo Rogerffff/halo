@@ -987,7 +987,7 @@ def check_this_gpus_tiles_match_the_narrower_tiles(metrics: dict) -> None:
         calls.append((query.shape[0], kwargs["kernel_options"]))
         return compiled_flex(query, key, value, **kwargs)
 
-    narrower = mock.patch.object(kernel, "is_hopper_gpu", lambda: False)
+    narrower = mock.patch.object(kernel, "is_hopper_process", lambda: False)
     last, compiled_after_warmup = None, 0
     torch._dynamo.reset()
     with (
@@ -1273,7 +1273,7 @@ def check_inkling2_runs_one_sliced_row_per_call(metrics: dict) -> None:
     assert len({frozenset(run[1].items()) for run in control.values()}) > 1, (
         "control: Inkling-2-Mini's layer ran behind the same autograd nodes under every setting"
     )
-    if kernel.is_hopper_gpu():
+    if kernel.is_hopper_process():
         assert all(options is kernel._HOPPER_KERNEL_OPTIONS for run in control.values() for _, options in run[0]), (
             "control: Inkling-2-Mini's layer on Hopper passed other tiles than Hopper's"
         )
