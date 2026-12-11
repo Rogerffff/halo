@@ -792,56 +792,87 @@ def test_an_attention_implementation_switched_while_records_wait_keeps_no_plan_c
     assert state.recaptures == 2 and state.disabled is None, state.counts()
 
 
-def _one_row(step: int, *, documents: int = 1) -> dict:
-    """One row of 12 tokens holding ``documents`` documents (two: a packed row), its position ids given."""
-    positions = torch.arange(12) if documents == 1 else torch.cat([torch.arange(5), torch.arange(7)])
-    return {**_batch(step, rows=1, length=12), "position_ids": positions[None]}
+def _one_row(step: int, *, length: int = 12, documents: int = 1) -> dict:
+    """One row of ``length`` tokens holding ``documents`` documents (two: a packed row), its position ids given."""
+    positions = torch.arange(length) if documents == 1 else torch.cat([torch.arange(5), torch.arange(length - 5)])
+    return {**_batch(step, rows=1, length=length), "position_ids": positions[None]}
+
+
+def _packed_fifth_step(step: int) -> dict:
+    """Rows of 12 tokens for three steps, then 13 (a first sight, whose records wait), the fifth step's packing two
+    documents. The first pass's survey moves once at the second step (the first forward marks the value norms), so a
+    plan kept only until then would be dropped by it, whatever the check under test did."""
+    return _one_row(step, length=12 if step < 3 else 13, documents=2 if step == 4 else 1)
 
 
 def test_a_packed_forward_keeps_the_plans_its_start_captured(reference):
-    """The second step's row packs two documents, so its start captures the first step's records and its position
-    ids refuse it before any walk of the modules: walked then, they hold nothing against graphs, so the plans stay and
-    the third step replays them, with no recapture; in the knob-off bits. Red if a refusal by the position ids alone
-    drops what the forward's start captured (a recipe mixing packed and single-document rows would spend the budget
-    and freeze the tier)."""
-
-    def batch(step):
-        return _one_row(step, documents=2 if step == 1 else 1)
-
-    want = reference(4, batch=batch)
+    """The fifth step's row packs two documents, so its start captures the fourth step's records and its position ids
+    refuse it before any walk of the modules: walked then, they hold nothing against graphs, so the plans stay and the
+    sixth step replays them, with no recapture past the change of shape; in the knob-off bits. Red if a refusal by
+    the position ids alone drops what the forward's start captured (a recipe mixing packed and single-document rows
+    would spend the budget and freeze the tier)."""
+    want = reference(7, batch=_packed_fifth_step)
     model = _model()
     _, state = _states(model)
-    _same_bits(_train(model, 4, batch=batch), want)
+    _same_bits(_train(model, 7, batch=_packed_fifth_step), want)
     forwards = _every_forward(state)
-    assert forwards[1]["reason"] == "a row holds more than one document", forwards[1]
-    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0], forwards
-    assert [f["replays"] for f in forwards] == [0, 0, CALLS, CALLS], forwards
-    assert state.recaptures == 0, state.counts()
+    assert forwards[4]["reason"] == "a row holds more than one document", forwards[4]
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, 0], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, CALLS, CALLS], forwards
+    assert state.recaptures == 1, state.counts()
 
 
 def test_a_packed_forward_under_a_gate_drops_the_plans_its_start_captured(reference):
-    """As above, with a hook on a submodule of the fourth layer for the packed step: the walk its position ids skipped
-    finds the hook, so the plans go, and the fourth step captures again; in the knob-off bits. Red if a refusal by the
-    position ids alone keeps captures it never walked the modules for."""
+    """As above, with a hook doubling the fourth layer's MLP output for the packed step alone: the walk its position
+    ids skipped finds the hook, so the plans go before any replay, the sixth step records again and the seventh
+    captures and replays; in the knob-off bits. Red if a refusal by the position ids alone keeps captures it never
+    walked the modules for: the sixth step would replay plans captured under the hook."""
     held = []
 
     def between(step, model):
-        if step == 1:
+        if step == 4:
             held.append(_decoder_layers(model)[3].mlp.register_forward_hook(lambda module, args, out: out * 2.0))
-        if step == 2:
+        if step == 5:
             held.pop().remove()
 
-    def batch(step):
-        return _one_row(step, documents=2 if step == 1 else 1)
-
-    want = reference(5, batch=batch, between=between)
+    want = reference(7, batch=_packed_fifth_step, between=between)
     model = _model()
     _, state = _states(model)
-    _same_bits(_train(model, 5, batch=batch, between=between), want)
+    _same_bits(_train(model, 7, batch=_packed_fifth_step, between=between), want)
     forwards = _every_forward(state)
-    assert [f["captures"] for f in forwards] == [0, CALLS, 0, CALLS, 0], forwards
-    assert [f["replays"] for f in forwards] == [0, 0, 0, CALLS, CALLS], forwards
-    assert state.recaptures == 1, state.counts()
+    assert forwards[4]["reason"] == "a row holds more than one document", forwards[4]
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, 0, CALLS], forwards
+    assert state.recaptures == 2, state.counts()
+
+
+def test_a_forward_refused_before_its_walk_after_a_packed_one_drops_what_it_captured():
+    """Past a change of shape, two forwards before one backward: the first of 13 tokens (its records wait after the
+    backward), the second packed, which captures nothing and is refused by its position ids before any walk. The next
+    forward, under autocast, captures those records at its start and is refused before its position ids: its captures
+    go, the next forward records again and the one after captures and replays. Red if a forward start leaves the last
+    forward's position-ids refusal standing, so that this one's walk would find the modules clean and keep captures
+    made under autocast."""
+    model = _model()
+    _, state = _states(model)
+    _train(model, 3, batch=lambda step: _one_row(step))
+
+    def loss(step: int, documents: int = 1):
+        return model(**_one_row(step, length=13, documents=documents)).logits.float().square().mean()
+
+    (loss(3) + loss(4, documents=2)).backward()
+    torch.set_autocast_enabled("cpu", True)
+    try:
+        loss(5).backward()
+    finally:
+        torch.set_autocast_enabled("cpu", False)
+    for step in (6, 7):
+        loss(step).backward()
+    forwards = _every_forward(state)[3:]
+    assert "autocast" in forwards[2]["reason"], forwards[2]
+    assert [f["captures"] for f in forwards] == [0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, 0, 0, 0, CALLS], forwards
+    assert state.recaptures == 2, state.counts()
 
 
 def test_a_hook_reading_a_layers_output_keeps_the_plans_its_start_captured(reference):

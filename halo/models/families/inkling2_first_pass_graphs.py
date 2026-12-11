@@ -1329,8 +1329,8 @@ class FirstPassGraphs:
         self._count_recapture()
 
     def _drop_graphs(self, reason: str) -> None:
-        # At a forward's start, before its own calls: the pools go at a later forward's start, once nothing they
-        # handed out lives.
+        # Before any call of the forward replays (at its start, or after the first layer's call of a forward its
+        # position ids refused): the pools go at a later forward's start, once nothing they handed out lives.
         self._retire_pools()
         self.planner.seen.clear()
         self._count_recapture()

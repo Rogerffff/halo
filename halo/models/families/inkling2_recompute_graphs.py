@@ -523,7 +523,9 @@ class RecomputeGraphs:
         if fingerprint != self.fingerprint and any(key not in self.captured_now for key in self.plans):
             # The first pass dropped its graphs for the same change: a rebound tensor, a flipped grad flag.
             self._drop_plans(_RESURVEYED)
-        # Plans captured at this forward's start take the survey its first layer just took: nothing ran between.
+        # Plans captured at this forward's start ran the modules this survey read: only the first layer's call came
+        # between, and what it writes on its modules it undoes, sets once for good, or ties to the attention
+        # implementation the settings check compares.
         self.fingerprint = fingerprint
         # A plan captured here stays only where the state it ran under is what its key and this forward's verdict
         # describe: no survey records a gate (a hook, a merged adapter, dropout) or a setting its key took a forward

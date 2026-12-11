@@ -85,9 +85,9 @@ def _batch(step: int, *, rows: int = 2, length: int = 37, padded: bool = False) 
     return {"input_ids": ids, "attention_mask": mask, "use_cache": False}
 
 
-def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool = False, length=None):
+def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool = False, length=None, batch=None):
     """Each step's loss and every gradient, an SGD step between. ``draw`` adds a CUDA draw before each step;
-    ``length(step)``, each step's row length."""
+    ``length(step)``, each step's row length; ``batch(step)``, each step's rows whole."""
     optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
     losses, grads = [], []
     for step in range(steps):
@@ -95,7 +95,12 @@ def _train(model, steps: int, *, between=None, draw: bool = False, padded: bool 
             between(step)
         if draw:
             losses.append(torch.randn(16, device=DEV))
-        rows = _batch(step, padded=padded) if length is None else _batch(step, padded=padded, length=length(step))
+        if batch is not None:
+            rows = batch(step)
+        elif length is not None:
+            rows = _batch(step, padded=padded, length=length(step))
+        else:
+            rows = _batch(step, padded=padded)
         loss = model(**rows).logits.float().square().mean()
         loss.backward()
         losses.append(loss.detach())
@@ -369,6 +374,65 @@ def check_a_gradient_hook_on_a_parameter_runs_eager() -> None:
     assert not any(f["captures"] or f["replays"] for f in _every_forward(state)), _every_forward(state)
 
 
+def _packed_fifth_step(step: int) -> dict:
+    """One row of 37 tokens for three steps, then 53 (a first sight, whose records wait), the fifth step's packing two
+    documents, its position ids given. The first pass's survey moves once at the second step (the first forward marks
+    the value norms), so a plan kept only until then would be dropped by it, whatever the check under test did."""
+    length = 37 if step < 3 else 53
+    ids = torch.randint(0, VOCAB, (1, length), generator=torch.Generator().manual_seed(step)).to(DEV)
+    split = torch.cat([torch.arange(5), torch.arange(length - 5)]) if step == 4 else torch.arange(length)
+    return {"input_ids": ids, "position_ids": split[None].to(DEV), "use_cache": False}
+
+
+def check_a_packed_forward_keeps_the_plans_its_start_captured() -> None:
+    """The fifth step packs two documents: its start captures the fourth step's records, its position ids refuse it,
+    and the walk of the modules then finds nothing, so the plans stay and the sixth and seventh steps replay them, in
+    the knob-off bits. The one path on which a refused forward keeps what its start captured, on real graphs."""
+    got, want, state = _compare(lambda model: _train(model, 7, batch=_packed_fifth_step))
+    _assert_same_bits(got, want)
+    forwards = _every_forward(state)
+    assert forwards[4]["reason"] == "a row holds more than one document", forwards[4]
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, 0], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, CALLS, CALLS], forwards
+    assert state.recaptures == 1, state.counts()
+
+
+def check_a_packed_forward_under_a_gate_drops_the_plans_its_start_captured() -> None:
+    """As above, with a hook doubling the fourth layer's MLP output for the packed step alone: the walk finds it, the
+    plans go before any replay, the sixth step records again and the seventh captures and replays, in the knob-off
+    bits. The control keeps every packed step's captures without the walk: the sixth step replays graphs that double
+    that output, and the bits move."""
+
+    def train(model):
+        held = []
+
+        def between(step):
+            if step == 4:
+                held.append(_fourth_layer(model).mlp.register_forward_hook(lambda module, args, out: out * 2))
+            if step == 5:
+                held.pop().remove()
+
+        return _train(model, 7, batch=_packed_fifth_step, between=between)
+
+    got, want, state = _compare(train)
+    _assert_same_bits(got, want)
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, 0, CALLS], forwards
+    assert state.recaptures == 2, state.counts()
+    stand = fpg.FirstPassGraphs.modules_stand
+    fpg.FirstPassGraphs.modules_stand = lambda self: True
+    try:
+        with _knob("1"):
+            model, blind_state = _model()
+            blind = train(model)
+    finally:
+        fpg.FirstPassGraphs.modules_stand = stand
+    assert [f["replays"] for f in _every_forward(blind_state)][5] == CALLS, _every_forward(blind_state)
+    moved = any(not torch.equal(a, b) for a, b in zip(blind[0], want[0], strict=True))
+    assert moved, "the packed step kept its captures under the hook, and the bits did not move"
+
+
 def check_the_pool_goes_with_the_model() -> None:
     """Deleting the model frees its state, its pool and its graphs: the pool's segments go back to the device."""
     with _knob("1"):
@@ -418,6 +482,8 @@ def run(ctx) -> dict:
     record_check(checks, "dropout_at_capture", check_plans_captured_under_a_raised_lora_dropout_go_with_it)
     record_check(checks, "setting_at_capture", check_plans_captured_under_another_setting_go)
     record_check(checks, "gradient_hook", check_a_gradient_hook_on_a_parameter_runs_eager)
+    record_check(checks, "packed_keeps", check_a_packed_forward_keeps_the_plans_its_start_captured)
+    record_check(checks, "packed_gate_drops", check_a_packed_forward_under_a_gate_drops_the_plans_its_start_captured)
     record_check(checks, "pool_lifetime", check_the_pool_goes_with_the_model)
     return {"checks": checks}
 
