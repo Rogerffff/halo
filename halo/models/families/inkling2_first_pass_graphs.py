@@ -72,7 +72,7 @@ _GLOBAL_HOOK_DICTS = (
     "_global_backward_hooks",
     "_global_backward_pre_hooks",
 )
-_POSITION_IDS = "position_ids"
+POSITION_IDS = "position_ids"
 FIRST_SIGHT = "first sight"
 RETIRED_POOL_WAITS = "a retired pool still holds a live tensor"
 _LIVE = "an output of its graph is still referenced, by a backward not run yet or by its caller"
@@ -440,6 +440,20 @@ class _Survey:
         return None
 
 
+def call_key(index: int | None, layer: nn.Module, inputs: CallInputs, step_key: tuple) -> tuple:
+    """A layer call's structure, which a graph of either tier is captured and looked up under: the layer's index, every
+    input's layout and description, the attention implementation, the training flag and the step's settings."""
+    return (
+        index,
+        tuple(inputs.layout),
+        tuple(inputs.roles),
+        tuple(inputs.descriptions),
+        layer.self_attn.config._attn_implementation,
+        layer.training,
+        step_key,
+    )
+
+
 def forward_shape(args: tuple, kwargs: dict) -> tuple:
     """A forward's shape, read off its first layer's call: every input's layout and description (each tensor's shape,
     strides and dtype, which masks are present), from which every later layer's inputs follow."""
@@ -470,7 +484,7 @@ class CallInputs:
 
     @property
     def position_ids(self) -> torch.Tensor | None:
-        value = self.kwargs.get(_POSITION_IDS)
+        value = self.kwargs.get(POSITION_IDS)
         return value if isinstance(value, torch.Tensor) else None
 
     def rebuilt(self, leaves: list) -> tuple[tuple, dict]:
@@ -806,8 +820,6 @@ class FirstPassGraphs:
     def __reduce__(self):
         return (_no_state, ())
 
-    # --- forward boundary ---------------------------------------------------------------------------------------------
-
     def begin_forward(self, layer: nn.Module, args: tuple, kwargs: dict) -> FirstPassGraphs | None:
         """At the first layer's first pass: close the last forward's counts, release the retired pools no live tensor
         sits in any more, check this forward, open it for every later layer. This state where the forward runs graphs,
@@ -818,7 +830,7 @@ class FirstPassGraphs:
         self._release_at_start()
         self.forward_index += 1
         self.replayed.clear()
-        positions = kwargs.get(_POSITION_IDS)
+        positions = kwargs.get(POSITION_IDS)
         walk = self._graphs_may_run()
         structure = self._structure_of_forward(layer, args, positions) if walk else None
         if structure is not None and is_global_main_process():
@@ -966,8 +978,6 @@ class FirstPassGraphs:
             return "a row's positions restart"
         return None
 
-    # --- one call -----------------------------------------------------------------------------------------------------
-
     def run(self, layer: nn.Module, upstream, args: tuple, kwargs: dict):
         """The layer's first-pass call: eager, captured then replayed, or replayed, as the planner says."""
         inputs = CallInputs(args, kwargs)
@@ -975,16 +985,9 @@ class FirstPassGraphs:
         if index is None or inputs.unsupported is not None:
             self.planner.broken = True
             return self._eager(layer, upstream, inputs, None, inputs.unsupported or "a layer of another model")
-        base_key = (
-            index,
-            tuple(inputs.layout),
-            tuple(inputs.roles),
-            tuple(inputs.descriptions),
-            layer.self_attn.config._attn_implementation,
-            layer.training,
-            self.step_key,
+        action, key, detail = self.planner.decide(
+            call_key(index, layer, inputs, self.step_key), lambda graph: self._miss(graph, inputs)
         )
-        action, key, detail = self.planner.decide(base_key, lambda graph: self._miss(graph, inputs))
         if action == "eager":
             if detail == _MOVED:
                 # Its producer was captured again elsewhere: this graph would never replay again, so it goes, and
@@ -1105,8 +1108,6 @@ class FirstPassGraphs:
                     del cache[mask_key]
         graph.lent.clear()
 
-    # --- capture ------------------------------------------------------------------------------------------------------
-
     def _pool_for(self) -> _Pool | None:
         """The pool this forward's captures go to: a new one at its first capture, past :data:`MAX_LIVE_POOLS` after
         evicting the least recently run; None when every live pool ran in this forward, or while a retired pool the
@@ -1175,7 +1176,7 @@ class FirstPassGraphs:
             return "value"
         if leaf.numel() == 0:
             return "empty"
-        if role != _POSITION_IDS and self._chained(leaf) is not None:
+        if role != POSITION_IDS and self._chained(leaf) is not None:
             return "chained"
         return "slot"
 
@@ -1207,7 +1208,7 @@ class FirstPassGraphs:
                     slot_key, slot = pool.slot(leaf.dtype, offset + span, occurrences[klass], leaf.device)
                     occurrences[klass] += 1
                     view = pool.view(slot_key, slot, leaf)
-                    if role == _POSITION_IDS:
+                    if role == POSITION_IDS:
                         carry_position_caches(leaf, view)
                         plan["masks"] = block_mask_cache(view)
                     slots.append((index, slot_key, slot, offset, span))
@@ -1256,8 +1257,6 @@ class FirstPassGraphs:
         pool.keys.append(key)
         pool.last_used = self.forward_index
         return entry, None
-
-    # --- dropping graphs ----------------------------------------------------------------------------------------------
 
     def _retire_pools(self) -> None:
         for pool in self.pools:
@@ -1308,13 +1307,6 @@ class FirstPassGraphs:
         self.release_retired()
         if is_global_main_process():
             warn_once(logger, _warned, reason, "Inkling-2-Mini's first pass stops replaying graphs: %s.", reason)
-
-    def drop(self) -> None:
-        """Every graph and pool retired, each released once nothing it handed out lives; the next forwards capture
-        again."""
-        self._retire_pools()
-        self.planner.seen.clear()
-        self.release_retired()
 
     def retire(self, pool: tuple, graphs: list) -> None:
         """``pool``, whose ``graphs`` (of either tier) no state replays again: held with them until
@@ -1382,7 +1374,7 @@ def _state_of_call(layer: nn.Module, kwargs: dict) -> FirstPassGraphs | None:
     current = getattr(_forward, "current", None)
     if current is None or not current.eligible or current.positions is None:
         return None
-    if kwargs.get(_POSITION_IDS) is not current.positions():
+    if kwargs.get(POSITION_IDS) is not current.positions():
         return None
     state = current.state()
     return state if state is not None and state.is_first_layer_checkpointed() else None

@@ -1113,7 +1113,7 @@ def test_a_shape_change_while_the_last_shapes_outputs_live_waits_for_them(monkey
     # forward's counts close at a later start).
     assert [f["captures"] for f in _forwards(state)] == [0, 0, CALLS, 0, CALLS, 0, CALLS], _forwards(state)
     assert backend.made == 3 and state.deferred == 3, (backend.made, state.counts())
-    state.drop()
+    state.disable("the test is over")
     _released_once(state, backend)
 
 
@@ -1354,7 +1354,7 @@ def test_pools_evicted_while_their_forward_awaits_its_backward_wait_for_it(monke
         all(torch.equal(g[n], w[n]) for n in w) and g.keys() == w.keys() for g, w in zip(grads, want, strict=True)
     )
     assert state.recaptures >= 2 and backend.returned(), (state.counts(), backend.dropped_pool_releases)
-    state.drop()
+    state.disable("the test is over")
     _released_once(state, backend)
 
 

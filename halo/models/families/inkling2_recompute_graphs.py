@@ -27,11 +27,13 @@ from halo.models.attention.inkling2_relative_flex import (
 from halo.models.families.inkling2_first_pass_graphs import (
     FIRST_SIGHT,
     KEPT_FORWARD_COUNTS,
+    POSITION_IDS,
     RECAPTURE_BUDGET,
     RETIRED_POOL_WAITS,
     CallInputs,
     CudaGraphBackend,
     apply_first_pass_graphs,
+    call_key,
     find_first_pass_graphs,
     find_mini_parts,
     find_process_refusal,
@@ -55,7 +57,6 @@ _FLAG = "HALO_INKLING2_RECOMPUTE_GRAPHS"
 _STATE_ATTR = "_halo_recompute_graphs"
 # The recompute scope's slot each Mini layer call takes in both passes, whatever the knob says.
 _SLOT = "recompute_graphs"
-_POSITION_IDS = "position_ids"
 _DRAWS = "its recompute draws random numbers"
 _MULTIPLE_OUTPUTS = "the layer returns more than one tensor"
 _GRAD_LAYOUT = "the upstream gradient's layout differs from the one captured"
@@ -214,7 +215,7 @@ class _Record:
                 self.taking.append(role)
             elif leaf.requires_grad:
                 self.untaken = True
-            if role == _POSITION_IDS:
+            if role == POSITION_IDS:
                 self.positions = leaf
         self.skeleton = inputs.rebuilt(stand_ins)
         self.grad_out: tuple | None = None
@@ -286,7 +287,7 @@ class _Plan:
                 continue
             layout = self.layouts[role]
             view = statics.view(role, layout)
-            if role == _POSITION_IDS:
+            if role == POSITION_IDS:
                 carry_position_caches(self._positions, view)
                 self.position_views.append(view)
                 positions = view
@@ -461,8 +462,6 @@ class RecomputeGraphs:
     def __reduce__(self):
         return (_no_state, ())
 
-    # --- first pass ---------------------------------------------------------------------------------------------------
-
     def begin_forward(self, args: tuple, kwargs: dict) -> None:
         """At the first layer's first pass, before the first pass's own boundary: the plans of another shape gone, the
         records ready since captured, this forward's reading opened, and whether the first pass walks the layers for
@@ -538,20 +537,10 @@ class RecomputeGraphs:
         inputs = CallInputs(args, kwargs)
         if inputs.unsupported is not None:
             return
-        key = (
-            self._index.get(id(layer)),
-            tuple(inputs.layout),
-            tuple(inputs.roles),
-            tuple(inputs.descriptions),
-            layer.self_attn.config._attn_implementation,
-            layer.training,
-            self.first_pass.step_key,
-        )
+        key = call_key(self._index.get(id(layer)), layer, inputs, self.first_pass.step_key)
         slot["state"], slot["key"] = self, key
         if key not in self.plans and key not in self.refused and not self.frozen:
             slot["record"] = _Record(layer, upstream, inputs)
-
-    # --- recompute ----------------------------------------------------------------------------------------------------
 
     def recompute(self, layer: nn.Module, upstream, args: tuple, kwargs: dict, slot: dict):
         """A recompute: the node over the key's plan, else upstream eager with the reason counted. The first call of a
@@ -566,7 +555,7 @@ class RecomputeGraphs:
             return upstream(layer, *args, **kwargs)
         plan = self.plans.get(key)
         if plan is not None and self.disabled is None:
-            positions, copied = kwargs.get(_POSITION_IDS), self.statics.copied
+            positions, copied = kwargs.get(POSITION_IDS), self.statics.copied
             if not plan.mask_keys or refill_block_masks(positions, self.statics.masks, plan.mask_keys, copied):
                 inputs = CallInputs(args, kwargs)
                 return _GraphedRecompute.apply(plan, self, *inputs.leaves, *plan.params)
@@ -662,8 +651,6 @@ class RecomputeGraphs:
             self.disable("a captured local backward draws random numbers")
         plan.replayed += 1
         return [None if index in plan.unused else static.clone() for index, static in enumerate(plan.grads)]
-
-    # --- capture ------------------------------------------------------------------------------------------------------
 
     def _grow_statics(self, need: dict) -> bool:
         """The statics grown to ``need``; where that runs out of memory, the graphs go off for the run instead (the
@@ -784,8 +771,6 @@ class RecomputeGraphs:
         plan.forget_masks()
         return None
 
-    # --- memory -------------------------------------------------------------------------------------------------------
-
     def _check_memory(self) -> None:
         """In a forward where either tier captured, at its last checkpointed first-pass call, with every pool it opened
         in place: the step predicted from what the default pool holds now, plus the tail a forward without first-pass
@@ -826,8 +811,6 @@ class RecomputeGraphs:
         self.disable(reason)
         if not self.first_pass.disabled:
             self.first_pass.disable(reason)
-
-    # --- dropping -----------------------------------------------------------------------------------------------------
 
     def _refuse(self, key, reason: str) -> None:
         self.refused[key] = reason
@@ -909,8 +892,6 @@ class RecomputeGraphs:
         self.first_pass.release_retired()
         self._warn(f"stops replaying graphs: {reason}")
 
-    # --- counts -------------------------------------------------------------------------------------------------------
-
     def _warn(self, message: str) -> None:
         if is_global_main_process():
             warn_once(logger, _warned, message, "Inkling-2-Mini's recompute %s.", message)
@@ -958,7 +939,7 @@ def _state_of_first_pass(layer: nn.Module, kwargs: dict) -> RecomputeGraphs | No
         return state
     held = getattr(_forward, "state", None)
     state = held() if held is not None else None
-    if state is None or state.positions is None or kwargs.get(_POSITION_IDS) is not state.positions():
+    if state is None or state.positions is None or kwargs.get(POSITION_IDS) is not state.positions():
         return None
     return state
 
@@ -990,7 +971,7 @@ def build_recompute_graph_forward(upstream):
             before = state.first_pass.forward_index
         output = upstream(self, *args, **kwargs)
         if first:
-            state.qualify(before, kwargs.get(_POSITION_IDS))
+            state.qualify(before, kwargs.get(POSITION_IDS))
             # Weakly: the thread outlives the model.
             _forward.state = weakref.ref(state)
             slot["reading"] = state.reading
