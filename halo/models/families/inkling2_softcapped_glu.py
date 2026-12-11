@@ -5,7 +5,6 @@ runs upstream's forward, the reference), and the load-time warm-up of the kernel
 from __future__ import annotations
 
 import functools
-import logging
 import time
 
 import torch
@@ -15,11 +14,12 @@ from torch import nn
 from halo.env import env_flag
 from halo.kernels.fused_glu import fused_glu_enabled
 from halo.kernels.softcapped_glu import SUPPORTED_DTYPES, softcapped_glu, warm_softcapped_glu_kernels
-from halo.log import warn_once
+from halo.log import info_logger, warn_once
 from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
 
-logger = logging.getLogger(__name__)
+# INFO: the warm-up's status line is the record of whether a run's activation takes the kernel.
+logger = info_logger(__name__)
 
 # The reason of a call off CUDA, empty or in another dtype than bf16: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or not bf16"
@@ -29,7 +29,8 @@ _warned_fallbacks: set[str] = set()
 
 
 def uses_softcapped_glu_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling; ``HALO_FUSED_GLU=0`` turns it off too."""
+    """``HALO_SOFTCAPPED_GLU`` read per call, so a test or an A/B toggles without reinstalling; ``HALO_FUSED_GLU=0``,
+    read once at the import of ``halo.kernels.fused_glu``, turns it off too."""
     return env_flag("HALO_SOFTCAPPED_GLU", True) and fused_glu_enabled()
 
 

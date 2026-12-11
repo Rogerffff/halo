@@ -251,6 +251,13 @@ def test_with_every_check_passing_small_reaches_no_kernel_and_keeps_its_bits(mon
     assert not torch.equal(mini_logits, mini_reference[0])
 
 
+def test_every_warmups_status_line_survives_a_warning_root():
+    """Each kernel warm-up's status line is the record of whether a run takes the kernel, so its module's logger holds
+    INFO of its own: a root left at WARNING prints it."""
+    unpinned = sorted(name for name in WARMUP_LOGGERS if logging.getLogger(name).level != logging.INFO)
+    assert not unpinned, f"loggers without their INFO pin: {unpinned}"
+
+
 @pytest.mark.parametrize(("name", "warms"), [(SMALL, False), (MINI, True)])
 def test_the_warmups_compile_and_say_nothing_for_a_small_model(monkeypatch, caplog, name, warms):
     """Every registered warm-up, on a CUDA device the host lacks and with upstream's convolution on causal-conv1d:
