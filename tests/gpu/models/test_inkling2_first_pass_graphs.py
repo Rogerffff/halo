@@ -519,53 +519,38 @@ def check_off_hopper_nothing_changes() -> None:
     _assert_same_bits(got, want)
 
 
-def _alternate(knob: str) -> tuple[dict, object]:
-    """Two shapes alternating over 120 steps from an empty cache, keeping no step's tensors; at steps 20, 70 and 118,
-    each before the first shape, the allocated bytes, the default pool's reserved bytes, the reserved bytes of this
-    state's pools and its graphs."""
-    lengths = (61, 97)
-    readings = {}
+def check_alternating_shapes_hold_one_shapes_pools_and_stop() -> None:
+    """Two shapes alternating every step, no step's tensors kept past it: at every step's start the state holds the
+    pool of one shape at most and none retired (the change freed the last shape's there, nothing in it living). From
+    the third step each step captures its shape again, and each change with a pool counts one recapture, until the
+    change that would spend the budget turns the graphs off for the run, at the eleventh step with a budget of 8; every
+    later step runs eager, and no pool of the state keeps a segment, all in the knob-off bits."""
+    lengths, steps = (61, 97), 16
+    held, pools = [], set()
 
-    def measure(step):
-        if step in (20, 70, 118):
-            torch.cuda.synchronize()
-            mine = {tuple(pool.handle) for pool in state.pools}
-            pools = {}
-            for segment in torch.cuda.memory_snapshot():
-                pool = tuple(segment["segment_pool_id"])
-                pools[pool] = pools.get(pool, 0) + segment["total_size"]
-            readings[step] = {
-                "allocated": torch.cuda.memory_allocated(),
-                "default": pools.get((0, 0), 0),
-                "private": sum(size for pool, size in pools.items() if pool in mine),
-                "graphs": state.counts()["graphs"],
-            }
+    def watch(step):
+        held.append((step, len(state.pools), len(state.retired)))
+        pools.update(tuple(pool.handle) for pool in state.pools)
 
-    gc.collect()
-    torch.cuda.empty_cache()
-    with _knob(knob):
+    def batch(step):
+        return _batch(step, length=lengths[step % 2])
+
+    with _knob("0"):
+        model, _, _ = _model()
+        want = _train(model, steps, batch=batch)
+    with _knob("1"):
         model, state, _ = _model()
-        _train(model, 120, batch=lambda step: _batch(step, length=lengths[step % 2]), between=measure, keep=False)
-    log(f"    alternating shapes, knob {knob}: {readings}")
-    return readings, state
-
-
-def check_alternating_shapes_stop_growing() -> None:
-    """Two shapes alternating over 120 steps: two pools serve them and nothing evicts; past step 20 every forward
-    replays every call, the private pools keep their bytes and the graphs their number, nothing more stays allocated,
-    and the default pool grows no more than the knob-off run's on the same schedule, its bound for what the
-    allocator's caching adds."""
-    off, _ = _alternate("0")
-    on, state = _alternate("1")
-    counts = state.counts()
-    assert counts["pools"] == 2 and counts["recaptures"] == 0, counts
-    replays = _replays(state)  # the last KEPT_FORWARD_COUNTS forwards, all past step 20
-    assert len(replays) == fpg.KEPT_FORWARD_COUNTS and set(replays) == {CALLS}, replays
-    for readings in (off, on):
-        assert len({reading["allocated"] for reading in readings.values()}) == 1, readings
-    assert on[20]["graphs"] > 0 and len({(r["private"], r["graphs"]) for r in on.values()}) == 1, on
-    # 2 << 20: one segment of the caching allocator's small-block pool.
-    assert on[118]["default"] - on[20]["default"] <= off[118]["default"] - off[20]["default"] + (2 << 20), (on, off)
+        got = _train(model, steps, batch=batch, between=watch)
+    _assert_same_bits(got, want)
+    assert all(live <= 1 and not retired for _, live, retired in held), held
+    budget = fpg.RECAPTURE_BUDGET
+    forwards = state.counts()["forwards"]
+    # Steps 1 and 2 are each shape's first sight; steps 3 to budget + 2 capture (their changes count budget - 1 times,
+    # from step 4); the change at step budget + 3 stops the graphs.
+    capturing = [0, 0] + [CALLS] * budget + [0] * (steps - budget - 3)
+    assert [f["captures"] for f in forwards] == capturing and _replays(state) == capturing, forwards
+    assert "shape changed" in (state.disabled or "") and state.counts()["recaptures"] == budget - 1, state.counts()
+    assert pools and not _private_segments(pools), pools
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_first_pass_graphs", partial_state=False)
@@ -596,7 +581,7 @@ def run(ctx) -> dict:
     record_check(checks, "taps_guard", check_packed_rows_need_the_taps_guard)
     record_check(checks, "invalidated_capture", check_an_invalidated_capture_falls_back)
     record_check(checks, "refused_begin", check_a_capture_the_allocator_will_not_begin_is_undone)
-    record_check(checks, "alternating_shapes", check_alternating_shapes_stop_growing)
+    record_check(checks, "alternating_shapes", check_alternating_shapes_hold_one_shapes_pools_and_stop)
     return {"checks": checks}
 
 

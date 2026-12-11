@@ -74,6 +74,7 @@ _GLOBAL_HOOK_DICTS = (
 )
 _POSITION_IDS = "position_ids"
 FIRST_SIGHT = "first sight"
+RETIRED_POOL_WAITS = "a retired pool still holds a live tensor"
 _LIVE = "an output of its graph is still referenced, by a backward not run yet or by its caller"
 _MOVED = "an input read in place moved"
 _DRAWS = "its forward draws random numbers"
@@ -439,6 +440,13 @@ class _Survey:
         return None
 
 
+def forward_shape(args: tuple, kwargs: dict) -> tuple:
+    """A forward's shape, read off its first layer's call: every input's layout and description (each tensor's shape,
+    strides and dtype, which masks are present), from which every later layer's inputs follow."""
+    inputs = CallInputs(args, kwargs)
+    return tuple(inputs.layout), tuple(inputs.roles), tuple(inputs.descriptions)
+
+
 class CallInputs:
     """A first-pass call's inputs flat, in the order the forward takes them: the leaves, their layout and
     descriptions, the position ids' leaf, and why no graph can stand behind the call, if it cannot."""
@@ -783,7 +791,14 @@ class FirstPassGraphs:
         # Pools of either tier no graph replays again, each with its graphs (:meth:`retire`), and the pools released so
         # far: the allocator frees a private pool's segments only once no graph holds the pool.
         self.retired: list[tuple[tuple, list]] = []
+        # The shape (:func:`forward_shape`) of the forwards the pools were captured in: one shape's pools at a time.
+        self.shape: tuple | None = None
         self.released = 0
+        # Forwards whose captures waited for a retired pool that still holds a live tensor.
+        self.deferred = 0
+        # Once no tier may capture: forward starts between two tries to release a pool still held, and those left.
+        self._release_period = 1
+        self._release_countdown = 0
 
     def __deepcopy__(self, memo):
         return None
@@ -799,14 +814,12 @@ class FirstPassGraphs:
         else None."""
         if self.current is not None:
             self.finished.append(self.current)
-        self.release_retired()
+        self._follow_shape(forward_shape(args, kwargs))
+        self._release_at_start()
         self.forward_index += 1
         self.replayed.clear()
         positions = kwargs.get(_POSITION_IDS)
-        # Walked where either tier reads the verdict: the recompute's graphs read it whatever this knob says.
-        walk = (self.disabled is None and uses_first_pass_graphs()) or any(
-            reader() is not None and reader()() for reader in self._structure_readers
-        )
+        walk = self._graphs_may_run()
         structure = self._structure_of_forward(layer, args, positions) if walk else None
         reason = self.disabled or (None if uses_first_pass_graphs() else f"{_FLAG}=0") or structure
         self.step_key = (env_snapshot("HALO_"), _numeric_settings())
@@ -823,6 +836,30 @@ class FirstPassGraphs:
             self, positions if isinstance(positions, torch.Tensor) else None, reason is None, self.step_key
         )
         return self if reason is None else None
+
+    def _graphs_may_run(self) -> bool:
+        """Whether either tier may still capture or replay: this tier on and not stopped, or a reader of the structure
+        verdict (the recompute's graphs, whatever this tier's knob says) that reads it."""
+        return (self.disabled is None and uses_first_pass_graphs()) or any(
+            reader() is not None and reader()() for reader in self._structure_readers
+        )
+
+    def _release_at_start(self) -> None:
+        """A forward start's release of the retired pools. Once no tier may capture, only memory waits on it, so a
+        release that leaves a pool held doubles the forward starts until the next try: a tensor kept for good then costs
+        a collection and a snapshot at doubling intervals, not at every forward. A newly retired pool is tried at once."""
+        if not self.retired:
+            return
+        if self._graphs_may_run():
+            self.release_retired()
+            return
+        if self._release_countdown:
+            self._release_countdown -= 1
+            return
+        self.release_retired()
+        if self.retired:
+            self._release_period *= 2
+            self._release_countdown = self._release_period
 
     def register_structure_reader(self, reader: Callable[[], bool]) -> None:
         """``reader``, a bound method held weakly, answers at each forward's start whether its owner reads that
@@ -947,6 +984,27 @@ class FirstPassGraphs:
         if action == "replay":
             return self._replay(detail, key, inputs)
         pool = self._pool_for()
+        if pool is None and self.retired:
+            # Each forward held back counts against the recapture budget, so a tensor kept for good stops the graphs.
+            self.deferred += 1
+            self.planner.broken = True
+            if self.recaptures + 1 >= RECAPTURE_BUDGET:
+                self.disable(
+                    f"{RETIRED_POOL_WAITS} through as many forwards as the recapture budget allows; every later call "
+                    "runs upstream's path"
+                )
+            else:
+                self._count_recapture()
+                if is_global_main_process():
+                    warn_once(
+                        logger,
+                        _warned,
+                        RETIRED_POOL_WAITS,
+                        "Inkling-2-Mini's first pass opens no pool while %s, and captures once it is freed; each "
+                        "forward held back counts against the recapture budget.",
+                        RETIRED_POOL_WAITS,
+                    )
+            return self._eager(layer, upstream, inputs, key, RETIRED_POOL_WAITS)
         if pool is None:
             self.planner.broken = True
             return self._eager(layer, upstream, inputs, None, "every live pool ran in this forward")
@@ -1041,9 +1099,13 @@ class FirstPassGraphs:
 
     def _pool_for(self) -> _Pool | None:
         """The pool this forward's captures go to: a new one at its first capture, past :data:`MAX_LIVE_POOLS` after
-        evicting the least recently run; None when every live pool ran in this forward."""
+        evicting the least recently run; None when every live pool ran in this forward, or while a retired pool the
+        forward's start could not release still holds a tensor (two forwards before one backward, a caller keeping an
+        output), where a new pool would sit beside it."""
         if self.pools and self.pools[-1].created == self.forward_index:
             return self.pools[-1]
+        if self.retired:
+            return None
         if len(self.pools) >= MAX_LIVE_POOLS:
             idle = [pool for pool in self.pools if pool.last_used < self.forward_index]
             if not idle:
@@ -1195,6 +1257,24 @@ class FirstPassGraphs:
         self.planner.graphs.clear()
         self.static_outputs.clear()
 
+    def _follow_shape(self, shape: tuple) -> None:
+        """At a forward's start: where its shape is not the one the pools were captured in, every pool is retired
+        (released right after, where nothing in it lives) and the change counted against the recapture budget, past
+        which the graphs go off for the run. So one shape's pools alone stay resident."""
+        if shape == self.shape:
+            return
+        self.shape = shape
+        if not self.pools or self.disabled is not None:
+            return
+        if self.recaptures + 1 >= RECAPTURE_BUDGET:
+            self.disable(
+                "the forward's shape changed as often as the recapture budget allows; every later call runs upstream's "
+                "path"
+            )
+            return
+        self._retire_pools()
+        self._count_recapture()
+
     def _drop_graphs(self, reason: str) -> None:
         # At a forward's start, before its own calls: the pools go at a later forward's start, once nothing they
         # handed out lives.
@@ -1232,6 +1312,7 @@ class FirstPassGraphs:
         graph holds: one released while a tensor captured into it lives is freed again once that tensor dies, which,
         as we read PyTorch 2.11's allocator, breaks its count of the pool's mappings under ``expandable_segments``."""
         self.retired.append((tuple(pool), list(graphs)))
+        self._release_period, self._release_countdown = 1, 0
 
     def release_retired(self) -> int:
         """Every retired pool no live tensor sits in, released: its graphs dropped, then one release of the allocator's
@@ -1276,6 +1357,7 @@ class FirstPassGraphs:
             "disabled": self.disabled,
             "retired": len(self.retired),
             "released": self.released,
+            "deferred": self.deferred,
         }
 
 

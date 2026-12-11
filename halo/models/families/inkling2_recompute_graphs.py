@@ -28,12 +28,14 @@ from halo.models.families.inkling2_first_pass_graphs import (
     FIRST_SIGHT,
     KEPT_FORWARD_COUNTS,
     RECAPTURE_BUDGET,
+    RETIRED_POOL_WAITS,
     CallInputs,
     CudaGraphBackend,
     apply_first_pass_graphs,
     find_first_pass_graphs,
     find_mini_parts,
     find_process_refusal,
+    forward_shape,
     is_out_of_memory,
     memory_savers_off,
     private_pools,
@@ -67,6 +69,7 @@ _WRITES_INPUTS = "its recompute writes one of its inputs in place"
 _UNTAKEN = "a tensor it takes outside its positional arguments carries a gradient"
 _MASKS_MISSING = "a block mask of the forward is missing or shaped otherwise"
 _FROZEN = "past the recapture budget, no new call structure captures"
+_SHAPE_RECORDS = "a change of shape took its records before they were captured"
 _UNCHECKED = (
     "a forward that captured reached its head with no memory check after its last capture and its last checkpointed "
     "call"
@@ -441,6 +444,12 @@ class RecomputeGraphs:
         self._checked_calls: int | None = None
         self.fingerprint = None
         self.captured_now: set = set()
+        # The shape of the forwards the plans and records were made in: one shape's at a time.
+        self.shape: tuple | None = None
+        # Keys whose records went uncaptured, with the reason their recomputes run eager until one captures.
+        self.lost: dict = {}
+        # Forward starts whose ready records waited for a retired pool that still holds a live tensor.
+        self.deferred = 0
         self.eligible = False
         self.positions = None
         self.current: dict | None = None
@@ -454,11 +463,13 @@ class RecomputeGraphs:
 
     # --- first pass ---------------------------------------------------------------------------------------------------
 
-    def begin_forward(self) -> None:
-        """At the first layer's first pass, before the first pass's own boundary: the records ready since captured,
-        this forward's reading opened, and whether the first pass walks the layers for this forward."""
+    def begin_forward(self, args: tuple, kwargs: dict) -> None:
+        """At the first layer's first pass, before the first pass's own boundary: the plans of another shape gone, the
+        records ready since captured, this forward's reading opened, and whether the first pass walks the layers for
+        this forward."""
         if self.current is not None:
             self.finished.append(self.current)
+        self._follow_shape(forward_shape(args, kwargs))
         self.current = {"replays": 0, "eager": Counter(), "captures": 0, "reused_inputs": 0, "reason": None}
         if self._calls:
             self._calls_per_forward = self._calls
@@ -564,7 +575,7 @@ class RecomputeGraphs:
         elif key in self.refused:
             reason = f"refused: {self.refused[key]}"
         else:
-            reason = _FROZEN if self.frozen else FIRST_SIGHT
+            reason = _FROZEN if self.frozen else self.lost.get(key, FIRST_SIGHT)
         self._count_eager(reason)
         record = slot.get("record") if key not in self.refused else None
         attributes, position = tensor_attributes(layer), self.backend.random_position()
@@ -668,6 +679,27 @@ class RecomputeGraphs:
         ready = [(key, record) for key, record in self.records.items() if record.is_ready()]
         if not ready or self.disabled is not None or self.frozen:
             return 0
+        if self.first_pass.retired:
+            # Ahead of the first pass's forward start, so a pool nothing holds any more does not hold this capture back.
+            self.first_pass.release_retired()
+        if self.first_pass.retired:
+            # A tensor lives in a retired pool (two forwards before one backward, a caller keeping an output): a new pool
+            # beside it would hold two shapes' pools at once.
+            # Each start held back counts against the recapture budget, so a tensor kept for good stops the graphs.
+            self.deferred += 1
+            if self.recaptures + 1 >= RECAPTURE_BUDGET:
+                self.disable(
+                    f"{RETIRED_POOL_WAITS} through as many forward starts as the recapture budget allows; every later "
+                    "recompute runs upstream's path"
+                )
+                return 0
+            self._count_recapture()
+            self.lost.update(dict.fromkeys((key for key, _ in ready), RETIRED_POOL_WAITS))
+            self._warn(
+                f"captures nothing at a forward's start while {RETIRED_POOL_WAITS}, and captures once it is freed; each "
+                "start held back counts against the recapture budget"
+            )
+            return 0
         plans = [(key, _Plan(record, self.statics)) for key, record in ready]
         need = self._statics_missing(plans)
         if need and self.plans:
@@ -684,6 +716,7 @@ class RecomputeGraphs:
             if failure is None:
                 self.plans[key] = plan
                 self.captured_now.add(key)
+                self.lost.pop(key, None)
                 captured += 1
             elif failure.get("disable"):
                 self.disable(failure["disable"])
@@ -819,6 +852,27 @@ class RecomputeGraphs:
         self._let_go(graphs)
         self.statics.clear()
 
+    def _follow_shape(self, shape: tuple) -> None:
+        """At a forward's start: where its shape is not the one the plans and records were made in, the records go and
+        so do the plans, their pool released at the first pass's forward start right after, where nothing in it lives.
+        A change that drops plans or records counts against the recapture budget, past which the graphs go off for the
+        run, so a schedule changing shape before each record is captured stops too."""
+        if shape == self.shape:
+            return
+        self.shape = shape
+        recorded = list(self.records)
+        self.records.clear()
+        if (not self.plans and self.pool is None and not recorded) or self.disabled is not None:
+            return
+        self.lost.update(dict.fromkeys(recorded, _SHAPE_RECORDS))
+        if self.recaptures + 1 >= RECAPTURE_BUDGET:
+            self.disable(
+                "the forward's shape changed as often as the recapture budget allows; every later recompute runs "
+                "upstream's path"
+            )
+            return
+        self._drop_plans("the forward's shape changed")
+
     def _drop_plans(self, reason: str) -> None:
         self._retire_pool()
         self.free_tail = self._latest_tail
@@ -847,6 +901,7 @@ class RecomputeGraphs:
         replays."""
         self.disabled = reason
         self.records.clear()
+        self.lost.clear()
         self._retire_pool()
         # Here, not only at the next forward: a check that fails after the first pass stopped leaves no other release
         # before the head.
@@ -879,6 +934,7 @@ class RecomputeGraphs:
             "recaptures": self.recaptures,
             "frozen": self.frozen,
             "disabled": self.disabled,
+            "deferred": self.deferred,
             "free_tail": self.free_tail,
             "checks": self.checks,
             "unchecked": self.unchecked,
@@ -929,7 +985,7 @@ def build_recompute_graph_forward(upstream):
         first = self.__dict__.get(_STATE_ATTR) is state
         if first:
             _forward.state = None
-            state.begin_forward()
+            state.begin_forward(args, kwargs)
             before = state.first_pass.forward_index
         output = upstream(self, *args, **kwargs)
         if first:

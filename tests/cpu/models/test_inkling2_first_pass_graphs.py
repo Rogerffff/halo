@@ -158,6 +158,12 @@ def _knob_on(monkeypatch):
     monkeypatch.setenv(KNOB, "1")
 
 
+def _no_shape_rule(monkeypatch) -> None:
+    """The rule that keeps one shape's pools at a time, off: row lengths stand in for structures, so a test reaches
+    the eviction and recapture rules beneath it, which a run reaches within one shape (a recapture after a drop)."""
+    monkeypatch.setattr(fpg.FirstPassGraphs, "_follow_shape", lambda self, shape: None)
+
+
 def test_training_steps_replay_every_call_from_the_third_forward_in_the_knob_off_bits(reference):
     """The first forward runs eager (every kernel compiles there), the second captures each call, every later one
     replays all of them and none runs eager for a live output; five steps' losses and every adapter gradient equal the
@@ -990,9 +996,229 @@ def test_a_failed_capture_stays_held_by_its_pool(reference):
     assert len(state.pools[0].held) == 2 and backend.uses[state.pools[0].handle] == 2
 
 
+def _counts_of(state, backend) -> tuple:
+    forwards = _forwards(state)
+    return (
+        state.recaptures,
+        state.released,
+        len(state.retired),
+        backend.releases,
+        backend.made,
+        [f["captures"] for f in forwards],
+        [f["replays"] for f in forwards],
+    )
+
+
+def test_a_fixed_shape_retires_releases_and_recaptures_what_it_did_before_shapes_were_followed():
+    """Six steps of one shape: pools made, releases, recaptures and every forward's captures and replays are those of
+    the same run with the shape not followed. Red if a forward of the same shape reads as another."""
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    _train(model, 6)
+    followed = _counts_of(state, backend)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fpg.FirstPassGraphs, "_follow_shape", lambda self, shape: None)
+        model = _model()
+        backend = FakeGraphBackend()
+        state = _state(model, backend)
+        _train(model, 6)
+    assert followed == _counts_of(state, backend), (followed, _counts_of(state, backend))
+    assert followed[:5] == (0, 0, 0, 0, 1) and followed[6][2:] == [CALLS] * 3
+
+
+@pytest.mark.parametrize("lengths", [(11, 13), (11, 13, 17)])
+def test_one_shapes_pools_alone_stay_resident_and_the_budget_turns_the_graphs_off(monkeypatch, lengths):
+    """Shapes in turn: at every forward's start the pools of one shape alone are resident (another's are retired and
+    freed by that start, before its calls, nothing in them living), each change with pools counts once against the
+    recapture budget, and when it is spent the graphs go off for the run, the forwards after it eager, in the knob-off
+    bits. Red if a change keeps the last shape's pools, frees them a forward late, or is not counted."""
+    monkeypatch.setattr(fpg, "RECAPTURE_BUDGET", 5)
+    steps = 12
+
+    def batch(step):
+        return _batch(step, length=lengths[(step // 2) % len(lengths)])
+
+    monkeypatch.setenv(KNOB, "0")
+    want_model = _model()
+    _state(want_model)
+    want = _train(want_model, steps, batch=batch)
+    monkeypatch.setenv(KNOB, "1")
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    resident, begun, begin = [], [], state.begin_forward
+
+    def begin_and_read(*args):
+        opened = begin(*args)
+        begun.append((len(state.retired), len(backend.returned())))
+        return opened
+
+    monkeypatch.setattr(state, "begin_forward", begin_and_read)
+    got = _train(model, steps, batch=batch, before_step=lambda step: resident.append(len(state.pools)))
+    _same_bits(got, want)
+    assert max(resident) <= 1 and not state.retired, (resident, state.retired)
+    # Each change's start has freed the last shape's pool when it hands the forward on: one more pool returned at each.
+    assert all(retired == 0 for retired, _ in begun), begun
+    assert [returned for _, returned in begun][1::2] == [0, 1, 2, 3, 4, 5], begun
+    assert "shape changed" in state.disabled and state.recaptures == fpg.RECAPTURE_BUDGET - 1, state.counts()
+    assert backend.dropped_pool_releases == dict.fromkeys(backend.uses, 1), backend.dropped_pool_releases
+    # The fifth change, at the eleventh step, spends the budget.
+    assert all(not f["captures"] and not f["replays"] for f in _forwards(state)[10:]), _forwards(state)
+
+
+def test_a_shape_change_while_the_last_shapes_outputs_live_waits_for_them(monkeypatch, reference):
+    """Two forwards of different shapes before one backward: the second forward's start finds the first's pool holding
+    the outputs its backward reads, so the pool is retired and waits (no release reaches it) and the second forward,
+    its shape seen twice, captures nothing beside it; the pool is freed once after the backward, and the next step's
+    first forward captures into a new one, in the knob-off bits. Red if the change releases the pool around those
+    outputs, or a new shape captures beside the waiting pool."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        backend = FakeGraphBackend()
+        state = _state(model, backend)
+        grads = []
+        for step in range(4):
+            first = model(**_batch(step, length=11)).logits.float().square().mean()
+            second = model(**_batch(100 + step, length=13)).logits.float().square().mean()
+            (first + 2 * second).backward()
+            grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+            model.zero_grad()
+        return grads, state, backend
+
+    want, _, _ = run("0")
+    grads, state, backend = run("1")
+    assert all(all(torch.equal(g[n], w[n]) for n in w) for g, w in zip(grads, want, strict=True))
+    # Each step after the first: its first forward captures into a new pool, its second captures nothing (the last
+    # forward's counts close at a later start).
+    assert [f["captures"] for f in _forwards(state)] == [0, 0, CALLS, 0, CALLS, 0, CALLS], _forwards(state)
+    assert backend.made == 3 and state.deferred == 3, (backend.made, state.counts())
+    state.drop()
+    _released_once(state, backend)
+
+
+def test_a_shape_change_while_a_caller_keeps_a_first_pass_output_waits_for_it(monkeypatch):
+    """A caller keeps a first-pass output of the last forward of one shape; the next forward is of another: its start
+    retires the pool, which waits while the output lives, and the new shape, seen twice, captures nothing beside it.
+    The pool is freed once at the first forward's start after the caller lets go, and that forward captures. Red if a
+    shape change releases a pool around a kept output, or a new pool is made while it waits."""
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    kept = []
+    replay = state._replay
+
+    def keeping(graph, key, inputs):
+        out = replay(graph, key, inputs)
+        if state.forward_index == 3 and not kept:
+            kept.append(out)
+        return out
+
+    monkeypatch.setattr(state, "_replay", keeping)
+    lengths = [11, 11, 11, 13, 13, 13]
+    returned, made = [], []
+
+    def before(step):
+        returned.append(backend.returned())
+        made.append(backend.made)
+        if step == 5:
+            kept.clear()
+
+    _train(model, 7, batch=lambda step: _batch(step, length=(lengths + [13])[step]), before_step=before)
+    assert returned[4:6] == [set(), set()] and backend.returned() == {("pool", 1)}, returned
+    assert backend.dropped_pool_releases[("pool", 1)] == 1
+    # The fifth forward, its shape seen twice, waits; the sixth, after the release, captures into the second pool.
+    assert [f["captures"] for f in _forwards(state)] == [0, CALLS, 0, 0, 0, CALLS], _forwards(state)
+    assert made[3:6] == [1, 1, 1] and backend.made == 2 and state.deferred == 1, (made, state.counts())
+
+
+def test_a_pool_kept_for_good_spends_the_budget_and_its_releases_back_off(monkeypatch):
+    """A caller keeps a first-pass output of the last forward of one shape and lets go only at the seventeenth step;
+    the next forwards are of another shape. The change and each forward held back count against the budget (4 here),
+    which the fourth such forward spends: the graphs go off for the run. From then on no tier may capture, so a
+    release that frees nothing doubles the forward starts to the next try (one, two, four, eight skipped), and the pool
+    is freed whole at the first try after the caller let go. Red if a kept tensor holds the graphs back for good,
+    or every forward start pays a release once nothing can capture."""
+    monkeypatch.setattr(fpg, "RECAPTURE_BUDGET", 4)
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    kept, tries = [], []
+    replay, release = state._replay, state.release_retired
+
+    def keeping(graph, key, inputs):
+        out = replay(graph, key, inputs)
+        if state.forward_index == 3 and not kept:
+            kept.append(out)
+        return out
+
+    def counted():
+        tries.append(state.forward_index)
+        return release()
+
+    def before(step):
+        if step == 16:
+            kept.clear()
+
+    monkeypatch.setattr(state, "_replay", keeping)
+    monkeypatch.setattr(state, "release_retired", counted)
+    _train(model, 26, batch=lambda step: _batch(step, length=11 if step < 3 else 13), before_step=before)
+    assert "recapture budget" in (state.disabled or "") and fpg.RETIRED_POOL_WAITS in state.disabled, state.counts()
+    assert state.deferred == 3 and state.recaptures == 3, state.counts()
+    # By the forward index a start reads before counting its forward: the starts of steps 3 to 6 try while the graphs
+    # may run, the stop in step 6 tries once more, then steps 7, 10, 15 and, after the caller let go before step 16,
+    # step 24, which frees the pool.
+    assert tries == [3, 4, 5, 6, 7, 7, 10, 15, 24], tries
+    assert backend.dropped_pool_releases == {("pool", 1): 1} and not state.retired, backend.dropped_pool_releases
+
+
+def test_a_pool_retired_after_the_releases_backed_off_is_tried_at_once(monkeypatch):
+    """The knob off from the fourth step to the twelfth and from the sixteenth on, the shape changed at the fourth,
+    thirteenth and sixteenth steps, and a caller keeping the last output before each of the two changes with a pool
+    for a few steps: while nothing may capture the tries back off (steps 3, 6, 11), and the pool retired at the
+    sixteenth step is tried at once and then two starts later, not at the interval the first pool left behind. Red if
+    a newly retired pool waits out an older backoff."""
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    kept, tries = [], []
+    replay, release = state._replay, state.release_retired
+
+    def keeping(graph, key, inputs):
+        out = replay(graph, key, inputs)
+        if state.forward_index in (3, 15) and not kept:
+            kept.append(out)
+        return out
+
+    def counted():
+        tries.append(state.forward_index)
+        return release()
+
+    def before(step):
+        if step in (7, 16):
+            kept.clear()
+        monkeypatch.setenv(KNOB, "1" if step < 3 or 12 <= step < 15 else "0")
+
+    monkeypatch.setattr(state, "_replay", keeping)
+    monkeypatch.setattr(state, "release_retired", counted)
+    _train(
+        model,
+        20,
+        batch=lambda step: _batch(step, length=11 if step < 3 or 12 <= step < 15 else 13),
+        before_step=before,
+    )
+    assert tries == [3, 6, 11, 15, 18], tries
+    assert backend.dropped_pool_releases == {("pool", 1): 1, ("pool", 2): 1} and not state.retired, (
+        backend.dropped_pool_releases
+    )
+
+
 def test_pools_evict_the_least_recently_run_and_the_budget_stops_new_captures(monkeypatch):
     """Three structures over two pools: a third evicts the one run longest ago, and past the budget no new structure
     captures while held graphs keep replaying. Neither rule reads a shape or a size."""
+    _no_shape_rule(monkeypatch)
     monkeypatch.setattr(fpg, "RECAPTURE_BUDGET", 2)
     lengths = [11, 11, 11, 13, 13, 11, 17, 17, 17, 13, 13, 19, 19, 11]
     model = _model()
@@ -1004,10 +1230,39 @@ def test_pools_evict_the_least_recently_run_and_the_budget_stops_new_captures(mo
     assert replays[-2:] == [0, 0]
 
 
+def test_a_third_setting_of_one_shape_evicts_the_pool_run_longest_ago(monkeypatch):
+    """One shape throughout, a ``HALO_`` setting changed before the fourth and the seventh steps: each setting's calls
+    take keys of their own, so the third setting's capture evicts the pool run longest ago and frees it there, while
+    the shape rule retires and counts nothing; in the knob-off bits. Red if a setting reads as a change of shape, or
+    the eviction keeps its pool."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        monkeypatch.delenv("HALO_TEST_FIRST_PASS_KNOB", raising=False)
+        model = _model()
+        backend = FakeGraphBackend()
+        state = _state(model, backend)
+
+        def before(step):
+            if step in (3, 6):
+                monkeypatch.setenv("HALO_TEST_FIRST_PASS_KNOB", str(step))
+
+        return _train(model, 9, before_step=before), state, backend
+
+    want, _, _ = run("0")
+    got, state, backend = run("1")
+    _same_bits(got, want)
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS] * 2 + [0, CALLS], _forwards(state)
+    assert state.recaptures == 1 and backend.returned() == {("pool", 1)}, (state.counts(), backend.returned())
+    assert backend.dropped_pool_releases == {("pool", 1): 1} and not state.retired
+    assert [pool.handle for pool in state.pools] == [("pool", 2), ("pool", 3)]
+
+
 def test_an_evicted_pool_is_freed_in_the_forward_that_evicts_it(monkeypatch):
     """A third structure's capturing forward evicts a pool and frees it there, before its own capture, so three pools'
     segments are never held at once; the two live pools stay. Red if the release waits for the next forward's start,
     or a graph of the evicted pool outlives its eviction (the pool then stays in use through the release)."""
+    _no_shape_rule(monkeypatch)
     lengths = [11, 11, 13, 13, 17, 17]
     model = _model()
     backend = FakeGraphBackend()
@@ -1031,6 +1286,7 @@ def test_a_pool_a_graph_of_which_is_held_elsewhere_through_its_release_goes_at_a
     """Something outside the state still holds a graph of the evicted pool (the graph alone, none of its tensors)
     through the eviction's release, so that release cannot free the pool: it stays retired and is returned whole at
     the next forward's start. Red if a release counts a pool as gone without reading that it went."""
+    _no_shape_rule(monkeypatch)
     lengths = [11, 11, 13, 13, 17, 17, 17]
     model = _model()
     backend = FakeGraphBackend()
@@ -1164,9 +1420,10 @@ def test_a_release_while_a_dropped_pools_outputs_live_frees_nothing_of_it(monkey
 
 def test_a_dropped_pool_whose_output_a_caller_keeps_waits_for_the_caller(monkeypatch):
     """A caller keeps a first-pass output of the forward whose graphs went off past that step (as a forward that returns
-    hidden states would): every later forward's start finds the pool live and leaves it, and the first after the caller
-    lets go releases it once. Red if a forward's start releases a pool by the step alone, not by whether a tensor in
-    it lives."""
+    hidden states would): the forward starts that try find the pool live and leave it, backing off once no tier may
+    capture (the third step's start tries, the next two do not), and the first try after the caller lets go (the sixth
+    step's start) releases it once. Red if a forward's start releases a pool by the step alone, not by whether a
+    tensor in it lives."""
     backend = FakeGraphBackend(invalidated_captures={5})
     model = _model()
     state = _state(model, backend)
@@ -1183,7 +1440,8 @@ def test_a_dropped_pool_whose_output_a_caller_keeps_waits_for_the_caller(monkeyp
     returned = []
     _train(model, 6, before_step=lambda step: kept.clear() if step == 4 else returned.append(backend.returned()))
     assert state.disabled and kept == []
-    assert returned[2:4] == [set(), set()] and returned[4:] == [{("pool", 1)}], returned
+    # Recorded before steps 0 to 3 and 5: the pool goes at the sixth step's start, after the last reading.
+    assert returned[2:] == [set(), set(), set()] and backend.returned() == {("pool", 1)}, returned
     _released_once(state, backend)
 
 
@@ -1372,9 +1630,10 @@ def _open_toy_forward(state, layers, positions) -> None:
     state.begin_forward(layers[0], (torch.zeros(1, 8, dtype=torch.bfloat16),), {"position_ids": positions})
 
 
-def test_an_input_read_in_place_that_moved_runs_eager():
+def test_an_input_read_in_place_that_moved_runs_eager(monkeypatch):
     """The full mask's builder reads the previous graph's output in place: given another tensor there, it runs eager
     in its own bits."""
+    _no_shape_rule(monkeypatch)
     state, layers, _ = _toy_state()
     for step in range(1, 4):
         _toy_forward_pass(state, layers, torch.arange(8)[None] + step, torch.zeros(1, 8))
@@ -1394,9 +1653,10 @@ def test_an_input_read_in_place_that_moved_runs_eager():
     assert all(key not in pool.keys for pool in state.pools)
 
 
-def test_a_reader_whose_mask_builder_did_not_replay_runs_eager():
+def test_a_reader_whose_mask_builder_did_not_replay_runs_eager(monkeypatch):
     """The sliding mask's reader, its input in place, in a forward whose builder ran no graph: the mask in the pool is
     the last forward's, so the reader runs eager and builds its own from this forward's positions."""
+    _no_shape_rule(monkeypatch)
     state, layers, _ = _toy_state()
     for step in range(1, 4):
         _toy_forward_pass(state, layers, torch.arange(8)[None] + step, torch.zeros(1, 8))

@@ -45,16 +45,22 @@ def _storage(value) -> torch.UntypedStorage | None:
 class _PoolAllocations(TorchFunctionMode):
     """Notes, weakly, each storage a torch function under it returns that none of its inputs had: what a capture
     allocates in its pool. A function runs whole, so a higher-order operator's outputs are noted and its temporaries
-    are not; nothing is noted while dynamo traces (flex attention compiles its CPU path), which runs on stand-ins."""
+    are not; nothing is noted while dynamo traces (flex attention compiles its CPU path), which runs on stand-ins.
+    ``read`` holds every storage a function under it took, so a body's output that is one of them (a view of a buffer
+    made outside the capture, such as the recompute's statics) is not taken for one the capture allocated. The cost: a
+    storage a compiled region returns inside the body (unseen here) and a later function of the body takes is taken for
+    such a buffer too, and goes unnoted; no body under test returns one."""
 
     def __init__(self, storages: dict):
         super().__init__()
         self.storages = storages
+        self.read: set = set()
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
         if not torch.compiler.is_compiling():
             inputs = {id(storage) for leaf in tree_leaves((args, kwargs)) if (storage := _storage(leaf)) is not None}
+            self.read |= inputs
             for leaf in tree_leaves(out):
                 self.note(leaf, inputs)
         return out
@@ -165,7 +171,7 @@ class FakeGraphBackend:
                 outputs = body()
             # What the capture hands out, a compiled region's outputs among them.
             for leaf in _leaves(outputs):
-                allocations.note(leaf)
+                allocations.note(leaf, allocations.read)
             # Raised here, as a capture's own allocation fails: this frame keeps the body's outputs in the traceback's
             # locals, as the real backend's does.
             if index in self.oom_captures:
