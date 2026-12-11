@@ -944,6 +944,28 @@ def test_a_capture_out_of_memory_turns_graphs_off_after_freeing_what_it_allocate
     assert backend.live_at_release and backend.live_at_release[0] == 0
 
 
+def test_a_capture_the_allocator_will_not_begin_turns_the_first_pass_graphs_off(monkeypatch, reference):
+    """The allocator refuses to begin the first pass's first capture: the backend reports no graph and the refusal, the
+    graphs go off for the process with that reason, and every forward runs eager in the knob-off bits. Red if a
+    refused begin reads as a capture that did not end."""
+    want = reference(4)
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    capture, refused = backend.capture, []
+
+    def refusing(body, pool):
+        if not refused:
+            refused.append(pool)
+            return None, None, None, RuntimeError("it->second->use_count > 0 INTERNAL ASSERT FAILED")
+        return capture(body, pool)
+
+    monkeypatch.setattr(backend, "capture", refusing)
+    _same_bits(_train(model, 4), want)
+    assert refused and "did not begin" in state.disabled, state.disabled
+    assert all(not f["replays"] for f in _forwards(state)), _forwards(state)
+
+
 def test_a_capture_that_does_not_end_cleanly_turns_graphs_off(reference):
     """``capture_end`` raising (CUDA invalidated the capture, a host read inside it) stops every later capture and
     replay in the process: the same read sits in the other calls of its layer class, and the stream's state after it
@@ -982,24 +1004,187 @@ def test_pools_evict_the_least_recently_run_and_the_budget_stops_new_captures(mo
     assert replays[-2:] == [0, 0]
 
 
-def test_an_evicted_pool_is_released_in_the_forward_that_evicts_it(monkeypatch):
-    """A third structure's capturing forward evicts a pool and releases it there, before its own capture, so three
-    pools' segments are never held at once. Red if the release waits for the next forward's start."""
+def test_an_evicted_pool_is_freed_in_the_forward_that_evicts_it(monkeypatch):
+    """A third structure's capturing forward evicts a pool and frees it there, before its own capture, so three pools'
+    segments are never held at once; the two live pools stay. Red if the release waits for the next forward's start,
+    or a graph of the evicted pool outlives its eviction (the pool then stays in use through the release)."""
     lengths = [11, 11, 13, 13, 17, 17]
     model = _model()
     backend = FakeGraphBackend()
     state = _state(model, backend)
-    released = []
+    returned = []
     evict = state._evict
 
     def watched(pool):
-        before = backend.releases
         evict(pool)
-        released.append(backend.releases - before)
+        returned.append(backend.returned())
 
     monkeypatch.setattr(state, "_evict", watched)
     _train(model, len(lengths), batch=lambda step: _batch(step, length=lengths[step]))
-    assert released and all(count == 1 for count in released), released
+    assert returned == [{("pool", 1)}], returned
+    assert backend.releases == 1 and backend.dropped_pool_releases == {("pool", 1): 1}
+    assert state.released == 1 and not state.retired
+    assert [pool.handle for pool in state.pools] == [("pool", 2), ("pool", 3)]
+
+
+def test_a_pool_a_graph_of_which_is_held_elsewhere_through_its_release_goes_at_a_later_release(monkeypatch):
+    """Something outside the state still holds a graph of the evicted pool (the graph alone, none of its tensors)
+    through the eviction's release, so that release cannot free the pool: it stays retired and is returned whole at
+    the next forward's start. Red if a release counts a pool as gone without reading that it went."""
+    lengths = [11, 11, 13, 13, 17, 17, 17]
+    model = _model()
+    backend = FakeGraphBackend()
+    state = _state(model, backend)
+    evict, after = state._evict, []
+
+    def holding(pool):
+        held = [state.planner.graphs[key].graph for key in pool.keys if key in state.planner.graphs]
+        evict(pool)
+        after.append((backend.returned(), len(state.retired)))
+        held.clear()
+
+    monkeypatch.setattr(state, "_evict", holding)
+    _train(model, len(lengths), batch=lambda step: _batch(step, length=lengths[step]))
+    assert after == [(set(), 1)], after
+    assert backend.returned() == {("pool", 1)} and backend.dropped_pool_releases == {("pool", 1): 1}
+    assert state.released == 1 and not state.retired
+
+
+def test_pools_evicted_while_their_forward_awaits_its_backward_wait_for_it(monkeypatch):
+    """Four structures a step, four forwards before one backward: a capturing forward evicts a pool whose outputs the
+    step's backward still reads. Each evicted pool waits with its graphs (a release of the cache from outside before
+    the backward leaves it alone) and is returned whole by one release once they are dead, in the knob-off bits. Red
+    if an eviction releases a pool around live outputs, or lets its graphs go before they are dead."""
+    lengths = (11, 13, 17, 19)
+
+    def step_of(model, backend, step: int) -> dict:
+        losses = [
+            model(**_batch(4 * step + i, length=n)).logits.float().square().mean() for i, n in enumerate(lengths)
+        ]
+        backend.release()
+        sum(losses).backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        model.zero_grad()
+        return grads
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        backend = FakeGraphBackend()
+        state = _state(model, backend)
+        return [step_of(model, backend, step) for step in range(4)], state, backend
+
+    want, _, _ = run("0")
+    grads, state, backend = run("1")
+    assert all(
+        all(torch.equal(g[n], w[n]) for n in w) and g.keys() == w.keys() for g, w in zip(grads, want, strict=True)
+    )
+    assert state.recaptures >= 2 and backend.returned(), (state.counts(), backend.dropped_pool_releases)
+    state.drop()
+    _released_once(state, backend)
+
+
+def _released_once(state, backend) -> None:
+    """Every pool a graph was captured into, returned whole by exactly one release by the end (the stand-in raises at a
+    release that finds a pool's graphs gone while a storage a capture allocated in it lives), none left waiting."""
+    state.release_retired()
+    pools = set(backend.uses)
+    assert pools and not state.retired and backend.returned() == pools, (pools, backend.allocated, state.retired)
+    assert backend.dropped_pool_releases == dict.fromkeys(pools, 1), backend.dropped_pool_releases
+    assert state.released == len(pools)
+
+
+# Ways the graphs go off in the middle of the capturing forward (the second), after its earlier calls replayed and
+# handed their outputs on to later layers, whose checkpoints keep them until the backward.
+_MID_FORWARD_DROPS = {
+    "a capture out of memory": ({"oom_captures": {5}}, "out of memory"),
+    "a capture CUDA does not end": ({"invalidated_captures": {5}}, "did not end cleanly"),
+    "a captured call that draws": ({}, "draws random numbers"),
+}
+
+
+@pytest.mark.parametrize("drop", list(_MID_FORWARD_DROPS))
+def test_a_pool_dropped_mid_forward_is_released_once_after_its_backward(monkeypatch, drop):
+    """The graphs go off in the middle of the capturing forward, its earlier replays' outputs alive: the step's other
+    calls and its backward run eager with the pool unreleased, and one release frees it at the next forward's start.
+    In the drawing case the last layer starts drawing at its capture, so the drop comes at the forward's last call;
+    a capture's draws on the stand-in are not an eager call's, so only that case's bits go unchecked. Red if a release
+    reaches the pool while those outputs live, the cache is released more than once, or the pool is never freed."""
+    options, reason = _MID_FORWARD_DROPS[drop]
+    draws = drop == "a captured call that draws"
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        _NOISE["on"] = False
+        model = _model()
+        if draws:
+            layer = model.base_model.model.model.layers[-1]
+            layer.mlp = _Noisy(layer.mlp)
+        backend = FakeGraphBackend(**options)
+        state = _state(model, backend)
+        unreleased = []
+
+        def before(step):
+            _NOISE["on"] = draws and step >= 1
+            if step == 2:
+                # The drop's forward and its backward are done; a later forward's start releases the pool.
+                unreleased.append((backend.releases, backend.returned()))
+
+        return _train(model, 5, before_step=before), state, backend, unreleased
+
+    want, _, _, _ = run("0")
+    got, state, backend, unreleased = run("1")
+    _NOISE["on"] = True
+    if not draws:
+        _same_bits(got, want)
+    assert state.disabled and reason in state.disabled, state.disabled
+    assert unreleased == [(0, set())], unreleased
+    assert backend.releases == 1 and backend.returned() == {("pool", 1)}, (backend.releases, backend.allocated)
+    _released_once(state, backend)
+
+
+def test_a_release_while_a_dropped_pools_outputs_live_frees_nothing_of_it(monkeypatch):
+    """A release of the cache by anyone (the allocator retrying an allocation, a caller's ``empty_cache``) between the
+    drop and the backward: the dropped pool's graphs are still held, so it is not freed then, and goes once after the
+    backward. Red if a dropped pool's graphs go before its outputs are dead."""
+    backend = FakeGraphBackend(invalidated_captures={5})
+    model = _model()
+    state = _state(model, backend)
+    disable = state.disable
+
+    def disabled(reason):
+        disable(reason)
+        backend.release()
+
+    monkeypatch.setattr(state, "disable", disabled)
+    _train(model, 4)
+    assert state.disabled
+    _released_once(state, backend)
+
+
+def test_a_dropped_pool_whose_output_a_caller_keeps_waits_for_the_caller(monkeypatch):
+    """A caller keeps a first-pass output of the forward whose graphs went off past that step (as a forward that returns
+    hidden states would): every later forward's start finds the pool live and leaves it, and the first after the caller
+    lets go releases it once. Red if a forward's start releases a pool by the step alone, not by whether a tensor in
+    it lives."""
+    backend = FakeGraphBackend(invalidated_captures={5})
+    model = _model()
+    state = _state(model, backend)
+    kept = []
+    replay = state._replay
+
+    def keeping(graph, key, inputs):
+        out = replay(graph, key, inputs)
+        if state.forward_index == 2 and not kept:
+            kept.append(out)
+        return out
+
+    monkeypatch.setattr(state, "_replay", keeping)
+    returned = []
+    _train(model, 6, before_step=lambda step: kept.clear() if step == 4 else returned.append(backend.returned()))
+    assert state.disabled and kept == []
+    assert returned[2:4] == [set(), set()] and returned[4:] == [{("pool", 1)}], returned
+    _released_once(state, backend)
 
 
 def test_nothing_reads_free_memory_before_a_capture(monkeypatch, reference):

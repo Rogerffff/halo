@@ -36,6 +36,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     find_process_refusal,
     is_out_of_memory,
     memory_savers_off,
+    private_pools,
     span_elements,
     tensor_attributes,
 )
@@ -62,6 +63,8 @@ _RESURVEYED = "the first pass's survey of the layers changed"
 _REBINDS = "its forward rebinds a module's tensor attribute"
 # A replay would write the static copy, never the call's own tensor, which the eager recompute writes.
 _WRITES_INPUTS = "its recompute writes one of its inputs in place"
+# The node hands gradients to the positional tensor arguments and the parameters alone.
+_UNTAKEN = "a tensor it takes outside its positional arguments carries a gradient"
 _MASKS_MISSING = "a block mask of the forward is missing or shaped otherwise"
 _FROZEN = "past the recapture budget, no new call structure captures"
 _UNCHECKED = (
@@ -109,14 +112,7 @@ class DeviceMemory:
         return torch.cuda.memory_reserved()
 
     def pools(self) -> dict[tuple, tuple[int, int]]:
-        """Every pool but the default one, by id: its reserved and allocated bytes, from one snapshot."""
-        pools: dict[tuple, tuple[int, int]] = {}
-        for segment in torch.cuda.memory_snapshot():
-            pool = tuple(segment["segment_pool_id"])
-            if pool != (0, 0):
-                reserved, allocated = pools.get(pool, (0, 0))
-                pools[pool] = (reserved + segment["total_size"], allocated + segment["allocated_size"])
-        return pools
+        return private_pools()
 
     def device(self) -> tuple[int, int]:
         return torch.cuda.mem_get_info()
@@ -188,6 +184,7 @@ class _Record:
         "roles",
         "layouts",
         "taking",
+        "untaken",
         "skeleton",
         "positions",
         "grad_out",
@@ -198,8 +195,10 @@ class _Record:
         self.layer, self.upstream = layer, upstream
         self.roles = list(inputs.roles)
         self.layouts: dict = {}
-        # The positional tensors that take a gradient, by role, in the order B returns their gradients.
+        # The positional tensors that take a gradient, by role, in the order B returns their gradients, and whether a
+        # tensor elsewhere (a keyword, a nested one) takes one, which the node would not hand back.
         self.taking: list[str] = []
+        self.untaken = False
         self.positions: torch.Tensor | None = None
         stand_ins = []
         for role, leaf in zip(inputs.roles, inputs.leaves, strict=True):
@@ -210,6 +209,8 @@ class _Record:
             self.layouts[role] = _static_layout(leaf)
             if _POSITIONAL.fullmatch(role) and leaf.requires_grad:
                 self.taking.append(role)
+            elif leaf.requires_grad:
+                self.untaken = True
             if role == _POSITION_IDS:
                 self.positions = leaf
         self.skeleton = inputs.rebuilt(stand_ins)
@@ -577,6 +578,8 @@ class RecomputeGraphs:
             self._refuse(key, _MULTIPLE_OUTPUTS)
         elif _versions(args, kwargs) != versions:
             self._refuse(key, _WRITES_INPUTS)
+        elif record is not None and record.untaken:
+            self._refuse(key, _UNTAKEN)
         elif record is not None:
             record.watch(output, args)
             self.records[key] = record
@@ -633,6 +636,7 @@ class RecomputeGraphs:
             key = self._key_of(plan)
             if key is not None:
                 del self.plans[key]
+                self._let_go([plan.fwd, plan.bwd])
                 if self._layout_drops is not self.current:
                     self._layout_drops = self.current
                     self._count_recapture()
@@ -649,6 +653,17 @@ class RecomputeGraphs:
 
     # --- capture ------------------------------------------------------------------------------------------------------
 
+    def _grow_statics(self, need: dict) -> bool:
+        """The statics grown to ``need``; where that runs out of memory, the graphs go off for the run instead (the
+        statics live in the default pool, at the forward's start). Whether they grew."""
+        try:
+            self.statics.grow(need)
+        except torch.OutOfMemoryError as error:
+            traceback.clear_frames(error.__traceback__)
+            self.disable("growing the statics ran out of memory; every later recompute runs upstream's path")
+            return False
+        return True
+
     def _capture_ready(self) -> int:
         ready = [(key, record) for key, record in self.records.items() if record.is_ready()]
         if not ready or self.disabled is not None or self.frozen:
@@ -659,7 +674,8 @@ class RecomputeGraphs:
             # A longer buffer moves the address every captured graph reads: they all go, and capture again.
             self._drop_plans("a call structure needed longer statics")
             need = self._statics_missing(plans)
-        self.statics.grow(need)
+        if not self._grow_statics(need):
+            return 0
         captured = 0
         for key, plan in plans:
             if self.disabled is not None or self.frozen:
@@ -718,9 +734,12 @@ class RecomputeGraphs:
                     plan.bwd = graph
                 continue
             plan._live = None
+            self._let_go([held for held in (plan.fwd, graph) if held is not None])
             failure = {"reason": f"capture of {name} failed: {type(failed).__name__}: {str(failed)[:200]}"}
             if is_out_of_memory(error) or is_out_of_memory(end_error):
                 failure["disable"] = "a capture ran out of memory; every later recompute runs upstream's path"
+            elif graph is None:
+                failure["disable"] = "a capture did not begin; every later recompute runs upstream's path"
             elif end_error is not None:
                 failure["disable"] = "a capture did not end cleanly; every later recompute runs upstream's path"
             # The failed capture's tensors live in its traceback's frames until those are cleared.
@@ -781,14 +800,29 @@ class RecomputeGraphs:
         plan = self.plans.pop(key, None)
         if plan is not None:
             self._count_recapture()
+            self._let_go([plan.fwd, plan.bwd])
+
+    def _let_go(self, graphs: list) -> None:
+        """``graphs`` leave the plans' pool. Where no plan keeps the pool in use any more, it goes with them to the first
+        pass's retired pools, and the next capture opens a new one: the allocator refuses a capture into a pool whose
+        graphs are all gone."""
+        if self.pool is not None and not self.plans:
+            self.first_pass.retire(self.pool, graphs)
+            self.pool = None
+
+    def _retire_pool(self) -> None:
+        """Every plan goes, its graphs with the pool to the first pass's retired pools. The first pass's forward start,
+        which follows this state's in every forward, or its ``disable`` releases the pool once no tensor sits in it:
+        between two replays none does, unless something kept a tensor past a capture."""
+        graphs = [graph for plan in self.plans.values() for graph in (plan.fwd, plan.bwd)]
+        self.plans.clear()
+        self._let_go(graphs)
+        self.statics.clear()
 
     def _drop_plans(self, reason: str) -> None:
-        self.plans.clear()
-        self.pool = None
-        self.statics.clear()
+        self._retire_pool()
         self.free_tail = self._latest_tail
         self._count_recapture()
-        self.backend.release()
         if is_global_main_process():
             warn_once(
                 logger, _warned, reason, "Inkling-2-Mini's recompute graphs are dropped and recaptured: %s.", reason
@@ -809,13 +843,14 @@ class RecomputeGraphs:
                 )
 
     def disable(self, reason: str) -> None:
-        """Every plan, the pool and the statics released, and no later recompute replays."""
+        """Every plan, the pool and the statics released (the pool once no tensor sits in it), and no later recompute
+        replays."""
         self.disabled = reason
-        self.plans.clear()
         self.records.clear()
-        self.pool = None
-        self.statics.clear()
-        self.backend.release()
+        self._retire_pool()
+        # Here, not only at the next forward: a check that fails after the first pass stopped leaves no other release
+        # before the head.
+        self.first_pass.release_retired()
         self._warn(f"stops replaying graphs: {reason}")
 
     # --- counts -------------------------------------------------------------------------------------------------------

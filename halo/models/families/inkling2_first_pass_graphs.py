@@ -186,6 +186,17 @@ def is_out_of_memory(error: BaseException | None) -> bool:
     return isinstance(error, torch.OutOfMemoryError) or (error is not None and "out of memory" in str(error))
 
 
+def private_pools() -> dict[tuple, tuple[int, int]]:
+    """Every pool but the default one, by id: its reserved and allocated bytes, from one snapshot."""
+    pools: dict[tuple, tuple[int, int]] = {}
+    for segment in torch.cuda.memory_snapshot():
+        pool = tuple(segment["segment_pool_id"])
+        if pool != (0, 0):
+            reserved, allocated = pools.get(pool, (0, 0))
+            pools[pool] = (reserved + segment["total_size"], allocated + segment["allocated_size"])
+    return pools
+
+
 def _numeric_settings() -> tuple:
     """The process settings a kernel's choice of algorithm reads, outside the ``HALO_`` knobs."""
     return (
@@ -544,22 +555,29 @@ class CudaGraphBackend:
 
     def capture(self, body: Callable[[], object], pool):
         """``(graph, outputs, error, end_error)``: ``body`` run under capture on the side stream; the capture ends
-        whatever ``body`` raised, and one that does not end is undone (:meth:`_abandon`)."""
+        whatever ``body`` raised, and one that does not end is undone (:meth:`_abandon`). A capture that does not begin
+        (the allocator refusing the pool) is undone as far as it got (:meth:`_undo_begin`) and returns no graph and its
+        error as ``end_error``."""
         graph = torch.cuda.CUDAGraph()
         outputs = error = end_error = None
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            graph.capture_begin(pool=pool, capture_error_mode="thread_local")
             try:
-                outputs = body()
-            except Exception as exc:  # noqa: BLE001 - the caller records it and runs the call eager
-                error = exc
-            finally:
+                graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+            except Exception as exc:  # noqa: BLE001 - the caller stops capturing
+                graph, end_error = None, exc
+                self._undo_begin(pool)
+            else:
                 try:
-                    graph.capture_end()
-                except Exception as exc:  # noqa: BLE001 - recorded the same way
-                    end_error = exc
-                    self._abandon(graph, pool)
+                    outputs = body()
+                except Exception as exc:  # noqa: BLE001 - the caller records it and runs the call eager
+                    error = exc
+                finally:
+                    try:
+                        graph.capture_end()
+                    except Exception as exc:  # noqa: BLE001 - recorded the same way
+                        end_error = exc
+                        self._abandon(graph, pool)
         torch.cuda.current_stream().wait_stream(self.stream)
         return graph, outputs, error, end_error
 
@@ -567,8 +585,10 @@ class CudaGraphBackend:
         graph.replay()
 
     def release(self) -> None:
-        gc.collect()
         torch.cuda.empty_cache()
+
+    def pools(self) -> dict[tuple, tuple[int, int]]:
+        return private_pools()
 
     def random_position(self) -> int:
         """The current device's default CUDA generator's offset, which every CUDA draw moves."""
@@ -577,9 +597,8 @@ class CudaGraphBackend:
     def _abandon(self, graph, pool) -> None:
         """After ``capture_end`` raised (CUDA refuses to end a capture it invalidated): undoes what it stopped short of,
         each read from its own state. The allocator's routing to ``pool`` ends unless it ended. The capture's use of the
-        pool is released when ``graph.pool()`` refuses, the flag on which the graph's reset alone releases it. A probe
-        draw that finds the default generator still in capture mode takes it out with a capture never instantiated;
-        raises when a second probe still finds it there."""
+        pool is released when ``graph.pool()`` refuses, the flag on which the graph's reset alone releases it. The
+        default generator is taken out of capture mode (:meth:`_restore_generator`)."""
         device = torch.cuda.current_device()
         with contextlib.suppress(RuntimeError):  # raised when nothing routes to the pool any more
             torch._C._cuda_endAllocateToPool(device, pool)
@@ -587,6 +606,31 @@ class CudaGraphBackend:
             graph.pool()
         except RuntimeError:
             torch._C._cuda_releasePool(device, pool)
+        self._restore_generator(device)
+
+    def _undo_begin(self, pool) -> None:
+        """After ``capture_begin`` raised, which rolls nothing back. Where it got as far as the allocator's routing to
+        ``pool`` (it adds the pool's use just before), the routing ends and the use is released; where the allocator
+        refused the pool, before adding its use, nothing routes and nothing is released. The default generator, which
+        it registers first, is taken out of capture mode. The host (pinned-memory) allocator's routing, begun just
+        before the stream capture, stays where the begin failed after it: Python reaches nothing that ends it, and
+        that allocator holds back only the frees of a stream that is capturing, which this one is not. Our captures
+        never nest, so no other capture routes to ``pool`` for the end to remove."""
+        device = torch.cuda.current_device()
+        try:
+            torch._C._cuda_endAllocateToPool(device, pool)
+            routed = True
+        except RuntimeError:  # nothing routes to the pool: the allocator refused it
+            routed = False
+        if routed:
+            torch._C._cuda_releasePool(device, pool)
+        self._restore_generator(device)
+
+    def _restore_generator(self, device: int) -> None:
+        """A probe draw that finds the default generator still in capture mode takes it out with a capture never
+        instantiated; raises when a second probe still finds it there. That capture runs on the side stream the
+        failed one ran on, so a failure that lies with the stream raises again here, out of :meth:`capture`: the run
+        stops instead of going on with the generator in capture mode."""
         if not _is_generator_capturing(device):
             return
         mark = torch.zeros(1, device=torch.device("cuda", device))
@@ -736,7 +780,10 @@ class FirstPassGraphs:
         self._structure_readers: list[weakref.WeakMethod] = []
         self.current: dict | None = None
         self.finished: deque = deque(maxlen=KEPT_FORWARD_COUNTS)
-        self.pending_release = False
+        # Pools of either tier no graph replays again, each with its graphs (:meth:`retire`), and the pools released so
+        # far: the allocator frees a private pool's segments only once no graph holds the pool.
+        self.retired: list[tuple[tuple, list]] = []
+        self.released = 0
 
     def __deepcopy__(self, memo):
         return None
@@ -747,13 +794,12 @@ class FirstPassGraphs:
     # --- forward boundary ---------------------------------------------------------------------------------------------
 
     def begin_forward(self, layer: nn.Module, args: tuple, kwargs: dict) -> FirstPassGraphs | None:
-        """At the first layer's first pass: close the last forward's counts, check this forward, open it for every
-        later layer. This state where the forward runs graphs, else None."""
+        """At the first layer's first pass: close the last forward's counts, release the retired pools no live tensor
+        sits in any more, check this forward, open it for every later layer. This state where the forward runs graphs,
+        else None."""
         if self.current is not None:
             self.finished.append(self.current)
-        if self.pending_release:
-            self.backend.release()
-            self.pending_release = False
+        self.release_retired()
         self.forward_index += 1
         self.replayed.clear()
         positions = kwargs.get(_POSITION_IDS)
@@ -908,8 +954,8 @@ class FirstPassGraphs:
         if graph is None:
             self.planner.refuse(key, failure["reason"])
             if failure.get("disable"):
-                # Here, once the capture's frames are cleared, so the release returns what it allocated before this
-                # forward's eager calls and its head need it.
+                # Here, once the capture's frames are cleared: a pool none of whose tensors lives goes back before this
+                # forward's eager calls and its head; this forward's own waits for its backward.
                 self.disable(failure["disable"])
             return self._eager(layer, upstream, inputs, None, failure["reason"])
         self.planner.graphs[key] = graph
@@ -1007,25 +1053,28 @@ class FirstPassGraphs:
         self.pools.append(pool)
         return pool
 
+    def _drop_static_outputs(self, graph: _Graph | None) -> None:
+        if graph is not None:
+            for tensor in _tensor_leaves(graph.outputs):
+                self.static_outputs.pop(tensor.data_ptr(), None)
+
     def _evict(self, pool: _Pool) -> None:
+        # No local keeps a graph past the loop: one would hold the pool through the release below.
         for key in pool.keys:
-            graph = self.planner.graphs.pop(key, None)
-            if graph is not None:
-                for tensor in _tensor_leaves(graph.outputs):
-                    self.static_outputs.pop(tensor.data_ptr(), None)
+            self._drop_static_outputs(self.planner.graphs.pop(key, None))
+        self.retire(pool.handle, pool.held)
         pool.clear()
         self.pools.remove(pool)
         self._count_recapture()
         # Now, not only at the next forward: this forward goes on to capture into a new pool, and the evicted one's
-        # segments would sit beside both live pools until then. A block a backward still holds goes at the next.
-        self.backend.release()
-        self.pending_release = True
+        # segments would sit beside both live pools until then. An idle pool's forward has had its backward, so none of
+        # its tensors lives; one that still does waits.
+        self.release_retired()
 
     def _forget(self, key: tuple) -> None:
         graph = self.planner.graphs.pop(key)
         graph.pool.keys.remove(key)
-        for tensor in _tensor_leaves(graph.outputs):
-            self.static_outputs.pop(tensor.data_ptr(), None)
+        self._drop_static_outputs(graph)
         self._count_recapture()
 
     def _count_recapture(self) -> None:
@@ -1111,6 +1160,8 @@ class FirstPassGraphs:
             }
             if is_out_of_memory(error) or is_out_of_memory(end_error):
                 failure["disable"] = "a capture ran out of memory; every later call runs upstream's path"
+            elif graph is None:
+                failure["disable"] = "a capture did not begin; every later call runs upstream's path"
             elif end_error is not None:
                 failure["disable"] = "a capture did not end cleanly; every later call runs upstream's path"
             # The failed capture's tensors live in its traceback's frames until those are cleared.
@@ -1136,45 +1187,76 @@ class FirstPassGraphs:
 
     # --- dropping graphs ----------------------------------------------------------------------------------------------
 
-    def _drop_graphs(self, reason: str) -> None:
+    def _retire_pools(self) -> None:
         for pool in self.pools:
+            self.retire(pool.handle, pool.held)
             pool.clear()
         self.pools.clear()
         self.planner.graphs.clear()
-        self.planner.seen.clear()
         self.static_outputs.clear()
+
+    def _drop_graphs(self, reason: str) -> None:
+        # At a forward's start, before its own calls: the pools go at a later forward's start, once nothing they
+        # handed out lives.
+        self._retire_pools()
+        self.planner.seen.clear()
         self._count_recapture()
-        self.pending_release = True
         if is_global_main_process():
             warn_once(
                 logger, _warned, reason, "Inkling-2-Mini's first-pass graphs are dropped and recaptured: %s.", reason
             )
 
     def disable(self, reason: str) -> None:
-        """Every graph and pool released, and no later forward captures or replays: ``reason`` is what each forward
-        reports. The recompute's graphs call it too when the memory check after a capture fails."""
+        """Every graph and pool retired, each released once nothing it handed out lives, and no later forward captures
+        or replays: ``reason`` is what each forward reports. The recompute's graphs call it too when the memory check
+        after a capture fails."""
         self.disabled = reason
         self.planner.broken = True
-        for pool in self.pools:
-            pool.clear()
-        self.pools.clear()
-        self.planner.graphs.clear()
-        self.static_outputs.clear()
-        self.backend.release()
-        # Graphs' outputs this forward handed out live until its backward: released again at the next forward.
-        self.pending_release = True
+        # A pool whose graphs' outputs this forward handed on (layer outputs its checkpoints keep until the backward)
+        # waits for a later forward's start; one none of whose tensors lives goes now.
+        self._retire_pools()
+        self.release_retired()
         if is_global_main_process():
             warn_once(logger, _warned, reason, "Inkling-2-Mini's first pass stops replaying graphs: %s.", reason)
 
     def drop(self) -> None:
-        """Every graph and pool released; the next forwards capture again."""
-        for pool in self.pools:
-            pool.clear()
-        self.pools.clear()
-        self.planner.graphs.clear()
+        """Every graph and pool retired, each released once nothing it handed out lives; the next forwards capture
+        again."""
+        self._retire_pools()
         self.planner.seen.clear()
-        self.static_outputs.clear()
+        self.release_retired()
+
+    def retire(self, pool: tuple, graphs: list) -> None:
+        """``pool``, whose ``graphs`` (of either tier) no state replays again: held with them until
+        :meth:`release_retired` finds no live tensor in it. A release of the allocator's cache frees a private pool no
+        graph holds: one released while a tensor captured into it lives is freed again once that tensor dies, which,
+        as we read PyTorch 2.11's allocator, breaks its count of the pool's mappings under ``expandable_segments``."""
+        self.retired.append((tuple(pool), list(graphs)))
+
+    def release_retired(self) -> int:
+        """Every retired pool no live tensor sits in, released: its graphs dropped, then one release of the allocator's
+        cache. A pool a tensor still sits in keeps its graphs and waits; one the release left reserved (a graph of it
+        held elsewhere, its pool in use) is released at a later call. A live tensor is an allocated block: a block
+        whose free waits on another stream's event is freed by the release itself, before it frees the pool. Reading
+        the pools costs a garbage collection and the allocator's snapshot, so only while one is retired. Returns how
+        many the release freed."""
+        if not self.retired:
+            return 0
+        # A tensor only a reference cycle holds (a failed capture's frames) reads as gone.
+        gc.collect()
+        held = self.backend.pools()
+        ready = [graphs for pool, graphs in self.retired if not held.get(pool, (0, 0))[1]]
+        if not ready:
+            return 0
+        for graphs in ready:
+            graphs.clear()
         self.backend.release()
+        held = self.backend.pools()
+        waiting = [(pool, graphs) for pool, graphs in self.retired if held.get(pool, (0, 0))[0]]
+        gone = len(self.retired) - len(waiting)
+        self.retired = waiting
+        self.released += gone
+        return gone
 
     def is_first_layer_checkpointed(self) -> bool:
         """Whether the first decoder layer checkpoints, so each forward opens at it (``every_n_layers`` may skip it)."""
@@ -1192,6 +1274,8 @@ class FirstPassGraphs:
             "surveys": self.surveys,
             "frozen": self.planner.frozen,
             "disabled": self.disabled,
+            "retired": len(self.retired),
+            "released": self.released,
         }
 
 

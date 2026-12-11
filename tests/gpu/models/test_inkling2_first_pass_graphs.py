@@ -488,6 +488,25 @@ def check_an_invalidated_capture_falls_back() -> None:
     assert not left, [(s["segment_pool_id"], s["total_size"]) for s in left]
 
 
+def check_a_capture_the_allocator_will_not_begin_is_undone() -> None:
+    """A capture into a pool whose every graph is gone, which the allocator refuses at ``capture_begin``: the backend
+    returns no graph and the refusal, nothing routes to the pool, a CUDA draw outside any capture works (the generator
+    left capture mode), and once released the pool keeps no segment."""
+    backend = fpg.CudaGraphBackend()
+    pool = backend.new_pool()
+    first, kept, error, end_error = backend.capture(lambda: torch.ones(4, device="cuda") * 2, pool)
+    assert first is not None and error is None and end_error is None, (error, end_error)
+    # The graph and its output gone, the pool is held by none and holds nothing live.
+    del first, kept
+    gc.collect()
+    graph, outputs, error, end_error = backend.capture(lambda: torch.ones(4, device="cuda") * 3, pool)
+    assert graph is None and outputs is None and error is None, (graph, error)
+    assert end_error is not None and "use_count" in str(end_error), end_error
+    torch.randn(1, device="cuda")
+    assert not _routes_to(pool)
+    assert not _private_segments([pool])
+
+
 def check_off_hopper_nothing_changes() -> None:
     """Off Hopper the warm-up sets no state, and the knob on gives the knob-off bits."""
     with _knob("1"):
@@ -576,6 +595,7 @@ def run(ctx) -> dict:
     record_check(checks, "moved_parameter", check_a_moved_parameter_drops_the_graphs)
     record_check(checks, "taps_guard", check_packed_rows_need_the_taps_guard)
     record_check(checks, "invalidated_capture", check_an_invalidated_capture_falls_back)
+    record_check(checks, "refused_begin", check_a_capture_the_allocator_will_not_begin_is_undone)
     record_check(checks, "alternating_shapes", check_alternating_shapes_stop_growing)
     return {"checks": checks}
 

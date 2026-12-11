@@ -232,14 +232,122 @@ def test_a_recompute_that_draws_random_numbers_is_never_captured(monkeypatch):
 
 
 def test_a_capture_out_of_memory_turns_the_recompute_graphs_off_in_the_knob_off_bits(reference):
-    """The first recompute capture runs out of memory: no later backward replays, the first pass's graphs go on, and
-    the bits stay the knob-off run's. Red if a failed capture is kept or leaves the run broken."""
+    """The first recompute capture runs out of memory: no later backward replays, the first pass's graphs go on, the
+    failed capture's pool is returned in that forward, before its head, and the bits stay the knob-off run's. Red if
+    a failed capture is kept, its pool waits a forward, or the run is left broken."""
     want = reference(4)
     model = _model()
-    first, state = _states(model, backend=FakeGraphBackend(oom_captures={0}))
+    backend = FakeGraphBackend(oom_captures={0})
+    first, state = _states(model, backend=backend)
+    at_head = []
+    model.get_output_embeddings().register_forward_pre_hook(lambda module, args: at_head.append(backend.returned()))
     _same_bits(_train(model, 4), want)
     assert state.disabled and "out of memory" in state.disabled
     assert all(f["replays"] == 0 for f in _forwards(state)) and not first.disabled
+    # The recompute's pool is the first made, at the second forward's start.
+    assert at_head[1] == {("pool", 1)} and backend.dropped_pool_releases == {("pool", 1): 1}, at_head
+
+
+def test_a_failed_memory_check_releases_the_recompute_pool_before_the_head_and_the_first_pass_pool_after_the_backward(
+    reference,
+):
+    """The check after the captures fails at the capturing forward's last call: the recompute's pool, in which nothing
+    lives between captures, is returned there, before the head; the first pass's, whose outputs and lent masks that
+    forward handed on, at a later forward's start, once they are dead; each by one release, in the knob-off bits. Red
+    if the first pass's pool is released around what it handed on, or the recompute's waits."""
+    want = reference(4)
+    model = _model()
+    backend = FakeGraphBackend()
+    first, state = _states(model, backend=backend, memory=FakeMemory(total=33 * GIB, pools=30 * GIB))
+    at_head = []
+    model.get_output_embeddings().register_forward_pre_hook(lambda module, args: at_head.append(backend.returned()))
+    _same_bits(_train(model, 4), want)
+    assert state.disabled and first.disabled
+    # The recompute captures first, at the forward's start: its pool is the first made.
+    recompute_pool, first_pass_pool = sorted(backend.uses, key=lambda pool: pool[1])
+    assert at_head[1] == {recompute_pool} and at_head[-1] == {recompute_pool, first_pass_pool}, at_head
+    assert not first.retired and first.released == 2
+    assert backend.dropped_pool_releases == {recompute_pool: 1, first_pass_pool: 1}, backend.dropped_pool_releases
+
+
+def test_a_failed_memory_check_after_the_first_pass_stopped_returns_the_recompute_pool_before_the_head(monkeypatch):
+    """The first pass's first capture runs out of memory, then the check at that forward's last call fails: the first
+    pass has stopped already, so the recompute's own stop releases its pool, before the head. Red if the recompute's
+    pool waits for the next forward's start."""
+    monkeypatch.setenv(KNOB, "1")
+    monkeypatch.setenv(FIRST_PASS_KNOB, "1")
+    model = _model()
+    backend = FakeGraphBackend()
+    first, state = _states(model, backend=backend, memory=FakeMemory(total=33 * GIB, pools=30 * GIB))
+    capture = backend.capture
+
+    def failing_first_pass(body, pool):
+        if not backend.oom_captures and any(own.handle == pool for own in first.pools):
+            backend.oom_captures = {backend.captures}
+        return capture(body, pool)
+
+    monkeypatch.setattr(backend, "capture", failing_first_pass)
+    at_head = []
+    model.get_output_embeddings().register_forward_pre_hook(lambda module, args: at_head.append(backend.returned()))
+    _train(model, 3)
+    assert "out of memory" in first.disabled and state.disabled and "GiB" in state.disabled, state.disabled
+    # The recompute's pool is the first made, at the second forward's start; the first pass's is the second.
+    assert at_head[1] == {("pool", 1), ("pool", 2)}, at_head
+    assert backend.dropped_pool_releases == {("pool", 1): 1, ("pool", 2): 1}, backend.dropped_pool_releases
+
+
+def test_the_recompute_pool_retires_with_its_last_plan_only(monkeypatch):
+    """Plans leave one by one: the shared pool stays while any plan holds it, and retires with the last, after which a
+    capture opens a new pool. Red if the pool retires while a plan still replays from it."""
+    monkeypatch.setenv(FIRST_PASS_KNOB, "0")
+    model = _model()
+    first, state = _states(model)
+    _train(model, 3)
+    pool, keys = state.pool, list(state.plans)
+    assert pool is not None and len(keys) > 1, state.counts()
+    for key in keys[:-1]:
+        state._refuse(key, "a test lets it go")
+        assert state.pool == pool and not first.retired, (state.pool, first.retired)
+    state._refuse(keys[-1], "a test lets it go")
+    assert state.pool is None and [entry[0] for entry in first.retired] == [tuple(pool)]
+
+
+def test_a_recompute_pool_a_tool_keeps_a_tensor_of_waits_for_it(monkeypatch):
+    """A capture leaves a tensor of the recompute's pool held past it (a debugger or a sampler keeping the main thread's
+    frames): the recompute's graphs go off, and its pool, held with its graphs while the tensor lives (a release of the
+    cache from outside meanwhile leaves it alone), is released once the tensor dies, at the next forward's start. Red
+    if the drop lets the pool's graphs go, or releases it, around the live tensor."""
+    backend = FakeGraphBackend()
+    memory = FakeMemory(held=1)
+    # The recompute's pool is the first made, at the second forward's start.
+    memory.pool_key = ("pool", 1)
+    stash = []
+    capture = backend.capture
+
+    def kept(body, pool):
+        graph, outputs, error, end_error = capture(body, pool)
+        if not stash:
+            stash.append(outputs.detach())
+        return graph, outputs, error, end_error
+
+    monkeypatch.setattr(backend, "capture", kept)
+    model = _model()
+    first, state = _states(model, backend=backend, memory=memory)
+    returned = []
+
+    def between(step, model):
+        returned.append(backend.returned())
+        if step == 2:
+            # A release of the cache from outside (transformers' ``torch_empty_cache_steps``) while the tensor lives.
+            backend.release()
+        if step == 3:
+            stash.clear()
+
+    _train(model, 5, between=between)
+    assert state.disabled and "allocated bytes" in state.disabled, state.disabled
+    assert ("pool", 1) not in returned[3] and ("pool", 1) in returned[4], returned
+    assert backend.dropped_pool_releases[("pool", 1)] == 1
+    assert not first.retired and first.released == 1
 
 
 def test_two_forwards_before_one_backward_defer_the_capture(monkeypatch):
@@ -335,6 +443,78 @@ def test_an_upstream_gradient_in_another_layout_runs_that_local_backward_eager_a
     # The fourth step's forward graphs replay; its local backwards run eager.
     assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, CALLS, 0, CALLS, CALLS], forwards
     assert not state.refused and state.recaptures == 1 and not state.frozen
+
+
+def test_a_capture_the_allocator_will_not_begin_turns_the_recompute_graphs_off(monkeypatch, reference):
+    """With the pool left to the plans that leave it (as before the plans' last graphs took their pool with them), the
+    next capture goes into a pool whose graphs are all gone and the allocator refuses to begin it: the recompute's
+    graphs go off for the run and its recomputes run eager, in the knob-off bits, the forward never raising. Red if a
+    refused begin escapes the capture."""
+    want = reference(7)
+    monkeypatch.setattr(rcg.RecomputeGraphs, "_let_go", lambda self, graphs: None)
+    model = _model()
+    backend = FakeGraphBackend()
+    _, state = _states(model, backend=backend)
+
+    def skew(step, model):
+        if step == 3:
+            for plan in state.plans.values():
+                shape, stride, *rest = plan.layouts["grad_out"]
+                plan.layouts["grad_out"] = (shape, tuple(reversed(stride)), *rest)
+
+    _same_bits(_train(model, 7, between=skew), want)
+    assert backend.refused_begins == 1 and "did not begin" in state.disabled, (backend.refused_begins, state.disabled)
+    assert all(f["replays"] == 0 for f in _every_forward(state)[5:]), _every_forward(state)
+
+
+@pytest.mark.parametrize(
+    ("where", "untaken"), [("positional", False), ("keyword", True), ("nested", True), ("none", False)]
+)
+def test_a_record_tells_a_gradient_outside_the_positional_tensors(where, untaken):
+    """A record takes the positional tensors that carry a gradient and marks one carried anywhere else, a keyword or a
+    tensor nested in a container, which the node would not hand back. Red if a keyword's or a nested tensor's
+    gradient goes unmarked, or a positional one is marked."""
+    hidden = torch.ones(2, 3, requires_grad=where == "positional")
+    extra = torch.ones(3, requires_grad=where in ("keyword", "nested"))
+    args = (hidden, [extra]) if where == "nested" else (hidden,)
+    kwargs = {"bias": extra} if where == "keyword" else {}
+    record = rcg._Record(nn.Linear(3, 3), lambda layer, *a, **k: None, fpg.CallInputs(args, kwargs))
+    assert record.untaken is untaken and record.taking == (["arg0"] if where == "positional" else []), record.taking
+
+
+def test_a_structure_whose_keyword_tensor_takes_a_gradient_is_refused(monkeypatch, reference):
+    """A call whose tensor outside its positional arguments takes a gradient (a keyword, a nested one), which the node
+    would not hand back: the structure is refused at its eager recompute, counted, and runs eager, in the knob-off
+    bits. Red if it captures and drops that gradient. The tiny Mini passes none, so a call's keyword tensor is made to
+    take one by its record."""
+    want = reference(4)
+    record = rcg._Record.__init__
+
+    def untaken(self, *args, **kwargs):
+        record(self, *args, **kwargs)
+        self.untaken = True
+
+    monkeypatch.setattr(rcg._Record, "__init__", untaken)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 4), want)
+    assert set(state.counts()["refused"]) == {rcg._UNTAKEN} and not state.plans, state.counts()
+    assert all(f["replays"] == 0 for f in _forwards(state)), _forwards(state)
+
+
+def test_statics_that_run_out_of_memory_growing_turn_the_recompute_graphs_off(monkeypatch, reference):
+    """The statics run out of memory as they grow at a forward's start: the recompute's graphs go off for the run
+    and every recompute runs eager, in the knob-off bits, the forward never raising. Red if the error escapes."""
+    want = reference(4)
+
+    def no_room(self, need):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 64.00 MiB")
+
+    monkeypatch.setattr(rcg._Statics, "grow", no_room)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 4), want)
+    assert "growing the statics ran out of memory" in state.disabled and not state.plans, state.disabled
 
 
 @pytest.mark.parametrize("new_peak", [True, False])
@@ -853,6 +1033,74 @@ def test_the_attention_reads_staged_masks_refilled_once_a_backward_in_the_knob_o
         (kind, arguments), *replays = seen
         assert kind == "capture" and set(arguments[2]) <= staged and len(replays) == 4
         assert all(kind == "replay" and again == arguments for kind, again in replays)
+
+
+def _on_the_kernel(monkeypatch, model) -> None:
+    """Mini's attention on the relative-attention kernel's CPU stand-in, whose masks the first pass's graphs build in
+    their pool and lend to the forward's position ids."""
+    apply_inkling2_patches()
+    flex.register_inkling2_relative_flex()
+    monkeypatch.setattr(flex, "_uses_relative_attention_kernel", lambda *args: True)
+    monkeypatch.setattr(flex_attention_module, "_validate_device", no_device_check)
+    monkeypatch.setattr(flex, "relative_attention", _relative_attention_on_cpu(lambda *args: None))
+    model.config._attn_implementation = flex.INKLING2_RELATIVE_FLEX
+
+
+def _each_dropped_pool_returned_once(first, state, backend) -> None:
+    """Every pool no tier holds any more, returned whole by exactly one release, and none left waiting. The stand-in
+    raises at a release that finds a pool's graphs gone while a storage a capture allocated in it lives."""
+    first.release_retired()
+    held = {tuple(pool.handle) for pool in first.pools} | ({tuple(state.pool)} if state.pool is not None else set())
+    dropped = set(backend.uses) - held
+    assert dropped and not first.retired and backend.returned() == dropped, (dropped, backend.allocated)
+    assert backend.dropped_pool_releases == dict.fromkeys(dropped, 1), backend.dropped_pool_releases
+
+
+def test_a_structure_change_releases_neither_tiers_pool_around_the_masks_it_lent(monkeypatch):
+    """On the kernel's masks, a LoRA weight stops taking a gradient before the third step: the first pass drops its
+    graphs at that forward's start, while the masks they lent to the last step's position ids live on in that step's
+    checkpoints, and the recompute drops its plans in the same forward and releases the cache there. That release
+    leaves the first pass's pool alone; each dropped pool is returned whole by one release once nothing it handed out
+    lives. Red if a release reaches the first pass's pool around those masks."""
+    monkeypatch.setenv(KNOB, "1")
+    monkeypatch.setenv(FIRST_PASS_KNOB, "1")
+    model = _model()
+    _on_the_kernel(monkeypatch, model)
+    backend = FakeGraphBackend()
+    first, state = _states(model, backend=backend)
+
+    def between(step, model):
+        if step == 2:
+            next(p for n, p in model.named_parameters() if "lora_A" in n).requires_grad_(False)
+
+    _train(model, 6, between=between)
+    assert first.recaptures and state.recaptures, (first.counts(), state.counts())
+    _each_dropped_pool_returned_once(first, state, backend)
+
+
+@pytest.mark.parametrize("failure", ["oom_captures", "invalidated_captures"])
+def test_a_first_pass_pool_dropped_mid_forward_waits_for_its_lent_masks(monkeypatch, failure):
+    """On the kernel's masks, the first pass's sixth capture fails in its capturing forward: the earlier calls' outputs
+    and the masks they lent live on in that step's checkpoints, so neither tier's release reaches that pool before
+    they die, and it is returned whole by one release after. Red if a release reaches it around them."""
+    monkeypatch.setenv(KNOB, "1")
+    monkeypatch.setenv(FIRST_PASS_KNOB, "1")
+    model = _model()
+    _on_the_kernel(monkeypatch, model)
+    backend = FakeGraphBackend()
+    first, state = _states(model, backend=backend)
+    capture = backend.capture
+
+    def counted(body, pool):
+        # The recompute captures first, at the forward's start: the failure is counted from the first pass's first.
+        if not getattr(backend, failure) and any(own.handle == pool for own in first.pools):
+            setattr(backend, failure, {backend.captures + 5})
+        return capture(body, pool)
+
+    monkeypatch.setattr(backend, "capture", counted)
+    _train(model, 5)
+    assert first.disabled and not state.disabled
+    _each_dropped_pool_returned_once(first, state, backend)
 
 
 @pytest.mark.parametrize(("lengths", "kept"), [([17, 11, 11, 11], 9), ([11, 17, 11, 17], 5)])
