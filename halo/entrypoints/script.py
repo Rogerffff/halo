@@ -16,6 +16,7 @@ from transformers import TrainingArguments
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
+from halo.callbacks.garbage_collection import GarbageCollectionFreezeCallback
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
@@ -221,8 +222,9 @@ def configure_balancing_and_build_callbacks(
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
-    ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
+    the callback roster, the garbage-collector freeze after it and the checkpointing plan last. ``packed_rows`` and
+    ``multimodal_rows`` describe the collator. ``teacher_is_student_checkpoint`` warns on a resolved bias update,
+    ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
         model,
@@ -241,6 +243,7 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
+    callbacks.append(GarbageCollectionFreezeCallback())
     if args.gradient_checkpointing_plan == "auto":
         callbacks.append(
             build_gradient_checkpointing_plan_callback(
@@ -262,7 +265,8 @@ def run_trainer(
     method_name: str,
     extra_start_log: Sequence[str] | None = None,
 ) -> None:
-    """Train between the start log and EP cleanup; an early-stopped run raises :class:`EarlyStopExit` on every rank.
+    """Train between the start log and EP cleanup; an early-stopped run raises :class:`EarlyStopExit` on every rank,
+    and a raise out of training gives the garbage collector's frozen objects back before it leaves.
     Under pipeline parallelism a row holding a media placeholder the composite's forward would replace is refused
     first, once every method has tokenized."""
     # Integrations add themselves at the HEAD and would consume `logs` before our callbacks' on_log.
@@ -295,7 +299,13 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
-    trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    try:
+        trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    finally:
+        # A raise skips on_train_end, where the freeze is given back; past a normal end this finds none.
+        for callback in trainer.callback_handler.callbacks:
+            if isinstance(callback, GarbageCollectionFreezeCallback):
+                callback.unfreeze()
 
     trainer.cleanup_ep()
 

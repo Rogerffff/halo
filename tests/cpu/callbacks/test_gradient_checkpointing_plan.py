@@ -864,15 +864,16 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
-        assert configure_balancing_and_build_callbacks(
+        callbacks = configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
-        ) == ["plan"]
+        )
+        assert callbacks[-1] == "plan" and "plan" not in callbacks[:-1]
         assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
         assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        assert "plan" not in configure_balancing_and_build_callbacks(args, "config", "model", context)
         assert build.call_count == 2
 
 
