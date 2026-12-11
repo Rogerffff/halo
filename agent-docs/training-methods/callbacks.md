@@ -15,7 +15,6 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 | `BalancingBiasCallback` | DeepSeek-V3 bias update, plus `moe/*` | a `bias_update` mode |
 | `TorchProfilerCallback` | Per-rank traces, memory timeline | `enable_torch_profiler: true` ([Debugging](../reference/debugging.md)) |
 | `PhaseTimerCallback` | The `reduce` and `optimizer` phases and the step boundary of the on-policy GRPO [phase times](async-grpo/monitoring.md#phase-times) | `log_phase_times: true`, registered by the trainer |
-| `GarbageCollectionFreezeCallback` | Collects and freezes (`gc.freeze`) what the run holds at the end of its first optimizer step, so later full garbage collections walk only what training allocated since; unfreezes at training's end, or when training raises in `run_trainer`. A frozen object in a reference cycle after that waits for the unfreeze | Always, on toolkit scripts; `HALO_GC_FREEZE=0` turns it off |
 | `GradientCheckpointingPlanCallback` | Relaxes gradient checkpointing to what the memory budget needs | `gradient_checkpointing_plan: auto` |
 | `VariableSchedulerCallback` | Schedules a model attribute | Added by SMPO (`use_margin_schedule`) and offline GRPO (`initial_min_log_prob`) |
 | `MtpAcceptanceGate` | Fails a head fit whose held-out acceptance fell | `mtp_train_scope: head_only` with `mtp_min_acceptance_gain` set ([MTP heads](../optimization/mtp-heads.md#acceptance)) |
