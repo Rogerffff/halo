@@ -821,6 +821,16 @@ class FirstPassGraphs:
         positions = kwargs.get(_POSITION_IDS)
         walk = self._graphs_may_run()
         structure = self._structure_of_forward(layer, args, positions) if walk else None
+        if structure is not None and is_global_main_process():
+            # Once per reason: a recipe that packs rows sends every forward here, as do the other structural gates.
+            warn_once(
+                logger,
+                _warned,
+                ("structure", structure),
+                "Inkling-2-Mini's layer calls run upstream's path, without the first-pass or recompute graphs, in each "
+                "forward refused for this reason (warned once): %s.",
+                structure,
+            )
         reason = self.disabled or (None if uses_first_pass_graphs() else f"{_FLAG}=0") or structure
         self.step_key = (env_snapshot("HALO_"), _numeric_settings())
         self.current = {

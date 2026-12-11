@@ -886,6 +886,24 @@ def test_a_packed_row_is_refused_before_the_module_walk(monkeypatch):
     assert [f["reason"] for f in _forwards(state)[1:]] == ["a row holds more than one document"]
 
 
+def test_packed_rows_warn_once_that_the_graphs_stand_aside(monkeypatch, caplog):
+    """Three steps of packed rows: each forward is refused on its positions, and the refusal is logged once, naming
+    the reason, not at every forward. Red if a packed recipe falls back to upstream's path without a word, or warns
+    at every step."""
+    monkeypatch.setattr(fpg, "_warned", set())
+    caplog.set_level("WARNING", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    _train(model, 1)
+    packed = torch.cat([torch.arange(4), torch.arange(7)])[None]
+    _train(model, 3, batch=lambda step: _batch(step, rows=1, position_ids=packed.clone()))
+    assert [f["reason"] for f in _forwards(state)[1:]] == ["a row holds more than one document"] * 2
+    logged = [
+        record.getMessage() for record in caplog.records if "a row holds more than one document" in record.message
+    ]
+    assert len(logged) == 1 and "upstream's path" in logged[0], logged
+
+
 def test_a_halo_knob_or_numeric_setting_changed_between_steps_captures_anew(monkeypatch, reference):
     """Any ``HALO_`` variable and the numeric settings (here cuDNN's benchmark flag) are part of each call's key: a
     change runs the next forward eager, the one after captures, in knob-off's bits."""

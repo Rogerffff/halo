@@ -164,6 +164,21 @@ def test_steps_replay_every_recompute_from_the_second_step_in_the_knob_off_bits(
     assert forwards[1]["captures"] == CALLS and all(f["replays"] == CALLS and not f["eager"] for f in forwards[1:])
 
 
+def test_anomaly_detection_runs_every_recompute_eager_and_warns_once(monkeypatch, caplog):
+    """Three steps under anomaly detection: no forward qualifies, nothing captures or replays, every forward gives the
+    reason, and the recompute warns once. Red if anomaly detection falls back without a word, or warns every step."""
+    monkeypatch.setattr(rcg, "_warned", set())
+    caplog.set_level("WARNING", logger=rcg.__name__)
+    model = _model()
+    _, state = _states(model)
+    with torch.autograd.set_detect_anomaly(True):
+        _train(model, 3)
+    forwards = _every_forward(state)
+    assert all(not f["replays"] and not f["captures"] and f["reason"] == "under anomaly detection" for f in forwards)
+    warned = [record.getMessage() for record in caplog.records if "anomaly detection" in record.getMessage()]
+    assert len(warned) == 1 and "runs eager" in warned[0], warned
+
+
 def test_the_knob_off_runs_upstreams_recompute_and_both_passes_take_their_slots(monkeypatch, reference):
     """Off, nothing is recorded or captured. Switched between a step's first pass and its recompute, either way, the
     slots of both passes still match: a recompute that takes a slot its first pass did not raises. Red if the knob is

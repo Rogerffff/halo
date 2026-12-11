@@ -503,6 +503,7 @@ class RecomputeGraphs:
             reason = first_pass.current["structure"]
         elif torch.is_anomaly_enabled():
             reason = "under anomaly detection"
+            self._warn(f"runs eager: {reason}")
         elif any(_reads_output(ref()) for ref in self._layers):
             reason = _LAYER_HOOK
             self._warn(f"runs eager: {_LAYER_HOOK}")
