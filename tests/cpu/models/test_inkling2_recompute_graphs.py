@@ -357,6 +357,76 @@ def test_a_recompute_pool_a_tool_keeps_a_tensor_of_waits_for_it(monkeypatch):
     assert not first.retired and first.released == 1
 
 
+@pytest.mark.parametrize(("savers_off", "knob"), [(True, "1"), (False, "1"), (True, "0")])
+def test_the_warmup_warns_once_where_a_memory_saver_is_off(monkeypatch, caplog, savers_off, knob):
+    """The recompute's warm-up on a single Hopper process: with a kernel that frees the pools' memory off and the
+    recompute's graphs on, it warns, naming the knobs; with the kernels on, or the recompute's knob off, it does not.
+    Red if the warning is gone, or it warns where nothing is off."""
+    monkeypatch.setenv(KNOB, knob)
+    monkeypatch.setattr(rcg, "find_process_refusal", lambda: None)
+    monkeypatch.setattr(rcg, "CudaGraphBackend", FakeGraphBackend)
+    # The warm-up's device-thread work runs on the backend's capture stream, which the stand-in has none of.
+    monkeypatch.setattr(FakeGraphBackend, "stream", None, raising=False)
+    monkeypatch.setattr(rcg, "_warm_device_thread", lambda stream: None)
+    off = ["HALO_INKLING2_LOGIT_SOFTCAP_KERNELS", "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"] if savers_off else []
+    monkeypatch.setattr(rcg, "memory_savers_off", lambda head: off)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = tiny_family_model(TINY_MOE_FAMILIES[MINI]).to(torch.bfloat16)
+    rcg.warm_recompute_graphs(model)
+    assert isinstance(rcg.find_recompute_graphs(model), rcg.RecomputeGraphs)
+    warned = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    if savers_off and knob == "1":
+        assert len(warned) == 1 and all(name in warned[0] for name in off) and KNOB in warned[0], warned
+    else:
+        assert not warned, warned
+
+
+def test_a_changed_halo_setting_keys_every_recompute_anew(monkeypatch):
+    """A ``HALO_`` setting changes before the fourth step: every structure's key moves with it, so that step's
+    recomputes run eager and record, the next step's start captures them, and no plan captured under the old setting
+    replays. Red if the key leaves the settings out."""
+    monkeypatch.setenv(FIRST_PASS_KNOB, "0")
+    model = _model()
+    _, state = _states(model)
+
+    def between(step, model):
+        if step == 3:
+            monkeypatch.setenv("HALO_TEST_SETTING_PROBE", "1")
+
+    _train(model, 6, between=between)
+    forwards = _every_forward(state)
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, CALLS, CALLS], forwards
+    assert forwards[3]["eager"] == {fpg.FIRST_SIGHT: CALLS}, forwards[3]
+
+
+def test_two_forwards_of_other_padding_before_one_backward_refill_each_ones_masks(monkeypatch):
+    """On the kernel's masks, two forwards of one shape but other padding before one backward: each recompute refills
+    the staged masks from its own forward's, so every gradient equals the knob-off run's. Red if a refill is skipped
+    for a key the other forward's masks filled."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        monkeypatch.setenv(FIRST_PASS_KNOB, "0")
+        model = _model()
+        _on_the_kernel(monkeypatch, model)
+        _, state = _states(model)
+        grads = []
+        for step in range(5):
+            first = model(**_padded(2 * step)).logits.float().square().mean()
+            second = model(**_padded(2 * step + 1)).logits.float().square().mean()
+            (first + 2 * second).backward()
+            grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+            model.zero_grad()
+        return grads, state
+
+    want, _ = run("0")
+    grads, state = run("1")
+    assert all(
+        g.keys() == w.keys() and all(torch.equal(g[n], w[n]) for n in w) for g, w in zip(grads, want, strict=True)
+    )
+    assert sum(f["replays"] for f in _every_forward(state)) >= CALLS, _every_forward(state)
+
+
 def test_two_forwards_before_one_backward_defer_the_capture(monkeypatch):
     """Two forwards before one backward: at the second forward's start the first's records have no gradient layout yet,
     so nothing captures then; the bits equal the knob-off run's. Red if a record without its backward captures."""
