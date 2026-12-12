@@ -2,8 +2,10 @@
 """Inkling-2-Mini's relative-attention kernel on Hopper (``--part checks``, the default): Mini's 16-bit calls run it,
 one call over the batch, and with ``HALO_INKLING2_ATTENTION_KERNEL`` off FlexAttention, in a direct call and in every
 attention call of the tiny Inkling-2-Mini model; its output and input gradients equal FlexAttention's in every bit
-over short, padded, packed, windowed, global, frozen and several-row calls, and so do the tiny model's logits and
-gradients; the relative-logit gradient is zero wherever no score reaches it; a batch in one call gives each row
+over short, padded, packed, windowed, global, frozen and several-row calls, and over a call of special values but for
+relative-logit gradient entries FlexAttention holds as +0 where the kernel holds an fp32 subnormal rounded to bf16, and
+so do the tiny model's logits and gradients; the relative-logit gradient is zero wherever no score reaches it; a batch
+in one call gives each row
 alone, and a repeat the same bits; the sink scaling on its two launches is torch's chain's in every bit and stride;
 after the load-time warm-up no call compiles or warns, nor do the training steps of the tiny Mini model in the 1-GPU
 LoRA recipe's form, warmed as a load warms it. ``--part timing``: on Mini's call shapes, a layer call no
@@ -73,7 +75,8 @@ PROFILED_KERNELS = 12
 
 class _Case(NamedTuple):
     """One attention call: ``padding`` is ``left``, ``right`` or ``row``; ``documents`` packs one ``[1, length]`` row
-    of positions every batch row shares; ``frozen`` names the inputs among ``qkvb`` that need no gradient."""
+    of positions every batch row shares; ``frozen`` names the inputs among ``qkvb`` that need no gradient; ``special``
+    places :func:`_place_specials`'s values in the inputs."""
 
     heads: tuple[int, int, int, int]
     batch: int
@@ -83,13 +86,15 @@ class _Case(NamedTuple):
     padding: str | None = None
     documents: tuple[int, ...] | None = None
     frozen: str = ""
+    special: bool = False
 
     def label(self) -> str:
         extras = [f"{name}={value}" for name, value in self._asdict().items() if name not in ("batch", "length")]
         return " ".join([f"{self.batch}x{self.length}", *extras])
 
 
-# Rows short of a tile, at and past its edge, at and past the extent, one row and several, padded, packed, frozen.
+# Rows short of a tile, at and past its edge, at and past the extent, one row and several, padded, packed, frozen, and
+# special values.
 _CASES = (
     _Case(MINI, 1, 1, None),
     _Case(MINI, 3, 63),
@@ -110,6 +115,7 @@ _CASES = (
     _Case(MINI, 4, 1024, dtype=torch.float16),
     _Case(TINY, 3, 300, 16, documents=(100, 1, 199)),
     _Case(TINY, 2, 48, None, padding="left"),
+    _Case(MINI, 1, 4096, None, special=True),
 )
 # Job 33's six shapes: Mini's calls at 1,024 tokens (one row and five; sliding and global alike), and one row of 4,096
 # and of 16,384 on a sliding and on a global layer.
@@ -196,6 +202,27 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.contiguous().view({2: torch.int16, 4: torch.int32, 8: torch.int64}[tensor.element_size()])
 
 
+def _place_specials(leaves: dict[str, torch.Tensor], dtype: torch.dtype) -> None:
+    """In place, values at the edges of the scores' range: query rows of zeros of each sign, whose every score is its
+    relative logit alone, a signed zero past the extent; keys 64 times larger, whose scores lead their rows and leave
+    the others' probabilities near fp32's smallest normal; zeros, subnormals and the smallest normal among the queries',
+    keys' and values' entries; and the relative logits' last distance, the entry a score at or past the extent clamps
+    its read to, raised far above the rest."""
+    finfo = torch.finfo(dtype)
+    subnormal = finfo.smallest_normal * finfo.eps
+    with torch.no_grad():
+        leaves["query"][:, 0::97] = 0.0
+        leaves["query"][:, 1::97] = -0.0
+        leaves["key"][:, 2::89] *= 64
+        leaves["key"][:, 3::89] = -0.0
+        for name in ("query", "key", "value"):
+            leaves[name][:, 5::83, :, 0] = subnormal
+            leaves[name][:, 6::83, :, 1] = -subnormal
+            leaves[name][:, 7::83, :, 2] = finfo.smallest_normal
+            leaves[name][:, 8::83, :, 3] = -0.0
+        leaves["relative"][..., -1] = 30.0
+
+
 def _leaves(case: _Case, seed: int) -> dict[str, torch.Tensor]:
     """The call's inputs as the attention layers hand them over: ``[batch, length, heads, width]`` leaves."""
     heads, kv_heads, head_dim, extent = case.heads
@@ -211,6 +238,8 @@ def _leaves(case: _Case, seed: int) -> dict[str, torch.Tensor]:
         "relative": leaf(case.batch, case.length, heads, extent),
         "sinks": leaf(case.batch, case.length, heads),
     }
+    if case.special:
+        _place_specials(leaves, case.dtype)
     for letter, name in zip("qkvb", ("query", "key", "value", "relative"), strict=True):
         if letter in case.frozen:
             leaves[name].requires_grad_(False)
@@ -386,16 +415,35 @@ def _counted_paths():
         yield counts
 
 
+def _flushed_by_flex(got: torch.Tensor, flex: torch.Tensor) -> torch.Tensor:
+    """Where ``got`` is nonzero in its bits with a magnitude at most its dtype's smallest normal, as an fp32 subnormal
+    rounds to the input dtype (a subnormal, the smallest normal or -0), and FlexAttention's ``flex`` is +0."""
+    tiny = got.float().abs() <= torch.finfo(got.dtype).smallest_normal
+    return tiny & (_bits(flex) == 0) & (_bits(got) != 0)
+
+
 def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
     """Each case runs the kernel (a premise counted at the entry points), and its output and input gradients on it
     equal FlexAttention's in every bit, zero signs included:
     the same template on the same tiles, warps, stages and argument specialization runs the same floating-point
-    operations in the same order, the backward's ``delta`` reduction included. Where a bit differs, the error against
-    fp64 tells rounding from a wrong tile: within ``RMS_RATIO`` of FlexAttention's root-mean-square error and
-    ``MAX_RATIO`` of its largest, or under the dtype's floors, is rounding; past them is a fault, reported apart."""
+    operations in the same order, the backward's ``delta`` reduction included. On the special values, whose fp32 score
+    gradients reach the subnormal range, a relative-logit gradient entry may be FlexAttention's +0 where the kernel
+    stores that score gradient rounded to bf16 (:func:`_flushed_by_flex`); those entries are counted and logged, and
+    every other differing bit there, and any on another case, fails. Where a bit differs, the error against fp64 tells
+    rounding from a wrong tile: within ``RMS_RATIO`` of FlexAttention's root-mean-square error and ``MAX_RATIO`` of
+    its largest, or under the dtype's floors, is rounding; past them is a fault, reported apart. The control: fp32
+    subnormals rounded to bf16 as the kernel's store rounds them read as flushed against +0, twice the smallest normal
+    and one do not."""
+    smallest = torch.finfo(torch.float32).smallest_normal
+    subnormals = [smallest / 2, smallest * (1 - 2**-23), -smallest * (1 - 2**-23), -smallest / 2**14, smallest / 2**14]
+    probe = torch.tensor([*subnormals, 2 * smallest, 1.0], device=DEV).to(torch.bfloat16)
+    control = _flushed_by_flex(probe, torch.zeros_like(probe)).tolist()
+    # A subnormal, the smallest normal of each sign (rounded up), -0, +0 (no difference), then two normal values.
+    assert control == [True, True, True, True, False, False, False], f"control: the flushed entries read {control}"
     failures, worst = [], {"rms": 0.0, "max": 0.0, "gap": 0.0}
     units: dict[str, float] = {}
     shares: dict[str, float] = {}
+    flushed: dict[str, int] = {}
     for index, case in enumerate(_CASES):
         reference = _reference(case, seed=index)
         with _counted_paths() as paths:
@@ -406,7 +454,12 @@ def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
         for name in reference:
             distance, share = _ulp_distance(on[name], off[name])
             units[name], shares[name] = max(units.get(name, 0.0), distance), max(shares.get(name, 0.0), share)
-            if not torch.equal(_bits(on[name]), _bits(off[name])):
+            differ = _bits(on[name]) != _bits(off[name])
+            if name == "relative" and case.special:
+                entries = _flushed_by_flex(on[name], off[name])
+                flushed[case.label()] = int(entries.sum())
+                differ &= ~entries
+            if differ.any():
                 failures.append(
                     f"{case.label()} {name}: {share:.2e} of the elements differ from FlexAttention's, up to "
                     f"{distance:.1f} units in the last place"
@@ -428,10 +481,12 @@ def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
     metrics["kernel_over_flex_rms_error"] = worst["rms"]
     metrics["kernel_over_flex_max_error"] = worst["max"]
     metrics["kernel_flex_gap"] = worst["gap"]
+    metrics["kernel_flex_relative_flushed"] = sum(flushed.values())
     for name in units:
         metrics[f"kernel_flex_units_{name}"] = units[name]
         metrics[f"kernel_flex_differing_share_{name}"] = shares[name]
     log(f"  units in the last place from FlexAttention, the largest per tensor: {units}; differing shares: {shares}")
+    log(f"  relative-logit gradient entries FlexAttention holds as +0, the kernel as a rounded subnormal: {flushed}")
     log(
         f"  {len(_CASES)} cases: worst kernel/FlexAttention error ratio rms {worst['rms']:.3f} max {worst['max']:.3f}, "
         f"largest gap {worst['gap']:.2e}"
