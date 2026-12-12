@@ -4,15 +4,17 @@ one call over the batch, and with ``HALO_INKLING2_ATTENTION_KERNEL`` off FlexAtt
 attention call of the tiny Inkling-2-Mini model; its output and input gradients equal FlexAttention's in every bit
 over short, padded, packed, windowed, global, frozen and several-row calls, and so do the tiny model's logits and
 gradients; the relative-logit gradient is zero wherever no score reaches it; a batch in one call gives each row
-alone, and a repeat the same bits; after the load-time warm-up no call compiles or warns. ``--part timing``: on
-Mini's call shapes, a layer call no slower than on FlexAttention and peaking no higher, each stage's time beside
-FlexAttention's, and the kernels of a profiled layer call on each path."""
+alone, and a repeat the same bits; the sink scaling on its two launches is torch's chain's in every bit and stride;
+after the load-time warm-up no call compiles or warns. ``--part timing``: on Mini's call shapes, a layer call no
+slower than on FlexAttention and peaking no higher, each stage's time beside FlexAttention's, the kernels of a
+profiled layer call on each path, and the sink scaling's time on its launches and on torch's ops."""
 
 import argparse
 import collections
 import contextlib
 import copy
 import functools
+import itertools
 import os
 import statistics
 import sys
@@ -121,6 +123,9 @@ _COUNTED_PATHS = {
     "_attention_by_row": "flex_layer",
     "_compiled_flex": "flex_call",
 }
+# The sink scaling's calls, (rows, padded length, length): long, several rows past the tile edge, padded past one
+# tile, one token.
+_SINK_SHAPES = ((1, 1024, 1024), (5, 1025, 1025), (2, 129, 37), (1, 129, 1))
 # Batches and lengths a run may send after the warm-up: off and on the tile edge, past the extent, one row and many.
 _WARMED_SHAPES = ((1, 1), (3, 63), (2, 129), (5, 1000), (16, 1024), (3, 1025), (2, 1500), (1, 3000), (1, 8192))
 
@@ -441,14 +446,21 @@ def _binaries() -> int:
     device = torch.cuda.current_device()
     return sum(
         len(fn.device_caches[device][0])
-        for fn in (kernel._forward_kernel, kernel._delta_kernel, kernel._backward_kernel)
+        for fn in (
+            kernel._forward_kernel,
+            kernel._delta_kernel,
+            kernel._backward_kernel,
+            kernel._sink_scale_kernel,
+            kernel._sink_scale_backward_kernel,
+        )
     )
 
 
 def check_warmed_calls_compile_nothing(metrics: dict) -> None:
     """After the load-time warm-up of Mini's signature, calls of every batch and length here, on a sliding and a global
-    layer, training and forward-only, compile no kernel binary and no Dynamo graph, and note no variant the warm-up did
-    not register, so none warns. The control: a signature the warm-up skipped compiles and is noted."""
+    layer, training and forward-only, compile no kernel binary (the sink scaling's among them) and no Dynamo graph, and
+    note no variant the warm-up did not register, so none warns. The control: a signature the warm-up skipped compiles
+    and is noted."""
     device = torch.device(DEV, torch.cuda.current_device())
     call = attention._WarmupCall(*MINI, MINI[2] ** -0.5, True)
     with flag(KERNEL, "1"), mock.patch.object(attention, "_warmup_calls", lambda model: {call}):
@@ -488,6 +500,8 @@ def check_binaries_carry_the_pinned_configuration(metrics: dict) -> None:
         kernel._forward_kernel: (forward.warps, forward.stages),
         kernel._delta_kernel: (backward.delta_warps, None),
         kernel._backward_kernel: (backward.warps, backward.stages),
+        kernel._sink_scale_kernel: (backward.delta_warps, None),
+        kernel._sink_scale_backward_kernel: (backward.delta_warps, None),
     }
     found = {}
     for fn, (warps, stages) in expected.items():
@@ -499,6 +513,102 @@ def check_binaries_carry_the_pinned_configuration(metrics: dict) -> None:
             assert stages is None or binary.metadata.num_stages == stages, (fn.fn.__name__, binary.metadata.num_stages)
     log(f"  warps and stages of the compiled binaries: {found}")
     metrics["binary_configurations"] = sum(len(pairs) for pairs in found.values())
+
+
+def _specials(dtype: torch.dtype) -> torch.Tensor:
+    """``dtype``'s zeros of both signs, smallest subnormals, a subnormal off the smallest, smallest normal, largest
+    finite values, infinities, NaN and ones."""
+    finfo = torch.finfo(dtype)
+    subnormal = finfo.smallest_normal * finfo.eps
+    values = (0.0, -0.0, subnormal, -subnormal, 3 * subnormal, finfo.smallest_normal, finfo.max, -finfo.max)
+    return torch.tensor((*values, float("inf"), float("-inf"), float("nan"), 1.0, -1.0), dtype=dtype, device=DEV)
+
+
+def _special_tokens(length: int) -> tuple[int, int]:
+    """Two tokens short of ``length`` (one, the same, past a single token): one under a random share, one under a
+    share of exactly one."""
+    return min(1, length - 1), min(3, length - 1)
+
+
+def _sink_inputs(rows: int, padded: int, length: int, dtype: torch.dtype, *, special: bool, seed: int = 0):
+    """``(out, lse, sinks, generator)`` of one sink scaling at Mini's heads and width. ``special`` puts ``_specials``
+    into the output at two tokens whose lse is finite, the second's share exactly one (lse far above its sink),
+    saturated shares elsewhere, and queries reaching no key (lse -inf) on every seventeenth token from the fifth."""
+    heads, _, head_dim, _ = MINI
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    out = torch.randn(rows, heads, padded, head_dim, device=DEV, generator=generator).to(dtype)
+    lse = torch.randn(rows, heads, padded, device=DEV, generator=generator) * (30 if special else 1)
+    sinks = (torch.randn(rows, heads, length, 1, device=DEV, generator=generator) * (30 if special else 1)).to(dtype)
+    if special:
+        values = _specials(dtype)
+        lse[..., 5::17] = float("-inf")
+        for token in _special_tokens(length):
+            out[:, :, token, : values.numel()] = values
+        token = _special_tokens(length)[1]
+        lse[..., token], sinks[..., token, :] = 60.0, -60.0
+    return out, lse, sinks, generator
+
+
+def _sink_chain(out, lse, sinks, grad, length: int, on_kernel: bool) -> tuple[torch.Tensor, ...]:
+    """The scaled output and the gradients of the output, its normalizer and the sinks, as the attention scales."""
+    leaves = [t.detach().requires_grad_() for t in (out, lse, sinks)]
+    result = attention._sink_scaled(*leaves, length, kernel=on_kernel)
+    return (result, *torch.autograd.grad(result, leaves, grad))
+
+
+def _extents(t: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """``t``'s (size, stride) over its dimensions of more than one element, the ones a reduction reads."""
+    return tuple((size, stride) for size, stride in zip(t.shape, t.stride(), strict=True) if size > 1)
+
+
+def check_sink_scaling_is_torchs_bit_for_bit(metrics: dict) -> None:
+    """The sink scaling on its two launches against torch's chain over ``_SINK_SHAPES``, bf16 and fp16, with each
+    dtype's special values in the output (under a random share and a share of one) and in the gradient, the gradient
+    as a layer's step hands it (contiguous) and as the warm-up's sum does (expanded): the result and the gradients of
+    the output, its normalizer and the sinks are torch's in every bit and stride, and the product torch's row sum reads
+    is ``MulBackward``'s in every bit and in its strides. Red when a launch rounds, flushes, fuses or lays out apart
+    from torch. The control: a share one bf16 step off moves the result."""
+    failures, products = [], []
+    launch = kernel._scale_rows_backward
+
+    def recorded(grad, out, share, grad_out, product, length):
+        products.append(product)
+        return launch(grad, out, share, grad_out, product, length)
+
+    cases = itertools.product(_SINK_SHAPES, (torch.bfloat16, torch.float16), ("contiguous", "expanded"))
+    for (rows, padded, length), dtype, layout in cases:
+        label = f"{rows}x{length} of {padded}, {dtype}, {layout} gradient"
+        out, lse, sinks, generator = _sink_inputs(rows, padded, length, dtype, special=True, seed=rows * length)
+        shape = (rows, length, MINI[0], MINI[2])
+        grad = torch.randn(shape, device=DEV, generator=generator).to(dtype)
+        for token in _special_tokens(length):
+            grad[:, token, :, -_specials(dtype).numel() :] = _specials(dtype)
+        if layout == "expanded":
+            grad = torch.ones((), device=DEV, dtype=dtype).expand(shape)
+        products.clear()
+        with mock.patch.object(kernel, "_scale_rows_backward", recorded):
+            got = _sink_chain(out, lse, sinks, grad, length, on_kernel=True)
+        want = _sink_chain(out, lse, sinks, grad, length, on_kernel=False)
+        for name, g, w in zip(("result", "out", "lse", "sinks"), got, want, strict=True):
+            if g.stride() != w.stride() or not torch.equal(_bits(g), _bits(w)):
+                failures.append(f"{label}: {name}")
+        torch_product = torch.mul(grad.transpose(1, 2).float(), out[:, :, :length].float())
+        if [_extents(p) for p in products] != [_extents(torch_product)]:
+            failures.append(f"{label}: product {[p.stride() for p in products]}, torch's {torch_product.stride()}")
+        # Element for element: a special token's row sums to NaN, which would hide a product rounded or flushed apart.
+        elif not torch.equal(_bits(products[0]), _bits(torch_product)):
+            failures.append(f"{label}: the product's values")
+    # One bf16 step of the share, which every unsaturated output's rounding sees.
+    out, lse, sinks, _ = _sink_inputs(1, 1024, 1024, torch.bfloat16, special=False)
+    share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    control, reference = (
+        kernel.sink_scale(out, share * (1 + 2**-7), 1024),
+        kernel.sink_scale_reference(out, share, 1024),
+    )
+    metrics["sink_scaling_cases"] = len(_SINK_SHAPES) * 4
+    log(f"  sink scaling: {metrics['sink_scaling_cases']} cases, {len(failures)} differing")
+    assert not torch.equal(_bits(control), _bits(reference)), "control: a nudged share agreed"
+    assert not failures, f"{len(failures)} differences, the first: {failures[0]}"
 
 
 def _milliseconds(fn) -> float:
@@ -691,6 +801,28 @@ def report_stage_times(metrics: dict) -> None:
         torch.cuda.empty_cache()
 
 
+def report_sink_scaling_times(metrics: dict) -> None:
+    """The sink scaling's forward and backward over a call of 4096x5's and 1024x1's shapes, on torch's chain and on
+    the two launches, in milliseconds. Red when the launches are not the faster at 4096x5; 1024x1's are reported."""
+    for rows, length in ((5, 4096), (1, 1024)):
+        out, lse, sinks, generator = _sink_inputs(rows, length, length, torch.bfloat16, special=False)
+        grad = torch.randn(rows, length, MINI[0], MINI[2], device=DEV, generator=generator).to(torch.bfloat16)
+        leaves = [t.requires_grad_() for t in (out, lse, sinks)]
+        times = {}
+        for on_kernel in (False, True):
+
+            def step(on_kernel=on_kernel):
+                torch.autograd.grad(attention._sink_scaled(*leaves, length, kernel=on_kernel), leaves, grad)
+
+            times[on_kernel] = _milliseconds(step)
+        metrics[f"sink_scaling_{rows}x{length}_torch_ms"], metrics[f"sink_scaling_{rows}x{length}_ms"] = times.values()
+        log(f"  sink scaling {rows}x{length}: torch's chain {times[False]:.3f} ms, the launches {times[True]:.3f} ms")
+        # At 1024x1 the events time the host's launches mostly, which the comparison would read as the kernels'.
+        if rows * length >= 4096 * 5:
+            assert times[True] < times[False], f"{rows}x{length}: the launches take {times[True]:.3f} ms"
+        torch.cuda.empty_cache()
+
+
 def report_layer_call_profiles(metrics: dict) -> None:
     """One layer call of each ``_PROFILED_CASES`` case on each path under the profiler, past ``WARMUP_LAUNCHES``: its
     GPU kernel time and launches, and its kernels by GPU time, to set against the layer call's timed milliseconds and
@@ -832,6 +964,7 @@ def run(ctx) -> dict:
     if part == "timing":
         record_check(checks, "stage_times_reported", lambda: report_stage_times(metrics))
         record_check(checks, "layer_call_profiles_reported", lambda: report_layer_call_profiles(metrics))
+        record_check(checks, "sink_scaling_times_reported", lambda: report_sink_scaling_times(metrics))
         record_check(
             checks, "no_slower_and_no_higher_than_flex", lambda: check_no_slower_and_no_higher_than_flex(metrics)
         )
@@ -849,6 +982,9 @@ def run(ctx) -> dict:
     )
     record_check(checks, "rows_in_one_call_match_rows_alone", lambda: check_rows_in_one_call_match_rows_alone(metrics))
     record_check(checks, "repeat_gives_the_same_bits", lambda: check_repeat_gives_the_same_bits(metrics))
+    record_check(
+        checks, "sink_scaling_is_torchs_bit_for_bit", lambda: check_sink_scaling_is_torchs_bit_for_bit(metrics)
+    )
     record_check(
         checks,
         "binaries_carry_the_pinned_configuration",

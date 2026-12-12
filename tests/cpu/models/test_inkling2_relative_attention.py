@@ -26,6 +26,7 @@ from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_
 
 KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
+SINK = "HALO_INKLING2_SINK_SCALE_KERNEL"
 # Inkling-2-Mini's query and key-value heads, head width and relative extent, and the sliding window.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 24, 8, 128, 1024
 WINDOW = 1024
@@ -429,6 +430,35 @@ def test_the_warmup_says_once_why_mini_stays_on_flex(monkeypatch, caplog, hopper
     """The warm-up logs one INFO line on global rank 0 naming why Mini's layers stay on FlexAttention, for two
     signatures alike, and none where they take the kernel; another rank logs no status line. Red where the line is
     missing, repeated, wrong or printed by every rank."""
+    status = _warmup_status(monkeypatch, caplog, hopper=hopper, flag=flag, dtype=dtype, main=main)
+    lines = [line for line in status if "run on FlexAttention" in line]
+    if not main:
+        assert status == [], status
+    elif reason is None:
+        assert status and lines == [], status
+    else:
+        assert len(lines) == 1 and reason in lines[0], lines
+
+
+@pytest.mark.parametrize(
+    ("sink", "says"),
+    [(None, "one launch each way"), ("1", "one launch each way"), ("0", f"torch's ops ({SINK}=0)")],
+    ids=["unset", "on", "off"],
+)
+def test_the_warmup_says_how_the_kernels_calls_scale_by_the_sinks(monkeypatch, caplog, sink, says):
+    """Rank 0's line for the calls on the kernel names how their output is scaled by the sinks' share, the launches
+    by default. Red when the line stays silent on it, names the other way or takes another default."""
+    if sink is None:
+        monkeypatch.delenv(SINK, raising=False)
+    else:
+        monkeypatch.setenv(SINK, sink)
+    status = _warmup_status(monkeypatch, caplog, hopper=True, flag="1", dtype=torch.bfloat16, main=True)
+    (line,) = [line for line in status if "run the relative-attention kernel" in line]
+    assert line.endswith(f"by the sinks' share on {says}"), line
+
+
+def _warmup_status(monkeypatch, caplog, *, hopper: bool, flag: str, dtype: torch.dtype, main: bool) -> list[str]:
+    """The warm-up's log lines over two Mini signatures, every call stubbed."""
     signatures = {
         attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5, True),
         attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, 0.5, True),
@@ -448,14 +478,116 @@ def test_the_warmup_says_once_why_mini_stays_on_flex(monkeypatch, caplog, hopper
     monkeypatch.setattr(attention, "is_global_main_process", lambda: main)
     with caplog.at_level(logging.INFO, logger=attention.__name__):
         attention.warm_inkling2_relative_flex_kernels(None, dtype=dtype, device=torch.device("cpu"))
-    status = [record.getMessage() for record in caplog.records if record.name == attention.__name__]
-    lines = [line for line in status if "run on FlexAttention" in line]
-    if not main:
-        assert status == [], status
-    elif reason is None:
-        assert status and lines == [], status
-    else:
-        assert len(lines) == 1 and reason in lines[0], lines
+    return [record.getMessage() for record in caplog.records if record.name == attention.__name__]
+
+
+# (rows, heads, padded length, length, the gradient's layout): a long call, a call padded past one tile, one token,
+# the warm-up's summed output, and a gradient strided in its last dimension, which the reference takes.
+_SINK_CASES = {
+    "long": (2, 4, 300, 300, "contiguous"),
+    "padded": (2, 4, 129, 37, "contiguous"),
+    "one token": (1, 4, 129, 1, "contiguous"),
+    "summed": (2, 4, 300, 300, "expanded"),
+    "strided gradient": (2, 4, 300, 300, "strided"),
+}
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s bit patterns, under which -0 and +0 differ."""
+    return t.view({2: torch.int16, 4: torch.int32}[t.element_size()])
+
+
+def _sink_gradient(shape, layout: str, dtype: torch.dtype) -> torch.Tensor:
+    if layout == "expanded":
+        return torch.ones((), dtype=dtype).expand(shape)
+    if layout == "strided":
+        return torch.randn(shape[::-1], dtype=dtype).permute(3, 2, 1, 0)
+    return torch.randn(shape, dtype=dtype)
+
+
+def _sink_chain(out, lse, sinks, grad, length: int, *, kernel: bool):
+    """The scaled output and the gradients of ``out``, ``lse`` and ``sinks``, as the attention scales them; on the
+    kernel's side through the Function, the CPU standing in for CUDA."""
+    leaves = [t.detach().requires_grad_() for t in (out, lse, sinks)]
+    result = attention._sink_scaled(*leaves, length, kernel=kernel)
+    return result, torch.autograd.grad(result, leaves, grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("case", list(_SINK_CASES))
+def test_the_sink_scaling_on_one_launch_is_torchs_bit_for_bit_and_layout_for_layout(monkeypatch, case, dtype):
+    """The sink scaling's Function, its two launches stood in for by their torch forms on CPU: the output and the
+    gradients of the attention's output, its normalizer and the sinks are torch's chain's in values and strides, and
+    the product handed to torch's row sum has the strides ``MulBackward`` gives it, the reduction's order with them. A
+    gradient strided in its last dimension takes torch's chain itself. Red when a tensor is laid out otherwise, the
+    padding is not zero, the sum reduces another way, or the strided gradient reaches the launch."""
+    rows, heads, padded, length, layout = _SINK_CASES[case]
+    products = []
+
+    def scale_rows(out, share, result, length):
+        result.copy_((out[:, :, :length].float() * share.unsqueeze(-1)).to(out.dtype).transpose(1, 2))
+
+    def scale_rows_backward(grad, out, share, grad_out, product, length):
+        products.append(product.stride())
+        grad = grad.transpose(1, 2).float()
+        grad_out.zero_()[:, :, :length] = (grad * share.unsqueeze(-1)).to(grad_out.dtype)
+        product.copy_(grad * out[:, :, :length].float())
+
+    monkeypatch.setattr(relative_kernel, "_scale_rows", scale_rows)
+    monkeypatch.setattr(relative_kernel, "_scale_rows_backward", scale_rows_backward)
+    monkeypatch.setattr(attention, "sink_scale", relative_kernel._SinkScale.apply)
+    generator = torch.Generator().manual_seed(rows * padded + length)
+    out = torch.randn(rows, heads, padded, HEAD_DIM // 4, generator=generator).to(dtype)
+    lse = torch.randn(rows, heads, padded, generator=generator) * 4
+    lse[..., 0] = -torch.inf
+    sinks = torch.randn(rows, heads, length, 1, generator=generator).to(dtype)
+    grad = _sink_gradient((rows, length, heads, HEAD_DIM // 4), layout, dtype)
+    torch_result, torch_grads = _sink_chain(out, lse, sinks, grad, length, kernel=False)
+    result, grads = _sink_chain(out, lse, sinks, grad, length, kernel=True)
+    pairs = zip(("result", "out", "lse", "sinks"), (result, *grads), (torch_result, *torch_grads), strict=True)
+    for name, got, want in pairs:
+        assert got.stride() == want.stride(), (name, got.stride(), want.stride())
+        assert got.dtype == want.dtype and torch.equal(_bits(got), _bits(want)), name
+    torch_product = torch.mul(grad.transpose(1, 2).float(), out[:, :, :length].float()).stride()
+    assert products == ([] if layout == "strided" else [torch_product]), (products, torch_product)
+
+
+def test_the_sink_scaling_switch_is_on_unless_set_off_and_a_cpu_output_takes_torchs_ops(monkeypatch):
+    """``HALO_INKLING2_SINK_SCALE_KERNEL`` is on unset and with ``1``, off with ``0``; ``sink_scale`` runs torch's ops
+    for an output off CUDA. Red when the default flips or a CPU output reaches the launches."""
+    monkeypatch.delenv(SINK, raising=False)
+    assert attention.uses_sink_scale_kernel()
+    monkeypatch.setenv(SINK, "1")
+    assert attention.uses_sink_scale_kernel()
+    monkeypatch.setenv(SINK, "0")
+    assert not attention.uses_sink_scale_kernel()
+    monkeypatch.setattr(relative_kernel._SinkScale, "apply", mock.Mock(side_effect=AssertionError("launched")))
+    out, share = torch.randn(1, 2, 129, 16).to(torch.bfloat16), torch.rand(1, 2, 37)
+    got = relative_kernel.sink_scale(out, share, 37)
+    assert torch.equal(got, relative_kernel.sink_scale_reference(out, share, 37))
+
+
+def test_only_the_kernels_calls_scale_by_the_sinks_on_the_launches(monkeypatch, calls):
+    """The relative-attention kernel's calls scale on ``sink_scale`` with its switch on, on torch's ops with it off,
+    and FlexAttention's calls, Mini's with the kernel off and Inkling 2's, on torch's ops, as on the base. Red when a
+    FlexAttention path takes it or the switch is not read."""
+    _on_hopper(monkeypatch)
+    scaled = []
+    monkeypatch.setattr(
+        attention, "sink_scale", lambda *args: scaled.append("launch") or attention.sink_scale_reference(*args)
+    )
+    for module, switch, sink in (
+        (MINI_MODULE, "1", "1"),
+        (MINI_MODULE, "1", "0"),
+        (MINI_MODULE, "0", "1"),
+        (INKLING2_MODULE, "1", "1"),
+    ):
+        monkeypatch.setenv(KERNEL, switch)
+        monkeypatch.setenv(SINK, sink)
+        scaled.clear()
+        _call(module, batch=2, length=130)
+        takes = module is MINI_MODULE and switch == sink == "1"
+        assert scaled == (["launch"] if takes else []), (module, switch, sink, scaled)
 
 
 def test_the_kernel_refuses_what_it_cannot_run():

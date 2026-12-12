@@ -29,6 +29,8 @@ from halo.kernels.inkling2_relative_attention import (
     relative_attention,
     relative_attention_refusal,
     relative_attention_unsupported,
+    sink_scale,
+    sink_scale_reference,
     variant_key,
 )
 from halo.log import info_logger, warn_once
@@ -41,6 +43,9 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # On (the default), Inkling-2-Mini's 16-bit calls on Hopper run Halo's relative-attention kernel; off, FlexAttention as
 # every other GPU and dtype does.
 _KERNEL_FLAG = "HALO_INKLING2_ATTENTION_KERNEL"
+# On (the default), the kernel's calls scale their output by the sink's share on one launch each way; off, on torch's
+# ops, the same bits.
+_SINK_FLAG = "HALO_INKLING2_SINK_SCALE_KERNEL"
 # Tags the kernel's calls' masks in a forward's block-mask cache, apart from FlexAttention's.
 _KERNEL_MASKS = "relative_attention"
 
@@ -475,15 +480,14 @@ def _call_inputs(
     return query, key, value, position_bias
 
 
-def _sink_scaled(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> torch.Tensor:
+def _sink_scaled(
+    out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int, *, kernel: bool = False
+) -> torch.Tensor:
     """``[B, Q, H, D]``: the calls' output and normalizer over the batch cut to ``length`` tokens, the output scaled by
-    the share of the softmax mass the sink leaves it."""
-    dtype = out.dtype
-    out, lse = out[:, :, :length], lse[:, :, :length]
+    the share of the softmax mass the sink leaves it, on one launch each way where ``kernel`` says."""
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(dtype)
-    return out.transpose(1, 2).contiguous()
+    sink_share = torch.sigmoid(lse[:, :, :length] - sinks.squeeze(-1).float())
+    return (sink_scale if kernel else sink_scale_reference)(out, sink_share, length)
 
 
 def _attention_by_row(
@@ -610,6 +614,12 @@ def _uses_relative_attention_kernel(
     return _kernel_inactive_reason(dtype, device, heads, kv_heads, head_dim, extent) is None
 
 
+def uses_sink_scale_kernel() -> bool:
+    """Whether the relative-attention kernel's calls scale their output by the sinks on one launch each way
+    (``HALO_INKLING2_SINK_SCALE_KERNEL``, on by default), read per call."""
+    return env_flag(_SINK_FLAG, True)
+
+
 def _attention_on_kernel(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -640,7 +650,7 @@ def _attention_on_kernel(
                 for masks, inputs in zip(calls, zip(*splits, strict=True), strict=True)
             ]
             out, lse = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
-    return _sink_scaled(out, lse, sinks, length)
+    return _sink_scaled(out, lse, sinks, length, kernel=uses_sink_scale_kernel())
 
 
 def inkling2_relative_flex_attention(
@@ -837,9 +847,10 @@ def warm_inkling2_relative_flex_kernels(
             f"forward-only)"
         )
         if on_kernel_calls:
+            sinks = "one launch each way" if uses_sink_scale_kernel() else f"torch's ops ({_SINK_FLAG}=0)"
             logger.info(
                 f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and "
-                f"{BACKWARD_CONFIG}"
+                f"{BACKWARD_CONFIG}, and scale its output by the sinks' share on {sinks}"
             )
     _log_flex_reasons(calls, dtype, device)
 

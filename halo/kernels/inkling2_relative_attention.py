@@ -90,10 +90,11 @@
 """Inkling 2's relative-logit attention as Halo's own Triton kernels, CUDA only: FlexAttention's block-sparse forward
 and two-program backward with the relative logits read at ``[rows, q_len, heads, rel_extent]``, their gradient
 written once per entry in the input dtype, and every launch on one fixed configuration, so a call over any number of
-rows times nothing and accumulates in a fixed order."""
+rows times nothing and accumulates in a fixed order; and the scaling of its output by the sinks, torch's bit for bit."""
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import NamedTuple
 
@@ -103,6 +104,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from torch.nn.attention.flex_attention import BlockMask
 
+from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -148,6 +150,8 @@ _BACKWARD_RUNTIME = [
     "stride_qidxz", "stride_qidxn",
 ]  # fmt: skip
 _DELTA_RUNTIME = ["rows", "length"]
+# The sink scaling's row count, lengths and share strides change with every call; the share's need not divide by 16.
+_SINK_RUNTIME = ["rows", "length", "stride_sz", "stride_sh", "stride_sm"]
 
 # The :func:`variant_key` of every signature compiled or warmed.
 _compiled_variants: set[tuple] = set()
@@ -399,6 +403,57 @@ def _delta_kernel(
     total = tl.sum(out * grad, 1)
     grad_lse2 = tl.load(GRAD_LSE + row, mask=in_rows, other=0.0) * _LN2
     tl.store(DELTA + row, total - grad_lse2 * _RCP_LN2_EXACT, mask=in_rows)
+
+
+@triton.jit(do_not_specialize=_SINK_RUNTIME)
+def _sink_scale_kernel(
+    OUT, SHARE, RESULT, rows, length, stride_oz, stride_oh, stride_om, stride_sz, stride_sh, stride_sm, stride_rz,
+    stride_rm, stride_rh, HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, XBLOCK: tl.constexpr,
+):  # fmt: skip
+    """Each of ``rows`` output rows ``[z, h, m]`` short of ``length`` widened to fp32, times its share in one
+    multiply rounded to nearest and cast to the output's dtype, as torch's broadcast product and ``to``; written at
+    ``[z, m, h]`` of the ``[rows, length, heads, head_dim]`` result."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)
+    in_rows = row < rows
+    z = row // (HEADS * length)
+    h = (row // length) % HEADS
+    m = row % length
+    offs_d = tl.arange(0, HEAD_DIM)[None, :]
+    out = tl.load(OUT + (z * stride_oz + h * stride_oh + m * stride_om)[:, None] + offs_d, mask=in_rows[:, None])
+    share = tl.load(SHARE + z * stride_sz + h * stride_sh + m * stride_sm, mask=in_rows)
+    scaled = mul_rn(out.to(tl.float32), share[:, None]).to(RESULT.dtype.element_ty)
+    tl.store(RESULT + (z * stride_rz + m * stride_rm + h * stride_rh)[:, None] + offs_d, scaled, mask=in_rows[:, None])
+
+
+@triton.jit(do_not_specialize=[*_SINK_RUNTIME, "padded"])
+def _sink_scale_backward_kernel(
+    GRAD, OUT, SHARE, GRAD_OUT, PRODUCT, rows, length, padded, stride_gz, stride_gm, stride_gh, stride_oz, stride_oh,
+    stride_om, stride_sz, stride_sh, stride_sm, stride_dz, stride_dh, stride_dm, stride_pz, stride_ph, stride_pm,
+    HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, XBLOCK: tl.constexpr,
+):  # fmt: skip
+    """Over each of ``rows`` rows ``[z, h, m]`` of the ``padded``-token output, the two products ``MulBackward``
+    forms in the eager chain, each one fp32 multiply rounded to nearest of exactly widened operands: the gradient times
+    the share cast to the output's dtype into ``GRAD_OUT``, zero past ``length`` as the slice's backward leaves it, and
+    the gradient times the output into ``PRODUCT``, for torch's row sum."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)
+    in_rows = row < rows
+    z = row // (HEADS * padded)
+    h = (row // padded) % HEADS
+    m = row % padded
+    live = in_rows & (m < length)
+    offs_d = tl.arange(0, HEAD_DIM)[None, :]
+    grad_rows = GRAD + (z * stride_gz + m * stride_gm + h * stride_gh)[:, None] + offs_d
+    out_rows = OUT + (z * stride_oz + h * stride_oh + m * stride_om)[:, None] + offs_d
+    grad = tl.load(grad_rows, mask=live[:, None], other=0.0).to(tl.float32)
+    out = tl.load(out_rows, mask=live[:, None], other=0.0).to(tl.float32)
+    share = tl.load(SHARE + z * stride_sz + h * stride_sh + m * stride_sm, mask=live, other=0.0)
+    # Past ``length`` both factors load as zero, so the row is +0, as the slice's backward zero-fills it.
+    grad_out = mul_rn(grad, share[:, None]).to(GRAD_OUT.dtype.element_ty)
+    tl.store(
+        GRAD_OUT + (z * stride_dz + h * stride_dh + m * stride_dm)[:, None] + offs_d, grad_out, mask=in_rows[:, None]
+    )
+    product = PRODUCT + (z * stride_pz + h * stride_ph + m * stride_pm)[:, None] + offs_d
+    tl.store(product, mul_rn(grad, out), mask=live[:, None])
 
 
 @triton.jit
@@ -798,3 +853,98 @@ def relative_attention(
     lists = _mask_tensors(masks.block_mask)
     first, valid = masks.first.contiguous(), masks.valid.contiguous()
     return _RelativeAttention.apply(query, key, value, bias, first, valid, *lists, scale)
+
+
+def sink_scale_reference(out: torch.Tensor, share: torch.Tensor, length: int) -> torch.Tensor:
+    """``[rows, length, heads, head_dim]``: ``out`` ``[rows, heads, padded, head_dim]`` cut to ``length`` tokens and
+    scaled by ``share`` ``[rows, heads, length]`` in fp32, on torch's ops, the reference :func:`sink_scale` holds."""
+    return (out[:, :, :length].float() * share.unsqueeze(-1)).to(out.dtype).transpose(1, 2).contiguous()
+
+
+def _reference_grads(grad, out, share, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The gradients of ``out`` and ``share`` :func:`sink_scale_reference`'s backward gives, its own ops run."""
+    with torch.enable_grad():
+        leaves = out.detach().requires_grad_(), share.detach().requires_grad_()
+        return torch.autograd.grad(sink_scale_reference(*leaves, length), leaves, grad)
+
+
+@functools.lru_cache(maxsize=256)
+def _torch_strides(out: tuple, share: tuple, grad: tuple | None, length: int, dtype: torch.dtype) -> tuple:
+    """For the ``(shape, strides)`` of ``out``, ``share`` and, in the backward, the gradient: the strides torch's chain
+    gives its result or, with ``grad``, the output's gradient and ``MulBackward``'s product ``grad * out``, which its
+    row sum reads; its ops run on meta tensors. A dimension of one element may take another stride in the product,
+    which no reduction reads."""
+    out, share = (torch.empty_strided(*t, dtype=d, device="meta") for t, d in ((out, dtype), (share, torch.float32)))
+    if grad is None:
+        return sink_scale_reference(out, share, length).stride()
+    grad = torch.empty_strided(*grad, dtype=dtype, device="meta")
+    product = torch.mul(grad.transpose(1, 2).float(), out[:, :, :length].float())
+    return _reference_grads(grad, out, share, length)[0].stride(), product.stride()
+
+
+def _sink_launch(rows: int, out: torch.Tensor) -> tuple[tuple[int], dict]:
+    """The grid and options of a sink-scaling kernel over ``rows`` rows of ``out``: the delta reduction's rows a
+    program and warps."""
+    config = BACKWARD_CONFIG
+    options = {"HEADS": out.shape[1], "HEAD_DIM": out.shape[-1], "XBLOCK": config.delta_rows}
+    return (triton.cdiv(rows, config.delta_rows),), options | {"num_warps": config.delta_warps}
+
+
+def _scale_rows(out: torch.Tensor, share: torch.Tensor, result: torch.Tensor, length: int) -> None:
+    rows, out = result.numel() // out.shape[-1], _kernel_layout(out)
+    grid, launch = _sink_launch(rows, out)
+    _sink_scale_kernel[grid](
+        out, share, result, rows, length, *out.stride()[:3], *share.stride(), *result.stride()[:3], **launch
+    )
+
+
+def _scale_rows_backward(grad, out, share, grad_out, product, length: int) -> None:
+    rows, grad, out = grad_out.numel() // out.shape[-1], _kernel_layout(grad), _kernel_layout(out)
+    grid, launch = _sink_launch(rows, out)
+    _sink_scale_backward_kernel[grid](
+        grad, out, share, grad_out, product, rows, length, out.shape[2], *grad.stride()[:3], *out.stride()[:3],
+        *share.stride(), *grad_out.stride()[:3], *product.stride()[:3], **launch,
+    )  # fmt: skip
+
+
+def _layout(t: torch.Tensor) -> tuple:
+    return t.shape, t.stride()
+
+
+class _SinkScale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, out, share, length):
+        rows, heads, _, head_dim = out.shape
+        strides = _torch_strides(_layout(out), _layout(share), None, length, out.dtype)
+        result = torch.empty_strided((rows, length, heads, head_dim), strides, dtype=out.dtype, device=out.device)
+        if result.numel():
+            _scale_rows(out, share, result, length)
+        ctx.save_for_backward(out, share)
+        ctx.length = length
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        out, share = ctx.saved_tensors
+        length = ctx.length
+        strides = _torch_strides(_layout(out), _layout(share), _layout(grad), length, out.dtype)
+        if any(layout[-1] != 1 for layout in strides):
+            # The kernel writes a row of the head width at a time; torch lays one of these tensors out otherwise.
+            return *_reference_grads(grad, out, share, length), None
+        grad_out = torch.empty_strided(out.shape, strides[0], dtype=out.dtype, device=out.device)
+        product = torch.empty_strided(
+            (*share.shape, out.shape[-1]), strides[1], dtype=torch.float32, device=out.device
+        )
+        if grad_out.numel():
+            _scale_rows_backward(grad, out, share, grad_out, product, length)
+        # ``sum_to``'s reduction of the product onto the share's broadcast shape, then the unsqueeze's backward.
+        return grad_out, product.sum(-1, keepdim=True).squeeze(-1), None
+
+
+def sink_scale(out: torch.Tensor, share: torch.Tensor, length: int) -> torch.Tensor:
+    """:func:`sink_scale_reference`, on one launch each way for a CUDA ``out`` (torch's ops for any other): the same
+    values and gradients, in the layouts torch's chain gives them, bit for bit, torch's row sum forming the share's."""
+    if not out.is_cuda:
+        return sink_scale_reference(out, share, length)
+    return _SinkScale.apply(out, share, length)
