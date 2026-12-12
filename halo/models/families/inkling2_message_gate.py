@@ -1,8 +1,8 @@
 """Inkling-2-Mini's message gate on the kernels of ``halo/kernels/tanh_gated_mix.py``, behind
 ``HALO_INKLING2_MESSAGE_GATE_KERNELS``: the norms ahead of the gate's three projections and the mix after them, with
 the eager forward's bits forward and backward, while the projections keep their module calls. Which calls the kernels
-serve (``is_message_gate_fusable``; any other runs the eager forward), and the load-time warm-up of every variant a
-gate can meet."""
+serve (``is_message_gate_fusable``; any other runs the eager forward), the hidden state's row factor the gates that
+read it share, and the load-time warm-up of every variant a gate can meet."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch import nn
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_process
 from halo.kernels.tanh_gated_mix import (
     SUPPORTED_DTYPES,
     has_row_stride,
@@ -20,6 +21,7 @@ from halo.kernels.tanh_gated_mix import (
     unit_rms_concat,
     warm_tanh_gated_mix_kernels,
 )
+from halo.kernels.unweighted_rms_norm import row_rstd
 from halo.log import info_logger, warn_once
 from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
@@ -29,12 +31,19 @@ logger = info_logger(__name__)
 
 # The reason of a call off CUDA, empty, or with a message the eager forward rejects: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or mismatched input"
+# The attribute on a gate's fp32 hidden states holding their row factor, with the version and eps it was computed at.
+_HIDDEN_ROW_FACTOR_ATTR = "_halo_message_gate_row_factor"
 _warned_fallbacks: set[str] = set()
 
 
 def uses_message_gate_kernels() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_INKLING2_MESSAGE_GATE_KERNELS", True)
+
+
+def uses_shared_hidden_norm() -> bool:
+    """Whether gates on the kernels that read one hidden-state tensor share its row factor, on Hopper. Read per call."""
+    return env_flag("HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM", True)
 
 
 def _holds_readable_storage(x: torch.Tensor) -> bool:
@@ -108,13 +117,40 @@ def is_message_gate_fusable(gate: nn.Module, hidden_states: torch.Tensor, messag
     return False
 
 
+def _shared_hidden_norm_reason() -> str | None:
+    if not uses_shared_hidden_norm():
+        return "HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM=0"
+    if not is_hopper_process():
+        return "a GPU other than Hopper (SM90), on which it is not verified"
+    return None
+
+
+def _hidden_row_factor(hidden_states: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """``row_rstd(hidden_states, eps)``, computed once for the tensor at its version and held on it, so the q, k and v
+    gates of a sliding loop layer, which read one hidden state, compute it once; ``None``, each gate computing its
+    own, where ``_shared_hidden_norm_reason`` gives a reason or the tensor keeps no version (an inference tensor). The
+    norm's ops are deterministic, so each gate would compute these bits; each gate's backward stays its own."""
+    if _shared_hidden_norm_reason() is not None or hidden_states.is_inference():
+        return None
+    key = (hidden_states._version, eps)
+    held = getattr(hidden_states, _HIDDEN_ROW_FACTOR_ATTR, None)
+    if held is None or held[0] != key:
+        with torch.no_grad():
+            held = (key, row_rstd(hidden_states, eps))
+        setattr(hidden_states, _HIDDEN_ROW_FACTOR_ATTR, held)
+    return held[1]
+
+
 def fused_message_gate_forward(gate: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """``(1 - tanh(forget)) * hidden_states + tanh(gain) * message`` on the kernels for a call
     ``is_message_gate_fusable`` accepts, the eager forward's bits forward and backward. Every eager op between the
     launches stays, casts included: the projections keep their own calls, which FSDP2's unshard hooks and a PEFT
     adapter wrap, and the fp32 round trip after ``down_proj`` keeps an adapter's gradient meeting its base layer's
     before the other projection's, as in the eager graph."""
-    gate_input = unit_rms_concat(hidden_states, message, gate.norm.eps, gate.down_proj.weight.dtype)
+    eps = gate.norm.eps
+    gate_input = unit_rms_concat(
+        hidden_states, message, eps, gate.down_proj.weight.dtype, _hidden_row_factor(hidden_states, eps)
+    )
     down = gate.down_proj(gate_input).float()
     forget = gate.forget_gate_proj(down.to(gate.forget_gate_proj.weight.dtype))
     gain = gate.message_gate_proj(down.to(gate.message_gate_proj.weight.dtype))
@@ -155,7 +191,10 @@ def warm_message_gate(model: nn.Module) -> None:
         return
     start = time.perf_counter()
     warm_tanh_gated_mix_kernels(torch.device("cuda", torch.cuda.current_device()), *layout)
+    reason = _shared_hidden_norm_reason()
+    shared = f"each compute its row factor ({reason})" if reason else "share its row factor"
     _log_status(
         "run on the tanh-gated mix kernels where a call allows (fp32 CUDA inputs whose rows share a stride, an "
-        f"unhooked norm); the warm-up took {time.perf_counter() - start:.1f} s"
+        f"unhooked norm), and the gates that read one hidden state {shared}; the warm-up took "
+        f"{time.perf_counter() - start:.1f} s"
     )

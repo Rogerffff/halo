@@ -12,6 +12,7 @@ from peft import LoraConfig, get_peft_model, inject_adapter_in_model
 
 from halo.kernels import tanh_gated_mix as kernels
 from halo.kernels.tanh_gated_mix import has_row_stride, tanh_gated_mix, unit_rms_concat
+from halo.kernels.unweighted_rms_norm import row_rstd
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -40,6 +41,7 @@ from tests.cpu.models.tanh_gated_mix_reference import (
 )
 
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNELS"
+SHARED_KNOB = "HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM"
 # Not device 0, so a warm-up placed by the gates' device, or by a default, misses it.
 CURRENT_DEVICE = 3
 HIDDEN, RANK, BATCH, SEQ = 24, 8, 2, 5
@@ -413,6 +415,72 @@ def test_gates_sharing_h_hand_it_every_gradient_in_eager_order(stand_ins, monkey
     assert not torch.equal(summed["source"], stock[1]["source"]), "control: pre-summed gradients agreed"
 
 
+@pytest.mark.parametrize(
+    ("knob", "hopper", "hidden_factors"), [("1", True, 1), ("0", True, 3), ("1", False, 3)],
+    ids=["shared", "knob off", "another GPU"],
+)  # fmt: skip
+@pytest.mark.parametrize("dtypes", ["bf16", "fp32"])
+def test_gates_on_one_hidden_state_compute_its_row_factor_once_on_hopper(
+    stand_ins, monkeypatch, dtypes, knob, hopper, hidden_factors
+):
+    """A sliding loop layer's q, k and v gates on one ``h`` compute its row factor once on Hopper with the knob on and
+    once each otherwise, beside each message's own, and give the stock forward's bits either way, the outputs and
+    every gradient, each gate's backward its own. Red when the gates stop sharing, share off Hopper or with the knob
+    off, or a shared factor moves a bit."""
+    monkeypatch.setenv(SHARED_KNOB, knob)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    gates = [build_message_gate(HIDDEN, RANK, *PROJECTION_DTYPES[dtypes], seed=k) for k in range(3)]
+    source, messages = _leaves("sliding")
+    stock = _sliding_layer(stock_message_gate_forward, gates, source, messages)
+    factors, real = [], kernels.row_rstd
+    for module in (kernels, family):
+        monkeypatch.setattr(module, "row_rstd", lambda x, eps: factors.append(x) or real(x, eps))
+    fused = _sliding_layer(fused_message_gate_forward, gates, source, messages)
+    _assert_same_bits(fused, stock, f"{dtypes} shared h, knob {knob}, Hopper {hopper}")
+    assert len(factors) == hidden_factors + 3, f"{len(factors)} row factors for three gates"
+
+
+@pytest.mark.parametrize(
+    ("knob", "hopper", "hidden_factors"), [("1", True, 1), ("0", True, 3), ("1", False, 3)],
+    ids=["shared", "knob off", "another GPU"],
+)  # fmt: skip
+def test_a_no_grad_pass_shares_the_hidden_states_factor_as_the_recorded_one_does(
+    stand_ins, monkeypatch, knob, hopper, hidden_factors
+):
+    """A reentrant checkpoint's no-grad first pass, about half a step's gate forwards, computes ``h``'s row factor
+    once on Hopper with the knob on and once per gate otherwise, beside each message's own, and gives the stock
+    gates' outputs bit for bit. Red when the no-grad branch of ``unit_rms_concat`` recomputes the factor it is
+    handed."""
+    monkeypatch.setenv(SHARED_KNOB, knob)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    gates = [build_message_gate(HIDDEN, RANK, *PROJECTION_DTYPES["bf16"], seed=k) for k in range(3)]
+    source, messages = _leaves("sliding")
+    pairs = list(zip(gates, messages.unbind(-2)[:3], strict=True))
+    with torch.no_grad():
+        stock = [stock_message_gate_forward(gate, source, message) for gate, message in pairs]
+        factors, real = [], kernels.row_rstd
+        for module in (kernels, family):
+            monkeypatch.setattr(module, "row_rstd", lambda x, eps: factors.append(x) or real(x, eps))
+        fused = [fused_message_gate_forward(gate, source, message) for gate, message in pairs]
+    assert all(torch.equal(got, want) for got, want in zip(fused, stock, strict=True))
+    assert len(factors) == hidden_factors + 3, f"{len(factors)} row factors for three gates"
+
+
+def test_a_hidden_states_factor_serves_only_its_tensor_version_and_eps(monkeypatch):
+    """The held factor serves only the tensor it was computed for at the version and eps it saw: another eps or the
+    tensor changed in place computes it again, and an inference tensor, which keeps no version, holds none. Red when
+    a check is dropped, which hands such a gate a stale factor."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
+    hidden = torch.randn(BATCH, SEQ, HIDDEN)
+    first = family._hidden_row_factor(hidden, EPS)
+    assert family._hidden_row_factor(hidden, EPS) is first and torch.equal(first, row_rstd(hidden, EPS))
+    assert torch.equal(family._hidden_row_factor(hidden, 2 * EPS), row_rstd(hidden, 2 * EPS))
+    hidden.mul_(2.0)
+    assert torch.equal(family._hidden_row_factor(hidden, 2 * EPS), row_rstd(hidden, 2 * EPS))
+    with torch.inference_mode():
+        assert family._hidden_row_factor(torch.randn(BATCH, SEQ, HIDDEN), EPS) is None
+
+
 @pytest.mark.parametrize("autocast_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("dtypes", list(PROJECTION_DTYPES))
 def test_autocast_leaves_the_kernel_path_the_stock_forward_bit_for_bit(stand_ins, dtypes, autocast_dtype):
@@ -775,11 +843,12 @@ def test_the_layout_is_read_off_the_text_config_wherever_the_gates_sit():
 
 @pytest.fixture
 def warmed(monkeypatch):
-    """A CUDA host whose current device is ``CURRENT_DEVICE``; the warm-up records instead of compiling, and the
-    status lines are collected."""
+    """A CUDA host whose current device is ``CURRENT_DEVICE``, a GPU other than Hopper; the warm-up records instead of
+    compiling, and the status lines are collected."""
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: CURRENT_DEVICE)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
     monkeypatch.setattr(family, "warm_tanh_gated_mix_kernels", lambda *arguments: calls.append(arguments))
     monkeypatch.setattr(family, "is_global_main_process", lambda: True)
@@ -800,6 +869,25 @@ def test_finalizing_warms_the_current_device_for_a_model_on_cpu(warmed, monkeypa
     hidden, eps = TINY_INKLING2_LOOP_TEXT["hidden_size"], model.config.rms_norm_eps
     assert calls == [(torch.device("cuda", CURRENT_DEVICE), hidden, eps)]
     assert len(lines) == 1 and "run on the tanh-gated mix kernels" in lines[0], lines
+
+
+@pytest.mark.parametrize(
+    ("knob", "hopper", "status"),
+    [
+        ("1", True, "share its row factor"),
+        ("0", True, f"each compute its row factor ({SHARED_KNOB}=0)"),
+        ("1", False, "each compute its row factor (a GPU other than Hopper"),
+    ],
+    ids=["shared", "knob off", "another GPU"],
+)
+def test_the_warm_up_says_whether_gates_share_a_hidden_states_row_factor(warmed, monkeypatch, knob, hopper, status):
+    """Red when the status line no longer says whether the gates on one hidden state share its row factor, or why
+    not."""
+    _, lines = warmed
+    monkeypatch.setenv(SHARED_KNOB, knob)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    warm_message_gate(_tiny_mini())
+    assert len(lines) == 1 and status in lines[0], lines
 
 
 @pytest.mark.parametrize(

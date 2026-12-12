@@ -270,8 +270,8 @@ class _UnitRmsConcat(torch.autograd.Function):
     what reached the input before, in eager autograd's grouping: ``(mix + product) + square``."""
 
     @staticmethod
-    def forward(ctx, x, x_again, y, y_again, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-        x_rstd, y_rstd = row_rstd(x, eps), row_rstd(y, eps)
+    def forward(ctx, x, x_again, y, y_again, eps: float, out_dtype: torch.dtype, x_rstd) -> torch.Tensor:
+        x_rstd, y_rstd = row_rstd(x, eps) if x_rstd is None else x_rstd, row_rstd(y, eps)
         ctx.save_for_backward(x, y, x_rstd, y_rstd)
         return _unit_rms_concat_forward(x, y, x_rstd, y_rstd, out_dtype)
 
@@ -286,7 +286,7 @@ class _UnitRmsConcat(torch.autograd.Function):
         x_mul, x_pow, y_mul, y_pow = _norm_backward_gradients(
             grad_out, x, y, x_rstd, y_rstd, x_square_grad, y_square_grad
         )
-        return x_mul, x_pow, y_mul, y_pow, None, None
+        return x_mul, x_pow, y_mul, y_pow, None, None, None
 
 
 class _TanhGatedMix(torch.autograd.Function):
@@ -304,20 +304,24 @@ class _TanhGatedMix(torch.autograd.Function):
         return _tanh_gated_mix_backward(grad_out.contiguous(), a, b, h, m)
 
 
-def unit_rms_concat(x: torch.Tensor, y: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+def unit_rms_concat(
+    x: torch.Tensor, y: torch.Tensor, eps: float, out_dtype: torch.dtype, x_rstd: torch.Tensor | None = None
+) -> torch.Tensor:
     """``cat([x * r_x, y * r_y], -1).to(out_dtype)``, ``r = rsqrt(mean(row^2) + eps)`` per row: upstream's unweighted
     RMS norm of each, joined and cast, for fp32 ``x`` and ``y`` of one shape whose rows share one stride. Forward it
     gives the eager ops' bits; backward each input takes the eager norm's two gradients as separate contributions, so
-    what it accumulates holds eager autograd's bits where the call stands in the eager norms' place. Grad mode picks
-    only whether an autograd node records the launch. Raises ``ValueError`` on another layout or dtype."""
+    what it accumulates holds eager autograd's bits where the call stands in the eager norms' place. ``x_rstd``, where
+    given, is ``row_rstd(x, eps)`` already computed, as calls that read one ``x`` share it; it takes no gradient. Grad
+    mode picks only whether an autograd node records the launch. Raises ``ValueError`` on another layout or dtype."""
     _require_rows(x, y)
     if x.dtype != torch.float32 or y.dtype != torch.float32:
         raise ValueError(f"unit_rms_concat reads fp32 x and y, got {x.dtype} and {y.dtype}: upcast them first")
     if out_dtype not in SUPPORTED_DTYPES:
         raise ValueError(f"unit_rms_concat writes bf16, fp16 or fp32, got {out_dtype}")
     if torch.is_grad_enabled() and (x.requires_grad or y.requires_grad):
-        return _UnitRmsConcat.apply(x, x, y, y, eps, out_dtype)
-    return _unit_rms_concat_forward(x, y, row_rstd(x, eps), row_rstd(y, eps), out_dtype)
+        return _UnitRmsConcat.apply(x, x, y, y, eps, out_dtype, x_rstd)
+    x_rstd = row_rstd(x, eps) if x_rstd is None else x_rstd
+    return _unit_rms_concat_forward(x, y, x_rstd, row_rstd(y, eps), out_dtype)
 
 
 def tanh_gated_mix(a: torch.Tensor, b: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:

@@ -119,8 +119,8 @@ MINI_WARMS = {
 }
 # What each warmer's stand-in returns: as a backend, the capture stream the recompute's device warm-up reads.
 STAND_IN_BACKEND = SimpleNamespace(stream=None)
-# The family modules whose kernels serve Hopper alone.
-HOPPER_GATED = (output_gate, logit_softcap, residual_add, first_pass_graphs)
+# The family modules with a path that serves Hopper alone (the message gates' shared row factor among them).
+HOPPER_GATED = (output_gate, logit_softcap, residual_add, first_pass_graphs, message_gate)
 # The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
 KERNEL_CLASSES = (
     "SoftcappedSwiGLU",

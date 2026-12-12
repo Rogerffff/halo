@@ -6,6 +6,7 @@ loss, logits and gradients against the knob-off step (packed, padded, LoRA, chec
 
 import contextlib
 import copy
+import itertools
 import os
 import statistics
 from typing import NamedTuple
@@ -18,6 +19,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import tanh_gated_mix as kernels
 from halo.kernels.tanh_gated_mix import tanh_gated_mix, unit_rms_concat, warm_tanh_gated_mix_kernels
 from halo.model_loading.finalization import finalize_loaded_model
@@ -49,6 +51,7 @@ from tests.cpu.models.tanh_gated_mix_reference import (
 
 DEV = "cuda"
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNELS"
+SHARED_KNOB = "HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM"
 EPS = 1e-6
 MINI_HIDDEN, MINI_RANK = 2304, 64
 # The fp64 reference check: a gradient holds under its dtype's floor or ``STOCK_ERROR_RATIO`` times what the eager
@@ -724,16 +727,42 @@ def _sliding_layer(forward, gates, source, messages) -> dict:
 def test_gates_sharing_h_are_the_eager_gates_bit_for_bit():
     """A sliding layer's q, k and v gates read one ``h``, whose gradient adds nine contributions, gate after gate:
     each gate's mix, its norm's product and its square. On the kernels they arrive one at a time in eager order, so
-    every output and gradient holds the eager bits, on bf16 and fp32 projections; a pre-summed norm pair moves ``h``'s
-    gradient."""
+    every output and gradient holds the eager bits, on bf16 and fp32 projections, with ``h``'s row factor computed
+    once (on Hopper, ``HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM`` on) or once per gate, with grad on and in the
+    no-grad first pass alike, beside each message's own; a pre-summed norm pair moves ``h``'s gradient."""
     source, messages = _norm_inputs(2, 129, MINI_HIDDEN, "sliding", seed=44)
-    for config in ("bf16", "fp32"):
+    for config, shared in itertools.product(("bf16", "fp32"), ("1", "0")):
         gates = [_gate(MINI_HIDDEN, config, seed=k) for k in range(3)]
-        with counted_kernel_calls() as (concat, mix):
-            fused = _sliding_layer(fused_message_gate_forward, gates, source, messages)
-        assert concat.call_count == mix.call_count == 3
+        # (the factors of h, every factor): once and once per message where shared, else one each per gate.
+        counts = (1, 4) if shared == "1" and is_hopper_gpu() else (0, 6)
+        for grad in (True, False):
+            with (
+                counted_kernel_calls() as (concat, mix),
+                mock.patch.dict(os.environ, {SHARED_KNOB: shared}),
+                mock.patch.object(family, "row_rstd", wraps=family.row_rstd) as hidden_factors,
+                mock.patch.object(kernels, "row_rstd", wraps=kernels.row_rstd) as gate_factors,
+            ):
+                if grad:
+                    fused = _sliding_layer(fused_message_gate_forward, gates, source, messages)
+                else:
+                    # A fresh h, as each first pass makes one: a factor held on ``source`` would serve this pass.
+                    hidden = source.detach().clone()
+                    with torch.no_grad():
+                        first_pass = [
+                            fused_message_gate_forward(gate, hidden, message)
+                            for gate, message in zip(gates, messages.unbind(-2)[:3], strict=True)
+                        ]
+            assert concat.call_count == mix.call_count == 3
+            got = (hidden_factors.call_count, hidden_factors.call_count + gate_factors.call_count)
+            assert got == counts, f"{config} shared {shared} grad {grad}: row factors {got}, not {counts}"
+        with torch.no_grad():
+            stock_first_pass = [
+                stock_message_gate_forward(gate, source, message)
+                for gate, message in zip(gates, messages.unbind(-2)[:3], strict=True)
+            ]
+        assert all(torch.equal(got, want) for got, want in zip(first_pass, stock_first_pass, strict=True))
         stock = _sliding_layer(stock_message_gate_forward, gates, source, messages)
-        _assert_same(f"{config} shared h", fused, stock)
+        _assert_same(f"{config} shared h, shared factor {shared}", fused, stock)
         with presummed_norm_pair():
             summed = _sliding_layer(fused_message_gate_forward, gates, source, messages)
         assert _bit_report(summed["source"], stock["source"]), f"{config}: control: a pre-summed pair agreed"
@@ -1381,8 +1410,9 @@ def _timed(forward, backward) -> tuple[float, float]:
 def test_timing_at_minis_width(metrics: dict):
     """Milliseconds per call at 16,384 tokens and H = 2304 with bf16 gates and normalized rows (``h`` contiguous,
     ``m`` at row stride 4H): each function's forward and backward with the GB/s its nominal bytes give, the eager ops
-    it replaces, and the whole gate both ways, with the kernel path's speedup over the eager one. The backward times
-    include the engine's adds of each gradient into ``h`` and ``m``, which both paths make. Metrics, not bounds."""
+    it replaces, the whole gate both ways, with the kernel path's speedup over the eager one, and three gates on one
+    hidden state, its row factor shared or computed per gate. The backward times include the engine's adds of each
+    gradient into ``h`` and ``m``, which both paths make. Metrics, not bounds."""
     rows, hidden = TIMING_ROWS, MINI_HIDDEN
     source, messages, _, _ = message_gate_inputs(1, rows, hidden, "sliding", device=DEV)
     source.requires_grad_()
@@ -1413,6 +1443,25 @@ def test_timing_at_minis_width(metrics: dict):
         )
     for name, (forward, backward) in forms.items():
         metrics[f"ms.{name}.fwd"], metrics[f"ms.{name}.bwd"] = _timed(forward, backward)
+    # A sliding loop layer's q, k and v gates on one hidden state, its row factor shared or computed per gate.
+    gates = [_gate(hidden, "bf16", seed=k) for k in range(3)]
+    gate_params = [p for g in gates for p in g.parameters()]
+
+    def three_gates():
+        x, y = h.view(1, rows, hidden), m.view(1, rows, hidden)
+        return [fused_message_gate_forward(g, x, y) for g in gates]
+
+    def three_backward(outs):
+        torch.autograd.grad(outs, [source, messages, *gate_params], [grad.view(1, rows, hidden)] * len(outs))
+
+    for name, shared in (("three_gates.shared", "1"), ("three_gates.unshared", "0")):
+        with mock.patch.dict(os.environ, {SHARED_KNOB: shared}):
+            metrics[f"ms.{name}.fwd"], metrics[f"ms.{name}.bwd"] = _timed(three_gates, three_backward)
+    log(
+        "  three gates on one h, fwd / bwd ms: shared row factor "
+        f"{metrics['ms.three_gates.shared.fwd']:.3f} / {metrics['ms.three_gates.shared.bwd']:.3f}, per gate "
+        f"{metrics['ms.three_gates.unshared.fwd']:.3f} / {metrics['ms.three_gates.unshared.bwd']:.3f}"
+    )
     for call in ("concat", "mix", "gate"):
         for direction in ("fwd", "bwd"):
             eager, kernel = metrics[f"ms.{call}.eager.{direction}"], metrics[f"ms.{call}.kernel.{direction}"]
