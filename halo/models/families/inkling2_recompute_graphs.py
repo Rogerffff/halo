@@ -967,7 +967,9 @@ def _state_of_first_pass(layer: nn.Module, kwargs: dict) -> RecomputeGraphs | No
     state = held() if held is not None else None
     if state is None or state.positions is None or kwargs.get(POSITION_IDS) is not state.positions():
         return None
-    return state if id(layer) in state._index else None
+    # By identity too: a layer of the model that went away may leave its id to a new object.
+    index = state._index.get(id(layer))
+    return state if index is not None and state._layers[index]() is layer else None
 
 
 def build_recompute_graph_forward(upstream):

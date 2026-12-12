@@ -207,6 +207,7 @@ def _numeric_settings() -> tuple:
         torch.backends.cuda.matmul.allow_tf32,
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+        torch.backends.cudnn.enabled,
         torch.backends.cudnn.allow_tf32,
         torch.backends.cudnn.deterministic,
         torch.backends.cudnn.benchmark,
@@ -261,14 +262,14 @@ def _tensor_signature(modules: list[nn.Module], tensor_keys: list[tuple[str, ...
         # A parameter by identity and its gradient hooks as well: the recompute's graphs hand a gradient to the object
         # they captured, and a hook added later has to take the survey again.
         for parameter in module._parameters.values():
-            plain = type(parameter) in _PLAIN_TENSORS
-            hooked = plain and bool(parameter._backward_hooks)
-            signature.append((id(parameter), _layout(parameter), hooked) if plain else type(parameter))
-        tensors = list(module._buffers.values())
-        if keys:
-            tensors.extend(map(module.__dict__.get, keys))
-        for tensor in tensors:
-            signature.append(_layout(tensor) if type(tensor) in _PLAIN_TENSORS else type(tensor))
+            if type(parameter) in _PLAIN_TENSORS:
+                signature.append((id(parameter), _layout(parameter), bool(parameter._backward_hooks)))
+            else:
+                signature.append(type(parameter))
+        # Most modules hold neither: no sequence is built for them, as the walk runs at every forward.
+        if module._buffers or keys:
+            for tensor in (*module._buffers.values(), *map(module.__dict__.get, keys)):
+                signature.append(_layout(tensor) if type(tensor) in _PLAIN_TENSORS else type(tensor))
     return signature
 
 

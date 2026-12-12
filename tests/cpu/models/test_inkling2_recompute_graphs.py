@@ -942,26 +942,51 @@ def test_a_forward_that_raises_after_its_start_captured_leaves_no_plan_unchecked
     assert state.recaptures == 2, state.counts()
 
 
-def test_a_copy_fed_the_same_position_ids_takes_no_key_of_the_recompute():
+@pytest.mark.parametrize("reused", [False, True])
+def test_a_copy_fed_the_same_position_ids_takes_no_key_of_the_recompute(monkeypatch, reused):
     """A deep copy of the model trained beside it, after it in each step and fed the same position ids tensor: the
     copy's layers are none of the state's, so every key the state records, captures or replays under names one of its
-    own model's layers, and its steps replay as alone. Red if another model's layer reaches the recompute, under the
-    key with no layer index that all such layers would share."""
-    model = _model()
-    _, state = _states(model)
-    twin = copy.deepcopy(model)
-    positions = torch.arange(11).expand(2, 11)
-    keys = set()
-    for step in range(4):
-        rows = {**_batch(step), "position_ids": positions}
-        loss = model(**rows).logits.float().square().mean() + twin(**rows).logits.float().square().mean()
-        keys.update(state.records)
-        loss.backward()
-        keys.update(state.records, state.plans)
-        model.zero_grad()
-        twin.zero_grad()
+    own model's layers, its steps replay as alone, and every gradient of both models matches the knob-off run's. With
+    ``reused``, the state's index also maps a copy's layer's id to the third layer, as when a layer of the model went
+    away and the copy's took its id: the copy's layer is still none of the state's. Red if another model's layer
+    reaches the recompute, under the key with no layer index all such layers would share, or under the index of a
+    layer whose id it reuses: a plan of one layer replays in another's recompute."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        _, state = _states(model)
+        twin = copy.deepcopy(model)
+        if reused:
+            state._index[id(_decoder_layers(twin)[2])] = 2
+        positions = torch.arange(11).expand(2, 11)
+        keys, grads = set(), []
+        for step in range(4):
+            rows = {**_batch(step), "position_ids": positions}
+            loss = model(**rows).logits.float().square().mean() + twin(**rows).logits.float().square().mean()
+            keys.update(state.records)
+            loss.backward()
+            keys.update(state.records, state.plans)
+            grads.append(
+                {
+                    f"{tag}.{name}": parameter.grad.clone()
+                    for tag, part in (("model", model), ("twin", twin))
+                    for name, parameter in part.named_parameters()
+                    if parameter.grad is not None
+                }
+            )
+            model.zero_grad()
+            twin.zero_grad()
+        return keys, grads, state
+
+    _, want, _ = run("0")
+    keys, got, state = run("1")
     assert keys and all(key[0] is not None for key in keys), sorted(key[0] for key in keys if key[0] is None)
     assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, CALLS], _every_forward(state)
+    for step, (a, b) in enumerate(zip(got, want, strict=True)):
+        assert a.keys() == b.keys() and a, step
+        moved = [name for name in a if not torch.equal(a[name], b[name])]
+        assert not moved, (step, moved)
 
 
 def test_a_parameter_replaced_over_its_own_storage_drops_the_plans(reference):
@@ -1002,6 +1027,31 @@ def test_a_gradient_hook_on_a_parameter_runs_every_forward_eager(reference, star
     forwards = _every_forward(state)[start:]
     assert all("a gradient hook on weight" in (f["reason"] or "") for f in forwards), forwards
     assert not any(f["captures"] or f["replays"] for f in forwards), forwards
+
+
+def test_a_post_accumulate_hook_on_a_parameter_keeps_the_graphs(reference):
+    """A post-accumulate hook doubling a LoRA weight's gradient in place on the fourth layer, from the first step: it is
+    no gate (it runs once per accumulation, after the gradient lands, however the recompute computed it), so both tiers
+    capture and replay as without it, and the hook runs as often as with the knob off, in the knob-off bits. Red if a
+    hook that runs once either way holds the graphs back."""
+    calls = []
+
+    def double(parameter):
+        calls.append(1)
+        parameter.grad.mul_(2)
+
+    def between(step, model):
+        if step == 0:
+            weight = next(p for n, p in model.named_parameters() if ".layers.3." in n and "lora_A" in n)
+            weight.register_post_accumulate_grad_hook(double)
+
+    want = reference(4, between=between)
+    calls_off = len(calls)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 4, between=between), want)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, CALLS], _every_forward(state)
+    assert calls_off and len(calls) == 2 * calls_off, (calls_off, len(calls))
 
 
 def test_a_refused_forward_that_captured_nothing_keeps_the_plans(reference):

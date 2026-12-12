@@ -254,7 +254,16 @@ _KERNEL_SETTINGS = {
     "flash_sdp": (torch.backends.cuda.flash_sdp_enabled, torch.backends.cuda.enable_flash_sdp),
     "mem_efficient_sdp": (torch.backends.cuda.mem_efficient_sdp_enabled, torch.backends.cuda.enable_mem_efficient_sdp),
     "cudnn_sdp": (torch.backends.cuda.cudnn_sdp_enabled, torch.backends.cuda.enable_cudnn_sdp),
+    "cudnn": (lambda: torch.backends.cudnn.enabled, lambda v: setattr(torch.backends.cudnn, "enabled", v)),
 }
+
+
+def test_the_preferred_blas_library_moves_the_step_key(monkeypatch):
+    """Another preferred BLAS library gives another step key (stubbed: a host without CUDA cannot set one). Red if the
+    key leaves out the library cuBLAS's GEMMs are taken from."""
+    before = fpg._numeric_settings()
+    monkeypatch.setattr(torch.backends.cuda, "preferred_blas_library", lambda *args, **kwargs: "another library")
+    assert fpg._numeric_settings() != before
 
 
 @pytest.mark.parametrize("name", [*_KERNEL_SETTINGS, "default_dtype"])
@@ -664,6 +673,17 @@ def _second_adapter(model):
 
 # Each change after the graphs are captured: (before the first step, at the fourth). The per-forward checks keep a
 # survey of the layers' modules; every change must still reach it.
+def _gate(model) -> nn.Module:
+    """The fourth layer's router, whose one buffer is the only buffer a tiny Mini layer holds."""
+    return _layers(model)[3].mlp.gate
+
+
+def _strided(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s values in a new buffer every other element of another, so the strides differ."""
+    out = torch.empty(tensor.numel() * 2, dtype=tensor.dtype)[::2]
+    return out.copy_(tensor)
+
+
 CHANGES = {
     "a submodule replaced": (
         None,
@@ -719,6 +739,14 @@ CHANGES = {
     "a module's scalar changed": (
         None,
         lambda model: setattr(_layers(model)[3].input_layernorm, "variance_epsilon", 1e-3),
+    ),
+    "a buffer replaced": (
+        None,
+        lambda model: setattr(_gate(model), "e_score_correction_bias", _gate(model).e_score_correction_bias.clone()),
+    ),
+    "a buffer relaid out": (
+        None,
+        lambda model: setattr(_gate(model), "e_score_correction_bias", _strided(_gate(model).e_score_correction_bias)),
     ),
     "a tensor in a list attribute swapped": (
         lambda model: setattr(_layers(model)[2].mlp, "side_tables", [torch.zeros(3)]),
