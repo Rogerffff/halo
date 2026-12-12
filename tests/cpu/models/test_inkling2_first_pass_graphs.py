@@ -670,18 +670,32 @@ GATES = {
 }
 
 
+# The layer a gate of one layer sits on, which is also how many of a forward's calls come before that layer's first
+# (layers 0 and 1, then 2 to 5 looped): those capture and replay, the rest run eager. Any other gate holds the forward.
+GATED_LAYER = {
+    "a submodule hook": 3,
+    "bias balancing": 2,
+    "a routing-replay family": 1,
+    "full-parameter training": 4,
+    "attention dropout": 1,
+}
+
+
 @pytest.mark.parametrize("name", GATES)
-def test_each_gate_runs_every_forward_eager(monkeypatch, name):
-    """A forward a replay could get wrong, or that runs off what is verified, captures nothing and replays nothing,
-    and says why."""
+def test_each_gate_runs_every_forward_eager_from_its_layer(monkeypatch, name):
+    """A forward a replay could get wrong, or that runs off what is verified, captures and replays nothing from the
+    gated layer's first call on, and says why; the calls before it, whose layers the gate does not touch, capture at
+    the second forward and replay from there. A gate on the whole forward holds every call. Red if a gated layer's
+    call is captured or replayed, or the layers before it lose their graphs."""
     change, seams, reason = GATES[name]
     model = _model()
     if change is not None:
         change(model, monkeypatch)
     state = _state(model, **seams)
-    _train(model, 3)
+    _train(model, 4)
     forwards = _forwards(state)
-    assert forwards and all(not f["replays"] and not f["captures"] for f in forwards)
+    before = GATED_LAYER.get(name, 0)
+    assert [(f["captures"], f["replays"]) for f in forwards] == [(0, 0), (before, before), (0, before)], forwards
     assert all(reason in (f["reason"] or "") for f in forwards), forwards
 
 
@@ -1066,10 +1080,19 @@ CHANGES = {
 }
 
 
+# How many calls run before each layer's first in a forward: two layers, four looped three times, two more.
+_FIRST_CALL = (0, 1, 2, 3, 4, 5, 14, 15)
+
+
+def _layer_fingerprints(model) -> list:
+    return [fpg._Survey(fpg._modules_under([layer])).fingerprint for layer in _layers(model)]
+
+
 @pytest.mark.parametrize("name", CHANGES)
 def test_a_change_after_capture_drops_the_graphs(monkeypatch, name):
-    """The change runs the next forward eager with every graph dropped, the one after captures again, in the bits
-    of a knob-off run with the same change. Red when the survey a forward compares with misses the change."""
+    """The changed layer's first call in the next forward drops every graph: the calls before it replayed, it and
+    every later call run eager, and the forward after captures again, in the bits of a knob-off run with the same
+    change. Red when the survey a layer compares with misses the change."""
     prepare, change = CHANGES[name]
 
     def run(knob: str):
@@ -1078,14 +1101,73 @@ def test_a_change_after_capture_drops_the_graphs(monkeypatch, name):
         if prepare is not None:
             prepare(model)
         state = _state(model)
-        result = _train(model, 6, before_step=lambda step: change(model) if step == 3 else None)
-        return result, state
+        changed = []
 
-    want, _ = run("0")
-    got, state = run("1")
+        def before(step):
+            if step == 3:
+                prints = _layer_fingerprints(model)
+                change(model)
+                changed.extend(
+                    i for i, (a, b) in enumerate(zip(prints, _layer_fingerprints(model), strict=True)) if a != b
+                )
+
+        return _train(model, 6, before_step=before), state, changed
+
+    want, _, _ = run("0")
+    got, state, changed = run("1")
     _same_bits(got, want)
-    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0, CALLS], _forwards(state)
+    forwards = _forwards(state)
+    assert [f["replays"] for f in forwards[:3] + forwards[4:]] == [0, CALLS, CALLS, CALLS], forwards
+    # The calls before the first changed layer's first call replay; it and every later call run eager.
+    assert changed, "no layer's survey sees the change"
+    before = _FIRST_CALL[changed[0]]
+    assert (forwards[3]["replays"], forwards[3]["eager"]) == (before, CALLS - before), (changed, forwards[3])
     assert state.recaptures == 1
+
+
+def test_each_layers_graph_reads_only_its_own_modules():
+    """The premise each layer's own check rests on, on the tiny Mini, whose layers are the release's classes: no
+    module, parameter or buffer belongs to two decoder layers, and no module of a layer holds a module outside that
+    layer's tree, directly or in a list, tuple or dict. Red if a layer could read another layer's state that only the
+    other layer's check, later in the forward, would see change."""
+    owners: dict[int, int] = {}
+    for index, layer in enumerate(_layers(_model())):
+        modules = fpg._modules_under([layer])
+        tree = {id(module) for module in modules}
+        for module in modules:
+            for member in (module, *module._parameters.values(), *module._buffers.values()):
+                if member is not None:
+                    assert owners.setdefault(id(member), index) == index, (index, type(module).__name__)
+            for name, value in module.__dict__.items():
+                values = (
+                    value.values()
+                    if isinstance(value, dict)
+                    else value
+                    if isinstance(value, list | tuple)
+                    else [value]
+                )
+                outside = [type(v).__name__ for v in values if isinstance(v, nn.Module) and id(v) not in tree]
+                assert not outside, (index, type(module).__name__, name, outside)
+
+
+@pytest.mark.parametrize("layer", [3, 6, 7])
+def test_a_change_to_a_later_layer_keeps_the_replays_before_it(monkeypatch, layer):
+    """A submodule of the fourth, seventh or last layer replaced before the fourth step: that step's calls before the
+    layer's first, of layers the change does not touch, still replay; that call drops every graph and the rest run
+    eager; the next step captures all sixteen again. Red if the layers are checked as one, a layer is never checked,
+    or the drop leaves the calls that replayed before it a sight short."""
+    model = _model()
+    state = _state(model)
+
+    def change(step):
+        if step == 3:
+            _layers(model)[layer].post_mlp_convolution = copy.deepcopy(_layers(model)[layer].post_mlp_convolution)
+
+    _train(model, 6, before_step=change)
+    forwards = _forwards(state)
+    before = _FIRST_CALL[layer]
+    assert [(f["replays"], f["eager"]) for f in forwards[3:]] == [(before, CALLS - before), (CALLS, 0)], forwards
+    assert forwards[4]["captures"] == CALLS and state.recaptures == 1
 
 
 def _raise_dropout(model):
@@ -1094,16 +1176,19 @@ def _raise_dropout(model):
             module.p = 0.1
 
 
-# What turns on after the graphs are captured, and the reason every later forward gives.
+# What turns on after the graphs are captured, the reason every later forward gives, and how many of its calls come
+# before the first gated layer's (these keep replaying).
 TURNED_ON = {
-    "LoRA dropout": (_raise_dropout, "Dropout of p=0.1"),
+    "LoRA dropout": (_raise_dropout, "Dropout of p=0.1", 0),
     "attention dropout": (
         lambda model: setattr(_layers(model)[1].self_attn, "attention_dropout", 0.1),
         "attention dropout",
+        1,
     ),
     "bias balancing": (
         lambda model: setattr(_layers(model)[2].mlp, BALANCING_BIASES_ATTR, torch.zeros(4)),
         "balancing",
+        2,
     ),
 }
 
@@ -1112,8 +1197,9 @@ TURNED_ON = {
 def test_a_gate_turned_on_after_capture_runs_every_later_forward_eager(name):
     """The gates are read at every forward: dropout raised from 0 (LoRA's, built with p=0.1 and set to 0 before the
     first step), attention dropout or bias balancing turned on after the graphs are captured sends every later
-    forward to upstream's path. Red when a gate is read only when the modules are surveyed."""
-    turn_on, reason = TURNED_ON[name]
+    forward to upstream's path from the gated layer on, the calls before it replaying. Red when a gate is read only
+    when the modules are surveyed."""
+    turn_on, reason, before = TURNED_ON[name]
     model = _model(dropout=0.1)
     for module in model.modules():
         if isinstance(module, nn.Dropout):
@@ -1123,7 +1209,8 @@ def test_a_gate_turned_on_after_capture_runs_every_later_forward_eager(name):
     assert [f["replays"] for f in _forwards(state)] == [0, CALLS]
     turn_on(model)
     _train(model, 3)
-    assert all(reason in (f["reason"] or "") and not f["replays"] for f in _forwards(state)[3:]), _forwards(state)
+    later = _forwards(state)[3:]
+    assert all(reason in (f["reason"] or "") and f["replays"] == before for f in later), _forwards(state)
     assert reason in (state.current["reason"] or "")
 
 
@@ -1223,7 +1310,7 @@ def test_a_packed_row_is_refused_before_the_module_walk(monkeypatch):
     model = _model()
     state = _state(model)
     _train(model, 1)
-    monkeypatch.setattr(state, "_structure_reason", lambda layers: pytest.fail("the module walk ran"))
+    monkeypatch.setattr(state, "_layer_reason", lambda index: pytest.fail("a layer's module walk ran"))
     packed = torch.cat([torch.arange(4), torch.arange(7)])[None]
     _train(model, 2, batch=lambda step: _batch(step, rows=1, position_ids=packed.clone()))
     assert [f["reason"] for f in _forwards(state)[1:]] == ["a row holds more than one document"]
@@ -1264,9 +1351,24 @@ def test_a_halo_knob_or_numeric_setting_changed_between_steps_captures_anew(monk
     assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0, CALLS, CALLS, 0]
 
 
+def test_a_layer_refusal_warns_once(monkeypatch, caplog):
+    """A hook on a submodule of the fourth layer from the start: every forward is refused at that layer's first call,
+    and the refusal is warned about once, naming it. Red if a refusal found at a layer's call says nothing."""
+    monkeypatch.setattr(fpg, "_warned", set())
+    caplog.set_level("WARNING", logger=fpg.__name__)
+    model = _model()
+    _hook_a_submodule(model)
+    state = _state(model)
+    _train(model, 3)
+    assert all("a hook on" in (f["reason"] or "") for f in _forwards(state)), _forwards(state)
+    warned = [record.getMessage() for record in caplog.records if "a hook on" in record.getMessage()]
+    assert len(warned) == 1 and "upstream's path" in warned[0], warned
+
+
 def test_a_hook_added_after_capture_sends_every_forward_eager():
     """transformers installs its output-capturing hooks at the first request, after any capture: each forward reads the
-    hooks anew."""
+    hooks anew, at each layer's first call, so the hooked layer and every call after it run eager while the three
+    calls before it replay."""
     model = _model()
     state = _state(model)
 
@@ -1275,7 +1377,7 @@ def test_a_hook_added_after_capture_sends_every_forward_eager():
             _hook_a_submodule(model)
 
     _train(model, 5, before_step=hook)
-    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 0]
+    assert [f["replays"] for f in _forwards(state)] == [0, CALLS, CALLS, 3]
     assert "a hook on" in _forwards(state)[-1]["reason"]
 
 

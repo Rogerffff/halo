@@ -463,10 +463,13 @@ class RecomputeGraphs:
         # This forward's captures and calls when its check ran.
         self._checked_at: tuple | None = None
         self._checked_calls: int | None = None
-        self.fingerprint = None
+        # The first pass's fingerprint version the plans were last checked against.
+        self.surveyed: int | None = None
         self.captured_now: set = set()
-        # Whether this forward's verdict checked the plans its start captured.
+        # Whether this forward's verdict checked the plans its start captured, and whether its refusal, at its start
+        # or at a layer, was judged against them.
         self._captures_checked = True
+        self._refusal_followed = False
         # The shape of the forwards the plans and records were made in: one shape's at a time.
         self.shape: tuple | None = None
         # Keys whose records went uncaptured, with the reason their recomputes run eager until one captures.
@@ -601,16 +604,8 @@ class RecomputeGraphs:
             self._warn(f"runs eager: {_LAYER_HOOK}")
         captured = {key: self.plans[key] for key in self.captured_now if key in self.plans}
         if captured and stood is None:
-            # Ahead of the survey's fingerprint: a forward its position ids refused is walked here.
+            # Ahead of the fingerprint's follow: a forward its position ids refused is checked here, layer by layer.
             stood = first_pass.modules_stand()
-        fingerprint = first_pass.survey.fingerprint if first_pass.survey is not None else None
-        if fingerprint != self.fingerprint and any(key not in self.captured_now for key in self.plans):
-            # The first pass dropped its graphs for the same change: a rebound tensor, a flipped grad flag.
-            self._drop_plans(_RESURVEYED)
-        # Plans captured at this forward's start ran the modules this survey read: only the first layer's call came
-        # between, and what it writes on its modules it undoes, sets once for good, or ties to the attention
-        # implementation the settings check compares.
-        self.fingerprint = fingerprint
         # A plan captured here stays only where the state it ran under is what its key and this forward's verdict
         # describe: no survey records a gate (a hook, a merged adapter, dropout) or a setting its key took a forward
         # earlier, so nothing would drop it once that is undone.
@@ -620,9 +615,40 @@ class RecomputeGraphs:
             settings_of_key(key) != call_settings(plan.layer, first_pass.step_key) for key, plan in captured.items()
         ):
             self._drop_plans(_SETTINGS_SINCE_RECORD)
-        self._captures_checked = True
         self.eligible = reason is None
         self.current["reason"] = reason
+        # A refusal at the forward's start was judged above, with what its start captured.
+        self._refusal_followed = first_pass.current is not None and first_pass.current.get("structure") is not None
+        self.follow_first_pass()
+
+    def follow_first_pass(self) -> None:
+        """After each first-pass call, once the first pass checked its layer: a layer found against graphs ends this
+        forward's eligibility from that call on, with the plans captured at its start (they ran under what it found),
+        and a layer surveyed anew under another fingerprint drops the plans captured before this forward. Plans
+        captured at its start ran the modules as they stood then; they count as checked once every layer is checked or
+        a refusal judged them, and the next start drops those that never were."""
+        first_pass = self.first_pass
+        if first_pass.fingerprint_version != self.surveyed:
+            if any(key not in self.captured_now for key in self.plans):
+                # The first pass dropped its graphs for the same change: a rebound tensor, a flipped grad flag.
+                self._drop_plans(_RESURVEYED)
+            self.surveyed = first_pass.fingerprint_version
+        structure = first_pass.current.get("structure") if first_pass.current is not None else None
+        if structure is not None and not self._refusal_followed:
+            # A refusal the first pass found at a layer, whether or not this tier still ran the forward (a hook reading
+            # a layer's output holds it out, yet keeps what its start captured).
+            self._refusal_followed = True
+            if self.eligible:
+                self.eligible = False
+                self.current["reason"] = structure
+            # A plan of a layer this forward checked clean ran its modules as the check found them; any other may have
+            # run what the refusal found.
+            if any(key in self.plans and key[0] not in first_pass.clean_layers for key in self.captured_now):
+                self._drop_plans(_REFUSED_FORWARD_CAPTURED)
+        if self._refusal_followed or first_pass.layers_checked():
+            # Every plan its start captured has its verdict: the forward need not reach the head (a trainer scoring
+            # the backbone's hidden states never does).
+            self._captures_checked = True
 
     def note_call_done(self) -> None:
         """After a checkpointed first-pass call: a forward whose first pass ran no graph notes its allocated bytes (the
@@ -1091,6 +1117,8 @@ def build_recompute_graph_forward(upstream):
             # Weakly: the thread outlives the model.
             _forward.state = weakref.ref(state)
             slot["reading"] = state.reading
+        elif state.eligible or state.captured_now:
+            state.follow_first_pass()
         state.note_call_done()
         # Every call of the forward reaches the state in its recompute.
         slot["state"], slot["forward"] = state, state._forwards_begun

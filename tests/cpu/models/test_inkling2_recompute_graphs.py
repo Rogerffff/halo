@@ -1298,9 +1298,11 @@ def test_a_copy_fed_the_same_position_ids_takes_no_key_of_the_recompute(monkeypa
 
 def test_a_parameter_replaced_over_its_own_storage_drops_the_plans(reference):
     """Before the third step a LoRA weight of the fourth layer is replaced by another parameter over the same storage,
-    as a wrapper re-registering parameters would: the survey sees another object, the plans go, and the recompute
-    hands the gradient to the live parameter; in the knob-off bits (the optimizer, built on the old object, moves that
-    weight in neither run). Red if a plan keeps handing the gradient to the parameter it captured."""
+    as a wrapper re-registering parameters would: that layer's survey sees another object, the plans go there, and
+    the recompute hands the gradient to the live parameter; in the knob-off bits (the optimizer, built on the old
+    object, moves that weight in neither run). The calls from the fourth layer's on record in that step and replay
+    from the next; the three before it, which found their plans in place, a step later. Red if a plan keeps handing
+    the gradient to the parameter it captured."""
 
     def between(step, model):
         if step == 2:
@@ -1311,16 +1313,21 @@ def test_a_parameter_replaced_over_its_own_storage_drops_the_plans(reference):
     model = _model()
     _, state = _states(model)
     _same_bits(_train(model, 5, between=between), want)
-    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, 0, CALLS, CALLS], _every_forward(state)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, 0, CALLS - 3, CALLS], _every_forward(state)
     assert state.recaptures == 1, state.counts()
 
 
-@pytest.mark.parametrize("start", [0, 2])
-def test_a_gradient_hook_on_a_parameter_runs_every_forward_eager(reference, start):
+@pytest.mark.parametrize(
+    ("start", "captures", "replays"),
+    [(0, [0, 3, 0, 0], [0, 3, 3, 3]), (2, [0, CALLS, 0, 0], [0, CALLS, 0, 0])],
+)
+def test_a_gradient_hook_on_a_parameter_runs_its_layer_eager(reference, start, captures, replays):
     """A hook doubling a LoRA weight's gradient on the fourth layer, from the first step or, after the graphs were
-    captured, from the third: the first pass's survey finds it and both tiers run upstream's path while it holds, so
-    it runs once per accumulation, as with the knob off, and the gradients match. Red if the recompute captures or
-    replays with it: its capture runs the hook on the gradient it hands out, and the accumulation runs it again."""
+    captured, from the third: that layer's survey finds it, so from its first call on both tiers run upstream's path
+    and the hook runs once per accumulation, as with the knob off, and the gradients match; the three calls before it
+    capture and replay (from the third step on, the graphs dropped there first come back a step later). Red if the
+    recompute captures or replays the hooked layer: its capture runs the hook on the gradient it hands out, and the
+    accumulation runs it again."""
 
     def between(step, model):
         if step == start:
@@ -1331,9 +1338,9 @@ def test_a_gradient_hook_on_a_parameter_runs_every_forward_eager(reference, star
     model = _model()
     _, state = _states(model)
     _same_bits(_train(model, 4, between=between), want)
-    forwards = _every_forward(state)[start:]
-    assert all("a gradient hook on weight" in (f["reason"] or "") for f in forwards), forwards
-    assert not any(f["captures"] or f["replays"] for f in forwards), forwards
+    forwards = _every_forward(state)
+    assert all("a gradient hook on weight" in (f["reason"] or "") for f in forwards[start:]), forwards
+    assert [f["captures"] for f in forwards] == captures and [f["replays"] for f in forwards] == replays, forwards
 
 
 def test_a_post_accumulate_hook_on_a_parameter_keeps_the_graphs(reference):
@@ -1361,10 +1368,76 @@ def test_a_post_accumulate_hook_on_a_parameter_keeps_the_graphs(reference):
     assert calls_off and len(calls) == 2 * calls_off, (calls_off, len(calls))
 
 
+def test_a_layer_hook_and_a_later_gate_drop_the_plans_the_start_captured(reference):
+    """Records of a new shape wait at the fifth step's start, which captures them. For that step alone a hook on the
+    first decoder layer itself reads its output, which holds the forward out of the recompute but keeps what its start
+    captured (no capture calls the layer), and a hook doubling the fourth layer's MLP output is a gate the first pass
+    finds at that layer: the recompute follows it all the same and drops those plans, so the sixth step records
+    again and the seventh captures and replays; in the knob-off bits. Red if the recompute stops following the first
+    pass once it holds a forward out: the sixth step would replay plans captured under the doubling."""
+    held = []
+
+    def between(step, model):
+        if step == 4:
+            held.append(_decoder_layers(model)[0].register_forward_hook(lambda module, args, out: None))
+            held.append(_decoder_layers(model)[3].mlp.register_forward_hook(lambda module, args, out: out * 2.0))
+        if step == 5:
+            for handle in held:
+                handle.remove()
+
+    def batch(step):
+        return _batch(step, length=11 if step < 3 else 13)
+
+    want = reference(7, between=between, batch=batch)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 7, between=between, batch=batch), want)
+    forwards = _every_forward(state)
+    assert forwards[4]["reason"] == rcg._LAYER_HOOK, forwards[4]
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, 0, CALLS], forwards
+    assert state.recaptures == 2, state.counts()
+
+
+def test_training_through_the_backbone_alone_keeps_its_captures(monkeypatch):
+    """Training on the backbone's hidden states, as the trainers that score them do (GRPO's log-probs, chunked DPO),
+    so the model's head never runs: the second step captures every structure and each later one replays it, with no
+    recapture, in the knob-off bits. Red if a capture counts as checked only once the forward reaches the head: each
+    start would drop the last start's captures as unchecked and spend the budget."""
+
+    def run(knob: str):
+        monkeypatch.setenv(KNOB, knob)
+        model = _model()
+        _, state = _states(model)
+        backbone = model.base_model.model.model
+        optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+        losses, grads = [], []
+        for step in range(6):
+            rows = _batch(step)
+            hidden = backbone(
+                input_ids=rows["input_ids"], position_ids=torch.arange(11).expand(2, 11), use_cache=False
+            )
+            loss = hidden.last_hidden_state.float().square().mean()
+            loss.backward()
+            losses.append(loss.detach())
+            grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+            optimizer.step()
+            optimizer.zero_grad()
+        return (losses, grads), state
+
+    want, _ = run("0")
+    got, state = run("1")
+    _same_bits(got, want)
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, 0, 0], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, CALLS, CALLS, CALLS], forwards
+    assert state.recaptures == 0, state.counts()
+
+
 def test_a_refused_forward_that_captured_nothing_keeps_the_plans(reference):
-    """A submodule hook on for the fourth step alone, every structure captured before it: that step runs eager and
-    captures nothing at its start, so the plans stay and the fifth step replays them, with no recapture. Red if every
-    refused forward drops the plans."""
+    """A submodule hook on the fourth layer for the fourth step alone, every structure captured before it: that step's
+    calls from the fourth layer's on run eager and its start captured nothing, so the plans stay and the fifth step
+    replays them, with no recapture. Red if every refused forward drops the plans."""
     put_on, take_off = _GATES["a submodule hook"]
     held = []
 
@@ -1378,7 +1451,7 @@ def test_a_refused_forward_that_captured_nothing_keeps_the_plans(reference):
     model = _model()
     _, state = _states(model)
     _same_bits(_train(model, 6, between=between), want)
-    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, 0, CALLS, CALLS], _every_forward(state)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, 3, CALLS, CALLS], _every_forward(state)
     assert state.recaptures == 0, state.counts()
 
 
@@ -2162,6 +2235,72 @@ def test_a_hook_that_reads_a_decoder_layers_output_keeps_the_recompute_eager(mon
     assert torch.equal(torch.stack(seen_on), torch.stack(seen_off))
     assert all(f["replays"] == 0 for f in _every_forward(state)) and state.current["reason"] == rcg._LAYER_HOOK
     assert _every_forward(first)[-1]["replays"] == CALLS
+
+
+# How many calls run before each layer's first in a forward: two layers, four looped three times, two more.
+_FIRST_CALL = (0, 1, 2, 3, 4, 5, 14, 15)
+
+
+@pytest.mark.parametrize("layer", [3, 6, 7])
+def test_a_gate_on_a_later_layer_keeps_the_recompute_replays_before_it(monkeypatch, reference, layer):
+    """A hook on a submodule of the fourth, seventh or last layer from the fourth step: the first pass finds it at that
+    layer's first call, so the recompute's calls before it keep replaying and the calls from there run upstream's
+    recompute, in the knob-off bits. Red if the recompute reads the first pass's verdict only at the first layer (it
+    would replay the hooked layer), a layer is never checked, or the calls before it are dropped. The control is the
+    GPU tier's: a recompute that takes the verdict as judged at the first layer replays every call from the second step
+    on, the hooked layer's included. Red there if that blind also leaves the plans each start captured unchecked, as
+    blanking the whole follow does: every other start drops them."""
+    want = reference(6)
+    model = _model()
+    _, state = _states(model)
+
+    def hook(step, model):
+        if step == 3:
+            _decoder_layers(model)[layer].mlp.register_forward_hook(lambda module, args, out: None)
+
+    _same_bits(_train(model, 6, between=hook), want)
+    before = _FIRST_CALL[layer]
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, before, before, before], _every_forward(
+        state
+    )
+    assert all("a hook on" in f["reason"] for f in _every_forward(state)[3:]), _every_forward(state)
+    follow = rcg.RecomputeGraphs.follow_first_pass
+
+    def first_layer_only(self):
+        self._refusal_followed = True
+        follow(self)
+
+    monkeypatch.setattr(rcg.RecomputeGraphs, "follow_first_pass", first_layer_only)
+    model = _model()
+    _, blind_state = _states(model)
+    _train(model, 6, between=hook)
+    assert [f["replays"] for f in _every_forward(blind_state)] == [0] + [CALLS] * 5, _every_forward(blind_state)
+
+
+def test_a_gate_found_at_a_later_layer_drops_the_plans_its_forward_start_captured(reference):
+    """Records of a new shape wait at the fifth step's start, which captures them; a hook on a submodule of the fourth
+    layer, on for that step alone, is found only at that layer's first call, after the forward qualified: the plans
+    captured at its start go there, before any replay, and the seventh step captures again; in the knob-off bits. Red
+    if a layer's refusal leaves the plans its forward's start captured under the hook."""
+    held = []
+
+    def between(step, model):
+        if step == 4:
+            held.append(_decoder_layers(model)[3].mlp.register_forward_hook(lambda module, args, out: out * 2.0))
+        if step == 5:
+            held.pop().remove()
+
+    def batch(step):
+        return _batch(step, length=11 if step < 3 else 13)
+
+    want = reference(7, between=between, batch=batch)
+    model = _model()
+    _, state = _states(model)
+    _same_bits(_train(model, 7, between=between, batch=batch), want)
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, CALLS, 0, 0, CALLS, 0, CALLS], forwards
+    assert [f["replays"] for f in forwards] == [0, CALLS, CALLS, 0, 0, 0, CALLS], forwards
+    assert "a hook on" in forwards[4]["reason"] and state.recaptures == 2, state.counts()
 
 
 @pytest.mark.parametrize("change", ["rebind", "unfreeze"])

@@ -390,9 +390,10 @@ def check_plans_captured_under_another_setting_go() -> None:
 
 
 def check_a_gradient_hook_on_a_parameter_runs_eager() -> None:
-    """A hook doubling a LoRA weight's gradient on the fourth layer from the first step: the first pass's survey finds
-    it and both tiers run upstream's path, in the knob-off bits. Without the gate the recompute's capture runs the hook
-    inside its backward graph and the accumulation runs it again, so the weight's gradient comes out doubled twice."""
+    """A hook doubling a LoRA weight's gradient on the fourth layer from the first step: that layer's survey finds it,
+    so from its first call on both tiers run upstream's path, while the three calls before it capture and replay; in
+    the knob-off bits. Without the gate the recompute's capture runs the hook inside its backward graph and the
+    accumulation runs it again, so the weight's gradient comes out doubled twice."""
 
     def train(model):
         weight = next(p for n, p in model.named_parameters() if ".layers.3." in n and "lora_A" in n)
@@ -401,7 +402,45 @@ def check_a_gradient_hook_on_a_parameter_runs_eager() -> None:
 
     got, want, state = _compare(train)
     _assert_same_bits(got, want)
-    assert not any(f["captures"] or f["replays"] for f in _every_forward(state)), _every_forward(state)
+    forwards = _every_forward(state)
+    assert [f["captures"] for f in forwards] == [0, 3, 0, 0], forwards
+    assert [f["replays"] for f in forwards] == [0, 3, 3, 3], forwards
+
+
+def check_a_gate_at_a_later_layer_keeps_the_recompute_replays_before_it() -> None:
+    """A forward hook doubling the fourth layer's MLP output from the fourth step: the first pass finds it at that
+    layer's first call, so the recompute's first three calls keep replaying and every later one runs upstream's
+    recompute, in the knob-off bits. The control lets the recompute ignore the first pass's verdict past the first
+    layer: it replays the hooked layer's recompute without the doubling the first pass ran, and the gradients move."""
+
+    def train(model):
+        def hook(step):
+            if step == 3:
+                _fourth_layer(model).mlp.register_forward_hook(lambda module, args, out: out * 2)
+
+        return _train(model, 6, between=hook)
+
+    got, want, state = _compare(train)
+    _assert_same_bits(got, want)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS, 3, 3, 3], _every_forward(state)
+    follow = rcg.RecomputeGraphs.follow_first_pass
+
+    def first_layer_only(self):
+        # The forward's verdict taken as judged at its first layer, so the plans its start captured count as checked
+        # there: blanking the whole follow would leave them unchecked, and every other start would drop them.
+        self._refusal_followed = True
+        follow(self)
+
+    rcg.RecomputeGraphs.follow_first_pass = first_layer_only
+    try:
+        with _knob("1"):
+            model, blind_state = _model()
+            blind = train(model)
+    finally:
+        rcg.RecomputeGraphs.follow_first_pass = follow
+    assert [f["replays"] for f in _every_forward(blind_state)][3:] == [CALLS] * 3, _every_forward(blind_state)
+    moved = [n for g, w in zip(blind[1], want[1], strict=True) for n in g if not torch.equal(g[n], w[n])]
+    assert moved, "the recompute blind past the first layer left every gradient in place"
 
 
 def _packed_fifth_step(step: int) -> dict:
@@ -512,6 +551,7 @@ def run(ctx) -> dict:
     record_check(checks, "dropout_at_capture", check_plans_captured_under_a_raised_lora_dropout_go_with_it)
     record_check(checks, "setting_at_capture", check_plans_captured_under_another_setting_go)
     record_check(checks, "gradient_hook", check_a_gradient_hook_on_a_parameter_runs_eager)
+    record_check(checks, "later_layer_gate", check_a_gate_at_a_later_layer_keeps_the_recompute_replays_before_it)
     record_check(checks, "packed_keeps", check_a_packed_forward_keeps_the_plans_its_start_captured)
     record_check(checks, "packed_gate_drops", check_a_packed_forward_under_a_gate_drops_the_plans_its_start_captured)
     record_check(checks, "pool_lifetime", check_the_pool_goes_with_the_model)

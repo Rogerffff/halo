@@ -459,6 +459,42 @@ def check_a_moved_parameter_drops_the_graphs() -> None:
     assert any(not torch.equal(a, b) for a, b in zip(blind[0], want[0], strict=True)), "the blinded survey hid"
 
 
+def check_a_change_at_a_later_layer_keeps_the_replays_before_it() -> None:
+    """A LoRA B of the fourth layer rebound to new storage holding other values before the fourth step: that step's
+    first three calls, of the layers before it, replay; the fourth layer's first call drops every graph, and it and
+    every later call run eager; the next step captures all sixteen again; in the knob-off bits. The control blinds
+    that layer's survey alone: its graphs keep replaying reads of the old storage, kept alive and unchanged, and the
+    losses move."""
+
+    def train(model):
+        adapter = next(p for n, p in model.named_parameters() if ".layers.3." in n and "lora_B" in n)
+        kept = []
+
+        def move(step):
+            if step == 3:
+                kept.append(adapter.data)
+                adapter.data = adapter.data + 1.0
+
+        return _train(model, 6, between=move)
+
+    got, want, state, _ = _compare(train)
+    _assert_same_bits(got, want)
+    forwards = state.counts()["forwards"]
+    assert [(f["replays"], f["eager"]) for f in forwards[3:5]] == [(3, CALLS - 3), (CALLS, 0)], forwards
+    assert state.recaptures == 1, state.counts()
+    holds = fpg._Survey.holds
+    try:
+        with _knob("1"):
+            model, blind_state, _ = _model()
+            fourth = model.base_model.model.model.layers[3]
+            fpg._Survey.holds = lambda survey, modules: modules[0] is fourth or holds(survey, modules)
+            blind = train(model)
+    finally:
+        fpg._Survey.holds = holds
+    assert _replays(blind_state)[3:5] == [CALLS, CALLS], _replays(blind_state)
+    assert any(not torch.equal(a, b) for a, b in zip(blind[0], want[0], strict=True)), "the blinded layer hid"
+
+
 def _shifting_documents(step: int) -> dict:
     """One row of two documents whose boundary moves each step: one call structure, other convolution taps."""
     positions = torch.cat([torch.arange(10 + step), torch.arange(27 - step)])[None].to(DEV)
@@ -610,6 +646,7 @@ def run(ctx) -> dict:
     record_check(checks, "capture_out_of_memory", check_a_capture_out_of_memory_falls_back)
     record_check(checks, "planted_stale_input", check_a_planted_stale_input_is_seen)
     record_check(checks, "moved_parameter", check_a_moved_parameter_drops_the_graphs)
+    record_check(checks, "later_layer_change", check_a_change_at_a_later_layer_keeps_the_replays_before_it)
     record_check(checks, "taps_guard", check_packed_rows_need_the_taps_guard)
     record_check(checks, "invalidated_capture", check_an_invalidated_capture_falls_back)
     record_check(checks, "refused_begin", check_a_capture_the_allocator_will_not_begin_is_undone)

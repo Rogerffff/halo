@@ -833,8 +833,8 @@ def _note_forward(tally: PassTally, record: dict, first: int | None) -> tuple[bo
 
 
 class _Forward:
-    """The forward a first layer's first pass opened: the state, its position ids, whether it runs graphs and the key
-    every call of it shares."""
+    """The forward a first layer's first pass opened: the state, its position ids, whether its calls reach the state (to
+    run graphs, or only to check their layers for the recompute's graphs) and the key every call of it shares."""
 
     __slots__ = ("state", "positions", "eligible", "step_key")
 
@@ -879,9 +879,18 @@ class FirstPassGraphs:
         self.replayed: set = set()
         self.disabled: str | None = None
         self.recaptures = 0
-        self.survey: _Survey | None = None
+        # Each layer's last survey and convolution kernel sizes; how many times a layer was surveyed again, and how
+        # many times a survey moved a layer's fingerprint (which the recompute's plans are captured under).
+        self.layer_surveys: list[_Survey | None] = [None] * len(layers)
+        self._layer_kernels: list[frozenset] = [frozenset()] * len(layers)
         self.surveys = 0
+        self.fingerprint_version = 0
         self.kernel_sizes: tuple[int, ...] = ()
+        # This forward's layers not checked yet, those its checks found holding nothing against graphs, and whether it
+        # runs this tier's graphs.
+        self._unchecked: set = set()
+        self.clean_layers: set = set()
+        self._runs_graphs = False
         self.forward_index = 0
         self.step_key: tuple = ()
         self._structure_readers: list[weakref.WeakMethod] = []
@@ -914,8 +923,9 @@ class FirstPassGraphs:
 
     def begin_forward(self, layer: nn.Module, args: tuple, kwargs: dict) -> FirstPassGraphs | None:
         """At the first layer's first pass: close the last forward's counts, release the retired pools no live tensor
-        sits in any more, check this forward, open it for every later layer. This state where the forward runs graphs,
-        else None."""
+        sits in any more, check this forward as a whole, open it for every later layer, each of which :meth:`run`
+        checks at its first call. This state where the forward's calls reach it (to run graphs or only to check their
+        layers), else None."""
         if self.current is not None:
             self._close_pass(self.current)
             self.finished.append(self.current)
@@ -927,16 +937,8 @@ class FirstPassGraphs:
         positions = kwargs.get(POSITION_IDS)
         walk = self._graphs_may_run()
         structure = self._structure_of_forward(layer, args, positions) if walk else None
-        if structure is not None and is_global_main_process():
-            # Once per reason: a recipe that packs rows sends every forward here, as do the other structural gates.
-            warn_once(
-                logger,
-                _warned,
-                ("structure", structure),
-                "Inkling-2-Mini's layer calls run upstream's path, without the first-pass or recompute graphs, in each "
-                "forward refused for this reason (warned once): %s.",
-                structure,
-            )
+        if structure is not None:
+            self._warn_refusal(structure)
         reason = self.disabled or (None if uses_first_pass_graphs() else f"{_FLAG}=0") or structure
         self.step_key = (env_snapshot("HALO_"), _numeric_settings())
         self.current = {
@@ -948,11 +950,15 @@ class FirstPassGraphs:
             "structure": structure,
         }
         self.tally.open = functools.partial(_note_forward, record=self.current, first=self.whole_calls.get(self.shape))
-        self.planner.begin_forward(reason is None)
+        self._runs_graphs = reason is None
+        reached = walk and structure is None
+        self._unchecked = self._checkpointed_layers() if reached else set()
+        self.clean_layers = set()
+        self.planner.begin_forward(self._runs_graphs)
         _forward.current = _Forward(
-            self, positions if isinstance(positions, torch.Tensor) else None, reason is None, self.step_key
+            self, positions if isinstance(positions, torch.Tensor) else None, reached, self.step_key
         )
-        return self if reason is None else None
+        return self if reached else None
 
     def _close_pass(self, finished: dict) -> None:
         """At the next forward's start, the closed forward: into the run's tally, then, once per forward shape and on
@@ -1013,15 +1019,27 @@ class FirstPassGraphs:
             self._release_period *= 2
             self._release_countdown = self._release_period
 
+    def layers_checked(self) -> bool:
+        """Whether this forward has no layer left to check: each checked at its first call, or none to check (refused at
+        its start)."""
+        return not self._unchecked
+
     def modules_stand(self) -> bool:
         """Whether this forward's layers' modules hold nothing a graph would miss: it qualified, or only its position
-        ids refused it and its walk of the modules (taken now where those refused it first) found nothing."""
+        ids refused it at its start and every layer, each surveyed before and checked now, holds nothing."""
         structure = self.current["structure"] if self.current is not None else None
         if structure is None or not self._unwalked:
             return structure is None and self.current is not None
         self._unwalked = False
-        layers = [ref() for ref in self._layers]
-        return all(layer is not None for layer in layers) and self._structure_reason(layers) is None
+        return all(
+            self.layer_surveys[index] is not None and self._layer_reason(index) is None
+            for index in self._checkpointed_layers()
+        )
+
+    def _checkpointed_layers(self) -> set[int]:
+        # A layer that takes no checkpoint runs no first pass through this state: neither tier stands behind it, and
+        # nothing checks it.
+        return {index for index, ref in enumerate(self._layers) if getattr(ref(), "gradient_checkpointing", False)}
 
     def register_structure_reader(self, reader: Callable[[], bool]) -> None:
         """``reader``, a bound method held weakly, answers at each forward's start whether its owner reads that
@@ -1043,28 +1061,22 @@ class FirstPassGraphs:
             return "under autocast"
         if not isinstance(positions, torch.Tensor) or positions.dim() != 2:
             return "no [rows, seq] position ids"
-        layers = [ref() for ref in self._layers]
-        if any(found is None for found in layers):
+        if any(ref() is None for ref in self._layers):
             return "a decoder layer is gone"
-        # The positions first, with the last walk's kernel sizes: a packed row costs no walk.
-        reason = self._positions_reason(positions)
-        if reason is not None:
-            self._unwalked = True
-            return reason
-        kernel_sizes = self.kernel_sizes
-        reason = self._structure_reason(layers)
-        if reason is not None or self.kernel_sizes == kernel_sizes:
-            return reason
-        return self._positions_reason(positions)
-
-    def _structure_reason(self, layers: list[nn.Module]) -> str | None:
-        """What a replay would skip or misread in the layers' modules. Every forward walks them and reads each gate
-        live (hooks, dropout, bias balancing, the family, merged or disabled adapters, the convolutions' kernel
-        sizes); the modules, their attributes and tensors are compared with the survey, which a change of any of them
-        takes again, dropping the graphs when its fingerprint moved."""
         if any(getattr(torch.nn.modules.module, name) for name in _GLOBAL_HOOK_DICTS):
             return "a global module hook"
-        modules = _modules_under(layers)
+        # With the layers' last kernel sizes; a layer whose sizes moved checks the positions again at its call.
+        reason = self._positions_reason(positions)
+        self._unwalked = reason is not None
+        return reason
+
+    def _layer_reason(self, index: int) -> str | None:
+        """At the layer's first call in a forward, before any graph of it replays: what a replay would skip or misread
+        in its modules. It reads each gate live (hooks, dropout, bias balancing, the family, merged or disabled
+        adapters, the convolutions' kernel sizes) and compares the modules, their attributes and tensors with the
+        layer's survey, which a change of any of them takes again, dropping every graph when its fingerprint moved.
+        A graph depends on its own layer's modules alone, so the layers before it keep what they replayed."""
+        modules = _modules_under([self._layers[index]()])
         kernel_sizes = set()
         for module in modules:
             attributes = module.__dict__
@@ -1097,17 +1109,57 @@ class FirstPassGraphs:
                 kernel_sizes.add(kernel_size)
             if "merged_adapters" in attributes and (module.merged or module.disable_adapters):
                 return "a merged or disabled adapter"
-        self.kernel_sizes = tuple(sorted(kernel_sizes))
-        if self.survey is None or not self.survey.holds(modules):
-            self._resurvey(modules)
-        return self.survey.reason
+        if frozenset(kernel_sizes) != self._layer_kernels[index]:
+            self._layer_kernels[index] = frozenset(kernel_sizes)
+            self.kernel_sizes = tuple(sorted(frozenset().union(*self._layer_kernels)))
+            positions = _forward.current.positions() if _forward.current.positions is not None else None
+            reason = self._positions_reason(positions) if positions is not None else None
+            if reason is not None:
+                return reason
+        survey = self.layer_surveys[index]
+        if survey is None:
+            # Surveyed after this call instead (:meth:`_first_survey`): no graph of the layer exists before it.
+            return None
+        if not survey.holds(modules):
+            survey = self._resurvey(index, modules)
+        return survey.reason
 
-    def _resurvey(self, modules: list[nn.Module]) -> None:
-        survey = _Survey(modules)
-        self.surveys += 1
-        if self.survey is not None and survey.fingerprint != self.survey.fingerprint and self.planner.graphs:
-            self._drop_graphs("the layers' modules, their attributes or their tensors changed")
-        self.survey = survey
+    def _first_survey(self, index: int) -> str | None:
+        """A layer's first survey, after its first call, so the attributes its forward sets on its own modules at that
+        call are in it. Returns what the survey finds against graphs."""
+        survey = _Survey(_modules_under([self._layers[index]()]))
+        self.layer_surveys[index] = survey
+        return survey.reason
+
+    def _refuse_forward(self, reason: str) -> None:
+        """From this call on, the forward runs eager; the recompute's graphs read the same verdict."""
+        self.current["structure"] = reason
+        self.current["reason"] = self.current["reason"] or reason
+        self.planner.broken = True
+        self._warn_refusal(reason)
+
+    def _warn_refusal(self, reason: str) -> None:
+        # Once per reason: a recipe that packs rows refuses every forward, as the other structural gates do.
+        if is_global_main_process():
+            warn_once(
+                logger,
+                _warned,
+                ("structure", reason),
+                "Inkling-2-Mini's layer calls run upstream's path, without the first-pass or recompute graphs, wherever "
+                "a forward is refused for this reason (warned once): %s.",
+                reason,
+            )
+
+    def _resurvey(self, index: int, modules: list[nn.Module]) -> _Survey:
+        survey, last = _Survey(modules), self.layer_surveys[index]
+        if last is not None:
+            self.surveys += 1
+            if survey.fingerprint != last.fingerprint:
+                self.fingerprint_version += 1
+                if self.planner.graphs:
+                    self._drop_graphs("the layers' modules, their attributes or their tensors changed")
+        self.layer_surveys[index] = survey
+        return survey
 
     def _positions_reason(self, positions: torch.Tensor) -> str | None:
         """Packed documents and restarting rows run upstream's path: the convolutions' taps and the restart check read
@@ -1120,9 +1172,37 @@ class FirstPassGraphs:
         return None
 
     def run(self, layer: nn.Module, upstream, args: tuple, kwargs: dict):
-        """The layer's first-pass call: eager, captured then replayed, or replayed, as the planner says."""
-        inputs = CallInputs(args, kwargs)
+        """The layer's first-pass call: its layer checked at its first call in the forward, then eager, captured then
+        replayed, or replayed, as the planner says; in a forward that runs no graph of this tier, upstream's call."""
         index = self._index.get(id(layer))
+        surveying = False
+        if index in self._unchecked and self.current["structure"] is None:
+            self._unchecked.discard(index)
+            reason = self._layer_reason(index)
+            if reason is not None:
+                self._refuse_forward(reason)
+            surveying = reason is None and self.layer_surveys[index] is None
+            if reason is None and not surveying:
+                self.clean_layers.add(index)
+        if not self._runs_graphs:
+            out = upstream(layer, *args, **kwargs)
+        elif self.current["structure"] is not None:
+            # From the layer found against graphs on, upstream's call outside the planner, as a forward refused at its
+            # start runs: no sight counted, and no call refused for what the gate itself does (dropout's draws).
+            self.current["eager"] += 1
+            out = upstream(layer, *args, **kwargs)
+        else:
+            out = self._call(layer, upstream, args, kwargs, index)
+        if surveying:
+            reason = self._first_survey(index)
+            if reason is not None:
+                self._refuse_forward(reason)
+            else:
+                self.clean_layers.add(index)
+        return out
+
+    def _call(self, layer: nn.Module, upstream, args: tuple, kwargs: dict, index: int | None):
+        inputs = CallInputs(args, kwargs)
         if index is None or inputs.unsupported is not None:
             self.planner.broken = True
             return self._eager(layer, upstream, inputs, None, inputs.unsupported or "a layer of another model")
@@ -1428,10 +1508,13 @@ class FirstPassGraphs:
         self._count_recapture()
 
     def _drop_graphs(self, reason: str) -> None:
-        # Before any call of the forward replays (at its start, or after the first layer's call of a forward its
-        # position ids refused): the pools go at a later forward's start, once nothing they handed out lives.
+        # At a layer's check, before any call of it replays (its first call, or after the first layer's call of a
+        # forward its position ids refused): the pools go at a later release, once nothing they handed out lives.
         self._retire_pools()
         self.planner.seen.clear()
+        # The calls this forward replayed before the drop count as seen once, so the next forward captures every call
+        # again, as after a drop at a forward's start.
+        self.planner.seen.update(self.replayed)
         self._count_recapture()
         if is_global_main_process():
             warn_once(
