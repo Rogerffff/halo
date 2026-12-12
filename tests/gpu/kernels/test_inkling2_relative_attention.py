@@ -5,7 +5,8 @@ attention call of the tiny Inkling-2-Mini model; its output and input gradients 
 over short, padded, packed, windowed, global, frozen and several-row calls, and so do the tiny model's logits and
 gradients; the relative-logit gradient is zero wherever no score reaches it; a batch in one call gives each row
 alone, and a repeat the same bits; the sink scaling on its two launches is torch's chain's in every bit and stride;
-after the load-time warm-up no call compiles or warns. ``--part timing``: on Mini's call shapes, a layer call no
+after the load-time warm-up no call compiles or warns, nor do the training steps of the tiny Mini model in the 1-GPU
+LoRA recipe's form, warmed as a load warms it. ``--part timing``: on Mini's call shapes, a layer call no
 slower than on FlexAttention and peaking no higher, each stage's time beside FlexAttention's, the kernels of a
 profiled layer call on each path, and the sink scaling's time on its launches and on torch's ops."""
 
@@ -22,8 +23,11 @@ from typing import NamedTuple
 from unittest import mock
 
 import torch
+import triton
+from peft import LoraConfig, get_peft_model
 from torch._dynamo.utils import counters as dynamo_counters
 from torch.nn.attention.flex_attention import AuxRequest
+from trl.trainer.utils import entropy_from_logits
 
 from halo.hardware import is_hopper_gpu
 from halo.kernels import inkling2_relative_attention as kernel
@@ -35,6 +39,9 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.inkling2_recompute_graphs import find_recompute_graphs
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.kernel_warmups import warm_registered_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
 from tests.common.rank_log import log
@@ -42,6 +49,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 DEV = "cuda"
 KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
+SINK = "HALO_INKLING2_SINK_SCALE_KERNEL"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's attention, and of the tiny Mini model's.
 MINI = (24, 8, 128, 1024)
 TINY = (4, 2, 32, 16)
@@ -128,6 +136,40 @@ _COUNTED_PATHS = {
 _SINK_SHAPES = ((1, 1024, 1024), (5, 1025, 1025), (2, 129, 37), (1, 129, 1))
 # Batches and lengths a run may send after the warm-up: off and on the tile edge, past the extent, one row and many.
 _WARMED_SHAPES = ((1, 1), (3, 63), (2, 129), (5, 1000), (16, 1024), (3, 1025), (2, 1500), (1, 3000), (1, 8192))
+# The tiny Mini model of the training-step check and of its unwarmed control: head counts no other check runs, so
+# every binary of theirs is their own.
+_STEP_SHAPES = {
+    "warmed": {"heads": 6, "kv_heads": 3, "window": 32, "extent": 64},
+    "control": {"heads": 8, "kv_heads": 2, "window": 64, "extent": 128},
+}
+# The 1-GPU LoRA recipe's targets, on the tiny Mini model's text tower.
+LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
+# Step 1 runs both graph tiers eager, step 2 captures them and step 3 replays them.
+TRAINING_STEPS = 3
+# A multiple of 16, as the recipes' rows are: the warm-up's rows are odd, so a kernel that specialized on the length
+# would select another binary here.
+STEP_LENGTH = 256
+TRL_ENTROPY_KERNEL = "trl.kernels.logprob_entropy._forward_kernel"
+# The Triton kernels step 1 may compile or load past the load-time warm-ups, each loaded in the 1-GPU recipe's step 1
+# as well: TRL's entropy kernel, which the SFT metrics run, and Halo's MoE routing and permutation kernels, which the
+# expert layer warms at its first call (_warm_expert_kernels), inside step 1.
+STEP_ONE_KERNELS = frozenset(
+    {
+        TRL_ENTROPY_KERNEL,
+        "halo.kernels.moe_route_sort._histogram_kernel",
+        "halo.kernels.moe_route_sort._scan_kernel",
+        "halo.kernels.moe_route_sort._place_kernel",
+        "halo.kernels.moe_permute._gather_reduce_kernel",
+        "halo.kernels.moe_permute._weighted_unpermute_bwd_kernel",
+    }
+)
+_WARMED_KERNELS = (
+    kernel._forward_kernel,
+    kernel._delta_kernel,
+    kernel._backward_kernel,
+    kernel._sink_scale_kernel,
+    kernel._sink_scale_backward_kernel,
+)
 
 
 @contextlib.contextmanager
@@ -442,18 +484,14 @@ def check_repeat_gives_the_same_bits(metrics: dict) -> None:
     assert not differ, f"a repeat changed {differ}"
 
 
-def _binaries() -> int:
+def _cached_keys() -> dict[str, frozenset]:
+    """Each warmed kernel's binaries on this device, by its specialization key."""
     device = torch.cuda.current_device()
-    return sum(
-        len(fn.device_caches[device][0])
-        for fn in (
-            kernel._forward_kernel,
-            kernel._delta_kernel,
-            kernel._backward_kernel,
-            kernel._sink_scale_kernel,
-            kernel._sink_scale_backward_kernel,
-        )
-    )
+    return {fn.fn.__name__: frozenset(fn.device_caches[device][0]) for fn in _WARMED_KERNELS}
+
+
+def _binaries() -> int:
+    return sum(len(keys) for keys in _cached_keys().values())
 
 
 def check_warmed_calls_compile_nothing(metrics: dict) -> None:
@@ -490,6 +528,168 @@ def check_warmed_calls_compile_nothing(metrics: dict) -> None:
     assert control and control_noted, "control: an unwarmed extent compiled or noted nothing, so the count is blind"
     assert compiled == 0 and graphs_added == 0, f"warmed calls compiled {compiled} binaries and {graphs_added} graphs"
     assert not noted, f"warmed calls noted variants the warm-up did not register: {sorted(noted)}"
+
+
+@contextlib.contextmanager
+def _compiled_triton_kernels():
+    """Within: ``module.name`` of each Triton kernel that compiles or loads a binary this process lacks, in order,
+    from Triton's JIT cache hook."""
+    runtime = triton.knobs.runtime
+    previous = runtime.jit_cache_hook
+    compiled: list[str] = []
+
+    def hook(*args, **kwargs):
+        info = kwargs.get("fn")
+        module = getattr(info, "module", None)
+        compiled.append(f"{getattr(module, '__name__', module)}.{getattr(info, 'name', info)}")
+        return previous(*args, **kwargs) if previous is not None else None
+
+    runtime.jit_cache_hook = hook
+    try:
+        yield compiled
+    finally:
+        runtime.jit_cache_hook = previous
+
+
+def _step_model(shape: dict, *, warm: bool):
+    """The tiny Inkling-2-Mini model in bf16 with ``shape``'s heads, sliding window and relative extent: warmed as a
+    load warms it, both graph tiers set, when ``warm``; then adapted as the 1-GPU LoRA recipe adapts it, with
+    reentrant checkpointing, as the trainer sets them past the load."""
+    heads, kv_heads = shape["heads"], shape["kv_heads"]
+    overrides = {
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "swa_num_attention_heads": heads,
+        "swa_num_key_value_heads": kv_heads,
+        "sliding_window_size": shape["window"],
+        "rel_extent": shape["extent"],
+    }
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES[MINI_FAMILY], overrides=overrides).to(DEV, torch.bfloat16)
+    excite_messages(model)
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    if warm:
+        warm_registered_kernels(model)
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=LORA_TARGETS))
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.train()
+    return model
+
+
+def _packed_row(vocab: int) -> dict:
+    """One row of two documents with a padded tail, as the recipe packs them, ``STEP_LENGTH`` tokens long."""
+    first_document = STEP_LENGTH // 3
+    generator = torch.Generator(device=DEV).manual_seed(1)
+    input_ids = torch.randint(3, vocab, (1, STEP_LENGTH), device=DEV, generator=generator)
+    position_ids = torch.cat([torch.arange(first_document), torch.arange(STEP_LENGTH - first_document)]).unsqueeze(0)
+    attention_mask = torch.ones(1, STEP_LENGTH, dtype=torch.long, device=DEV)
+    attention_mask[:, -7:] = 0
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "position_ids": position_ids.to(DEV),
+        "use_cache": False,
+    }
+
+
+def _training_step(model, batch: dict, optimizer) -> None:
+    """A step in the SFT trainer's order: the forward, the loss, the metrics' entropy of the logits without
+    gradients, the backward and the optimizer step."""
+    logits = model(**batch).logits
+    loss = logits.float().square().mean()
+    with torch.no_grad():
+        entropy_from_logits(logits[:, :-1])
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+
+def _train(model, steps: int) -> list[list[str]]:
+    """``steps`` training steps on one packed row: the Triton kernels each compiled or loaded, by module."""
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+    batch = _packed_row(model.config.vocab_size)
+    compiled_by_step = []
+    for _ in range(steps):
+        with _compiled_triton_kernels() as compiled:
+            _training_step(model, batch, optimizer)
+            torch.cuda.synchronize()
+        compiled_by_step.append(compiled)
+    return compiled_by_step
+
+
+@functools.cache
+def _step_runs() -> dict:
+    """The training-step checks' two arms, with the kernel and the sink scaling on: the binaries each of the five
+    kernels gained in the warmed model's load-time warm-ups and in its ``TRAINING_STEPS`` steps, the Triton kernels
+    each step compiled or loaded, the Dynamo graphs the steps compiled and its recompute tier's counts; and the
+    binaries each kernel gained in one step of the control, shaped otherwise and not warmed."""
+    with flag(KERNEL, "1"), flag(SINK, "1"):
+        before = _cached_keys()
+        model = _step_model(_STEP_SHAPES["warmed"], warm=True)
+        warmed = _cached_keys()
+        graphs = dynamo_counters["stats"]["unique_graphs"]
+        compiled_by_step = _train(model, TRAINING_STEPS)
+        graphs_added = dynamo_counters["stats"]["unique_graphs"] - graphs
+        trained = _cached_keys()
+        state = find_recompute_graphs(model)
+        tiers = "none set" if state is None else {key: state.counts()[key] for key in ("plans", "refused", "disabled")}
+        del model
+        control_before = _cached_keys()
+        _train(_step_model(_STEP_SHAPES["control"], warm=False), 1)
+        control = _cached_keys()
+    torch.cuda.empty_cache()
+    return {
+        "warm_added": {name: len(warmed[name] - before[name]) for name in warmed},
+        "step_added": {name: sorted(map(str, trained[name] - warmed[name])) for name in trained},
+        "control_added": {name: len(control[name] - control_before[name]) for name in control},
+        "compiled_by_step": compiled_by_step,
+        "graphs_added": graphs_added,
+        "tiers": tiers,
+    }
+
+
+def check_training_steps_compile_nothing_past_the_warm_up(metrics: dict) -> None:
+    """The tiny Inkling-2-Mini model in the 1-GPU LoRA recipe's form (bf16, its attention adapted, reentrant
+    checkpointing, both graph tiers), warmed as a load warms it: three training steps on a packed row whose length is
+    a multiple of 16, where the warm-up's rows are odd, each with the SFT metrics' entropy, add no binary to the
+    relative-attention and sink-scaling kernels and compile no Dynamo graph; step 1 compiles or loads no Triton kernel
+    off
+    ``STEP_ONE_KERNELS``, and the later steps none of Halo's. Every Triton kernel the steps compile or load is logged
+    by module. Red here is the product's: a binary or a kernel the load-time warm-ups left to the steps."""
+    runs = _step_runs()
+    compiled_by_step, step_added, graphs_added = runs["compiled_by_step"], runs["step_added"], runs["graphs_added"]
+    added = sum(len(keys) for keys in step_added.values())
+    off_list = sorted(set(compiled_by_step[0]) - STEP_ONE_KERNELS)
+    halo_later = sorted({name for compiled in compiled_by_step[1:] for name in compiled if name.startswith("halo.")})
+    metrics["binaries_added_by_training_steps"] = added
+    metrics["graphs_added_by_training_steps"] = graphs_added
+    metrics["kernels_compiled_by_training_steps"] = sum(len(compiled) for compiled in compiled_by_step)
+    # TRL's entropy kernel, which the SFT metrics run, shares the relative-attention forward's name.
+    metrics["trl_entropy_kernel_in_step_1"] = float(TRL_ENTROPY_KERNEL in compiled_by_step[0])
+    log(
+        f"  {TRAINING_STEPS} training steps added {added} binaries and {graphs_added} graphs; recompute graphs: "
+        f"{runs['tiers']}"
+    )
+    for step, compiled in enumerate(compiled_by_step, start=1):
+        log(f"  Triton kernels step {step} compiled or loaded: {compiled}")
+    assert not added, f"the training steps added binaries past the warm-up: {step_added}"
+    assert not graphs_added, f"the training steps compiled {graphs_added} Dynamo graphs past the warm-up"
+    assert not off_list, f"step 1 compiled or loaded Triton kernels off STEP_ONE_KERNELS: {off_list}"
+    assert not halo_later, f"steps past the first compiled or loaded Halo's Triton kernels: {halo_later}"
+
+
+def check_the_warm_up_compiles_what_a_step_takes(metrics: dict) -> None:
+    """The training-step check's control: one step of the tiny Mini model shaped otherwise and not warmed adds a
+    binary to each of the five kernels, so that check's count is not blind to any of them, and as many to each as the
+    warm-up compiled for the warmed model, so the warm-up compiles what a step takes and no more. Red here, with the
+    training-step check green, is this check's expectation of a step's binaries, not a binary the steps compiled."""
+    runs = _step_runs()
+    warm_added, control_added = runs["warm_added"], runs["control_added"]
+    metrics["control_matches_the_warm_up"] = float(control_added == warm_added)
+    log(f"  the warm-up compiled {warm_added}; an unwarmed step compiled {control_added}")
+    blind = sorted(name for name, count in control_added.items() if not count)
+    assert not blind, f"control: an unwarmed step compiled nothing of {blind}, so the count is blind there"
+    assert control_added == warm_added, f"a step takes {control_added} binaries per kernel, the warm-up {warm_added}"
 
 
 def check_binaries_carry_the_pinned_configuration(metrics: dict) -> None:
@@ -971,6 +1171,14 @@ def run(ctx) -> dict:
         return {"checks": checks, "metrics": metrics}
     # The warm-up check first: an earlier check's calls would compile the signature before it counts.
     record_check(checks, "warmed_calls_compile_nothing", lambda: check_warmed_calls_compile_nothing(metrics))
+    record_check(
+        checks,
+        "training_steps_compile_nothing_past_the_warm_up",
+        lambda: check_training_steps_compile_nothing_past_the_warm_up(metrics),
+    )
+    record_check(
+        checks, "the_warm_up_compiles_what_a_step_takes", lambda: check_the_warm_up_compiles_what_a_step_takes(metrics)
+    )
     record_check(
         checks, "mini_calls_take_the_kernel_by_the_flag", lambda: check_mini_calls_take_the_kernel_by_the_flag(metrics)
     )

@@ -2,11 +2,14 @@
 Inkling-2-Mini's calls reach it on Hopper for inputs it takes unless ``HALO_INKLING2_ATTENTION_KERNEL`` is off, and
 FlexAttention otherwise, Inkling 2's never, and inputs its entry refuses with one warning; its calls take the whole
 batch up to the block masks' 32-bit build, the tensors on its binaries' alignment; the warm-up runs it and registers its
-signature where Mini's calls will run it, and says why where they do not."""
+signature where Mini's calls will run it, says why where they do not, and launches exactly the binaries a training
+step of the tiny Mini model launches, its recompute's among them."""
 
 from __future__ import annotations
 
+import collections
 import hashlib
+import inspect
 import logging
 import re
 from pathlib import Path
@@ -18,11 +21,20 @@ import torch
 import torch._inductor as inductor
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from peft import LoraConfig, get_peft_model
 from torch.nn.attention import flex_attention as flex_attention_module
 
 from halo.kernels import inkling2_relative_attention as relative_kernel
 from halo.models.attention import inkling2_relative_flex as attention
-from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    inkling2_relative_flex_attention,
+    register_inkling2_relative_flex,
+)
+from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.inkling2 import excite_messages
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
@@ -30,6 +42,16 @@ SINK = "HALO_INKLING2_SINK_SCALE_KERNEL"
 # Inkling-2-Mini's query and key-value heads, head width and relative extent, and the sliding window.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 24, 8, 128, 1024
 WINDOW = 1024
+# The 1-GPU LoRA recipe's targets, on the tiny Mini model's text tower.
+LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
+# The kernels whose binaries the load-time warm-up compiles.
+WARMED_KERNELS = (
+    "_forward_kernel",
+    "_delta_kernel",
+    "_backward_kernel",
+    "_sink_scale_kernel",
+    "_sink_scale_backward_kernel",
+)
 
 
 def _module(cls):
@@ -632,6 +654,99 @@ def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signa
         )
     ]
     assert registered == (expected if on_kernel else []), registered
+
+
+def _binary(jit, args: tuple, options: dict) -> tuple:
+    """The binary a launch selects, as Triton keys it: each tensor's dtype and whether its pointer is 16-byte aligned,
+    each specialized integer as 1, a multiple of 16 or neither, each runtime integer by whether it fits 32 bits, then
+    the constexprs and launch options."""
+    names = list(inspect.signature(jit.fn).parameters)
+    runtime = {names[arg] if isinstance(arg, int) else arg for arg in jit.do_not_specialize or ()}
+    key = []
+    for name, value in zip(names, args, strict=False):
+        if isinstance(value, torch.Tensor):
+            key.append((name, value.dtype, value.data_ptr() % 16 == 0))
+        elif name in runtime:
+            key.append((name, "i32" if -(2**31) <= value < 2**31 else "i64"))
+        else:
+            key.append((name, "1" if value == 1 else "16k" if value % 16 == 0 else "other"))
+    return jit.fn.__name__, tuple(key), tuple(sorted(options.items()))
+
+
+class _Launches:
+    """Stand-ins for the warmed kernels: each launch's :func:`_binary` under the phase running, and the launches a
+    backward ran (a reentrant checkpoint's recompute among them)."""
+
+    def __init__(self, monkeypatch):
+        self.phase = ""
+        self.binaries: dict[str, set] = collections.defaultdict(set)
+        self.in_backward: collections.Counter = collections.Counter()
+        for name in WARMED_KERNELS:
+            monkeypatch.setattr(relative_kernel, name, self._stand_in(getattr(relative_kernel, name)))
+
+    def _stand_in(self, jit):
+        launches = self
+
+        class StandIn:
+            def __getitem__(self, grid):
+                def launch(*args, **options):
+                    launches.binaries[launches.phase].add(_binary(jit, args, options))
+                    if torch._C._current_graph_task_id() != -1:
+                        launches.in_backward[jit.fn.__name__] += 1
+
+                return launch
+
+        return StandIn()
+
+
+def _step_rows(vocab: int, rows: int, length: int) -> dict:
+    """A training step's rows, the last with a padded tail: one row packs two documents, as the recipe packs them;
+    several rows hold one document each."""
+    input_ids = torch.randint(3, vocab, (rows, length), generator=torch.Generator().manual_seed(rows * length))
+    attention_mask = torch.ones(rows, length, dtype=torch.long)
+    attention_mask[-1, -7:] = 0
+    batch = {"input_ids": input_ids, "attention_mask": attention_mask, "use_cache": False}
+    if rows == 1:
+        first_document = length // 3
+        batch["position_ids"] = torch.cat([torch.arange(first_document), torch.arange(length - first_document)])[None]
+    return batch
+
+
+def test_the_warmup_takes_the_binaries_a_mini_step_takes_and_no_other(monkeypatch):
+    """Over two LoRA steps of the tiny Inkling-2-Mini model as the 1-GPU recipe runs it (bf16, reentrant
+    checkpointing, padded tails), one on a packed row of 200 tokens and one on two rows of 256, a length off the
+    multiples of 16 and one on them (the warm-up's rows are odd), the relative-attention and sink-scaling kernels
+    launch exactly the binaries the load-time warm-up launched, as Triton keys them: the recompute's forward, inside
+    the backward, takes the first pass's binary. Red when the warm-up leaves out a binary a step takes, or launches one
+    no step takes."""
+    _on_hopper(monkeypatch)
+    monkeypatch.setattr(relative_kernel, "relative_attention_unsupported", lambda *args: None)
+    # The CPU stands in for CUDA, which takes the launches.
+    monkeypatch.setattr(attention, "sink_scale", relative_kernel._SinkScale.apply)
+    for name in (KERNEL, ONE_CALL, SINK):
+        monkeypatch.delenv(name, raising=False)
+    launches = _Launches(monkeypatch)
+    apply_inkling2_patches()
+    register_inkling2_relative_flex()
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(torch.bfloat16)
+    excite_messages(model)
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    launches.phase = "warm-up"
+    attention.warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=LORA_TARGETS))
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.train()
+    launches.phase = "step"
+    for rows, length in ((1, 200), (2, 256)):
+        model(**_step_rows(model.config.vocab_size, rows, length)).logits.float().square().mean().backward()
+    assert launches.in_backward["_forward_kernel"], "no forward ran in the backward: the steps recomputed nothing"
+    step, warmed = launches.binaries["step"], launches.binaries["warm-up"]
+    assert {binary[0] for binary in step} == set(WARMED_KERNELS), sorted({binary[0] for binary in step})
+    assert step == warmed, (
+        f"binaries the step took and the warm-up did not: {sorted(step - warmed)}; binaries the warm-up took and the "
+        f"step did not: {sorted(warmed - step)}"
+    )
 
 
 def test_the_kernel_flag_is_read_through_env_flag(monkeypatch):
