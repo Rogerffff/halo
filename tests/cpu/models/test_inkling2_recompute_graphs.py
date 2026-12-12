@@ -8,8 +8,11 @@ the walk both knobs off skip, and the state going with its model. The CUDA graph
 import copy
 import functools
 import gc
+import logging
+import re
 import sys
 import weakref
+from collections import Counter
 
 import pytest
 import torch
@@ -132,6 +135,12 @@ def _knobs_on(monkeypatch):
     monkeypatch.setenv(FIRST_PASS_KNOB, "1")
 
 
+@pytest.fixture(autouse=True)
+def _own_run_summaries(monkeypatch):
+    """A table of exit summaries per test: a load step registers its state in it for the process's exit."""
+    monkeypatch.setattr(fpg, "_run_summaries", {})
+
+
 @pytest.fixture
 def reference(monkeypatch):
     """The recompute knob-off run of a scenario (the first pass's graphs on in both), by its arguments."""
@@ -166,6 +175,304 @@ def test_steps_replay_every_recompute_from_the_second_step_in_the_knob_off_bits(
     forwards = _forwards(state)
     assert forwards[0]["replays"] == 0 and forwards[0]["eager"] == {fpg.FIRST_SIGHT: CALLS}, forwards[0]
     assert forwards[1]["captures"] == CALLS and all(f["replays"] == CALLS and not f["eager"] for f in forwards[1:])
+
+
+# The recompute's status line, its counts in order: recomputes replayed, recomputes, plans held.
+_WHOLE_REPLAY = re.compile(
+    r"recompute graphs replay a whole backward: (\d+) of (\d+) layer recomputes replayed, (\d+) plans"
+)
+
+
+def _whole_replays(caplog) -> list[tuple[int, int, int]]:
+    return [tuple(map(int, m.groups())) for r in caplog.records if (m := _WHOLE_REPLAY.search(r.getMessage()))]
+
+
+def test_the_first_backward_that_replays_every_recompute_is_told_once_per_shape(caplog):
+    """Two shapes, four steps each: each shape's first backward whose sixteen recomputes all replay plans captured
+    before its forward (its third, after a first sight and the capturing forward) is told once, at the next forward's
+    start, with its counts and the plans held; later backwards are not told again. Red if a backward that captured or
+    recomputed eager is told, or the line repeats."""
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    _, state = _states(model)
+    told = []
+    _train(
+        model,
+        9,
+        batch=lambda step: _batch(step, length=11 if step < 4 else 13),
+        between=lambda step, model: told.append(len(_whole_replays(caplog))),
+    )
+    assert _whole_replays(caplog) == [(CALLS, CALLS, CALLS), (CALLS, CALLS, CALLS)], caplog.text
+    # Told at the fourth and the eighth forward's start: after each shape's third backward, its first whole replay.
+    assert told == [0, 0, 0, 0, 1, 1, 1, 1, 2], told
+    assert len(state.whole_calls) == 2
+
+
+def test_no_backward_is_told_once_the_graphs_stopped(caplog):
+    """Three steps, the third backward a whole replay, then the graphs turned off before the fourth forward, which
+    would tell it: no line goes out, then or later. Red if a stopped tier still tells a whole replay."""
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    _, state = _states(model)
+    _train(model, 3)
+    assert [f["replays"] for f in _every_forward(state)] == [0, CALLS, CALLS], _every_forward(state)
+    state.disable("stopped for the test")
+    _train(model, 3)
+    assert not _whole_replays(caplog), caplog.text
+
+
+@pytest.mark.parametrize("held", ["knob off", "hook", "disabled", "one layer draws"])
+def test_no_backward_that_recomputes_eager_is_told(monkeypatch, caplog, held):
+    """The knob off, a hook on a submodule from the first step, the graphs turned off before training, or the fourth
+    layer's MLP drawing random numbers (its recomputes refused, every other one replaying): no backward replays every
+    recompute, and no status line is written. Red if the line goes out for a backward the graphs did not run whole."""
+    caplog.set_level("INFO", logger=rcg.__name__)
+    if held == "knob off":
+        monkeypatch.setenv(KNOB, "0")
+    model = _model()
+    if held == "hook":
+        _decoder_layers(model)[3].mlp.register_forward_hook(lambda module, args, out: None)
+    if held == "one layer draws":
+        _decoder_layers(model)[3].mlp = _Noisy(_decoder_layers(model)[3].mlp)
+    _, state = _states(model)
+    if held == "disabled":
+        state.disable("stopped for the test")
+    _train(model, 5)
+    assert not _whole_replays(caplog) and not state.whole_calls, caplog.text
+
+
+def _tally(state) -> tuple:
+    """The run's passes, whole replays, captured, eager, refused, the first whole replay's number."""
+    tally = state.tally.resolve_with_open_pass()
+    return tuple(getattr(tally, name) for name in ("passes", "whole", "captured", "eager", "refused", "first_whole"))
+
+
+def _log_summaries(first, state) -> list[str]:
+    """Both tiers' summary lines as the exit logs them."""
+    fpg.register_run_summary(first.tally, "first-pass graphs", "forward", fpg.logger)
+    fpg.register_run_summary(state.tally, "recompute graphs", "backward", rcg.logger)
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    for name in (fpg.__name__, rcg.__name__):
+        logging.getLogger(name).addHandler(handler)
+    try:
+        fpg._log_run_summaries()
+    finally:
+        for name in (fpg.__name__, rcg.__name__):
+            logging.getLogger(name).removeHandler(handler)
+    return sorted(line for line in lines if "over this run" in line)
+
+
+def _lost(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "no longer replay a whole" in r.getMessage()]
+
+
+def test_a_setting_changed_after_whole_replays_warns_in_each_tier_and_counts_in_the_tally(monkeypatch, caplog):
+    """Nine steps of one shape, a ``HALO_`` setting the calls' keys hold changed before the sixth forward: that
+    forward's calls and recomputes are new structures, so both tiers run it eager and capture at the seventh. Each tier
+    warns once that a shape it replayed whole no longer is, naming the sixth pass with none of its sixteen replayed,
+    and each tally counts two eager passes, two captures and five whole replays. Red if a tier stops replaying after
+    its first whole replay in silence."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    first, state = _states(model)
+
+    def between(step, model):
+        monkeypatch.setenv("HALO_TEST_RECOMPUTE_SETTING", "b" if step >= 5 else "a")
+
+    _train(model, 9, between=between)
+    lost = _lost(caplog)
+    assert len(lost) == 2, lost
+    assert any(f"forward 6, 0 of {CALLS} layer calls replayed" in line for line in lost), lost
+    assert any(f"backward 6, 0 of {CALLS} layer recomputes replayed over 1 forwards" in line for line in lost), lost
+    assert _tally(first) == _tally(state) == (9, 5, 2, 2, 0, 3), (
+        _tally(first),
+        _tally(state),
+    )
+
+
+def test_a_run_tallies_its_backwards(caplog):
+    """Four steps of one shape: the first backward recomputes eager, the second replays plans its forward's start
+    captured, the third and fourth replay whole; no warning. Red if a backward is miscounted."""
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    _, state = _states(model)
+    _train(model, 4)
+    assert _tally(state) == (4, 2, 1, 1, 0, 3), _tally(state)
+    assert not _lost(caplog), caplog.text
+
+
+def test_two_shapes_in_turns_of_two_steps_log_what_each_tier_replays(monkeypatch, caplog):
+    """Shapes A, A, B, B and so on for eighteen steps. Each shape change retires the first pass's pools and drops the
+    recompute's plans, so in each pair the first forward captures and the second replays whole in the first pass,
+    while the recompute's first backward runs eager and its second replays what its forward's start captured: it never
+    replays a whole backward. The first pass tells A at its sixth forward and B at its eighth, then warns once for
+    each, at their next pair; the change at the seventeenth forward spends both tiers' budgets and they stop, so the
+    last two forwards are refused. The summaries read so. Red if alternating shapes change any of these lines or
+    counts."""
+    monkeypatch.setattr(fpg, "_warned", set())
+    monkeypatch.setattr(rcg, "_warned", set())
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    first, state = _states(model)
+    _train(model, 18, batch=lambda step: _batch(step, length=11 if step // 2 % 2 == 0 else 13))
+    told = [r.getMessage() for r in caplog.records if "graphs replay a whole" in r.getMessage()]
+    assert len(told) == 2 and all(line.startswith("Inkling-2-Mini's first-pass graphs") for line in told), told
+    lost = _lost(caplog)
+    assert len(lost) == 2 and all(line.startswith("Inkling-2-Mini's first-pass graphs") for line in lost), lost
+    assert "forward 9, " in lost[0] and "forward 11, " in lost[1], lost
+    stops = [r.getMessage() for r in caplog.records if "stops replaying graphs" in r.getMessage()]
+    assert len(stops) == 2, stops
+    assert _tally(first) == (18, 6, 8, 2, 2, 6), _tally(first)
+    assert _tally(state) == (18, 0, 8, 8, 2, None), _tally(state)
+    summaries = _log_summaries(first, state)
+    assert summaries == [
+        "Inkling-2-Mini's first-pass graphs over this run: forwards 18, whole replays 6, captured 8, eager 2, "
+        "refused 2, first whole replay at forward 6.",
+        "Inkling-2-Mini's recompute graphs over this run: backwards 18, whole replays 0, captured 8, eager 8, "
+        "refused 2, first whole replay at backward none.",
+    ], summaries
+
+
+def test_two_forwards_before_one_backward_count_as_one_backward(caplog):
+    """Two forwards of one shape before each backward, four steps. The recompute counts each backward once, with both
+    forwards' recomputes: eager, captured, then two whole replays of thirty-two, told once and never warned. The first
+    pass replays only the first forward of each pair from the second step: the second's first call finds the first's
+    graph outputs alive and runs eager, and its later calls with it, which it warns once. Red if a forward without its
+    backward yet counts as a backward."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    first, state = _states(model)
+    for step in range(4):
+        one = model(**_batch(2 * step)).logits.float().square().mean()
+        two = model(**_batch(2 * step + 1)).logits.float().square().mean()
+        (one + 2 * two).backward()
+        model.zero_grad()
+    assert _tally(state) == (4, 2, 1, 1, 0, 3), _tally(state)
+    assert _whole_replays(caplog) == [(2 * CALLS, 2 * CALLS, CALLS)], caplog.text
+    assert _tally(first) == (8, 3, 1, 4, 0, 3), _tally(first)
+    lost = _lost(caplog)
+    assert len(lost) == 1 and f"forward 4, 0 of {CALLS} layer calls replayed" in lost[0], lost
+    assert f"{CALLS} eager (1 while a graph's output lived)" in lost[0], lost
+
+
+def test_one_then_two_forwards_per_backward_compare_per_forward(caplog):
+    """Four steps of one forward and its backward, then three of two forwards before one backward, one shape. The
+    recompute's first whole replay ran one forward's sixteen recomputes; each later backward runs two forwards'
+    thirty-two, which match it per forward: seven backwards, five whole, no recompute warning. Red if a backward's
+    forwards are miscounted, which would turn every later backward into a lost one."""
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    _, state = _states(model)
+    for step in range(7):
+        loss = model(**_batch(2 * step)).logits.float().square().mean()
+        if step >= 4:
+            loss = loss + model(**_batch(2 * step + 1)).logits.float().square().mean()
+        loss.backward()
+        model.zero_grad()
+    assert not [line for line in _lost(caplog) if "recompute graphs" in line], _lost(caplog)
+    assert _tally(state) == (7, 5, 1, 1, 0, 3), _tally(state)
+
+
+class _Opaque:
+    """A keyword value no graph can stand for."""
+
+
+def _first_pass_record(replays: int) -> dict:
+    return {"replays": replays, "captures": 0, "eager": 0, "eager_live": 0, "reason": None, "structure": None}
+
+
+def _recompute_record(replays: int) -> dict:
+    return {"replays": replays, "eager": Counter(), "captures": 0, "reused_inputs": 0, "reason": None}
+
+
+def test_a_whole_replay_of_other_calls_than_the_first_counts_eager_and_warns_per_forward(caplog):
+    """Closed passes of one shape, every counted call replayed: sixteen, then (the recompute) two forwards' thirty-two
+    in one backward, then fifteen. Only the last is no whole replay in each tier, counted eager and warned: fewer calls
+    than the first means a call reached no counter, while two forwards' recomputes in one backward are compared per
+    forward. Red if a pass that lost a call counts as whole or goes unwarned, or two forwards before one backward do."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    first, state = _states(_model())
+    first._close_pass(_first_pass_record(CALLS))
+    first._close_pass(_first_pass_record(CALLS - 1))
+    for forwards, replays in (({1}, CALLS), (set(), 0), ({2, 3}, 2 * CALLS), ({4}, CALLS - 1)):
+        state._recomputed = forwards
+        state._close_pass(_recompute_record(replays))
+    lost = _lost(caplog)
+    assert len(lost) == 2, lost
+    assert f"forward 2, {CALLS - 1} of {CALLS - 1} layer calls replayed ({CALLS} at its first" in lost[0], lost
+    assert (
+        f"backward 3, {CALLS - 1} of {CALLS - 1} layer recomputes replayed over 1 forwards ({CALLS} over 1" in lost[1]
+    )
+    assert _tally(first) == (2, 1, 0, 1, 0, 1) and _tally(state) == (3, 2, 0, 1, 0, 1), (_tally(first), _tally(state))
+
+
+@pytest.mark.parametrize("step", [5, 8])
+def test_a_call_that_reaches_no_counter_is_no_whole_replay_on_any_step(monkeypatch, caplog, step):
+    """Nine steps; at one step alone the last decoder layer reaches neither tier's state (as a later layer fed other
+    position ids would), so its first pass and recompute run upstream, uncounted, and fifteen of sixteen calls replay.
+    That pass counts as eager in both summaries, which read six whole replays, whether it is a middle step, which also
+    warns in each tier, or the last, which no later forward's start judges. Red if a pass with a call missing counts
+    as a whole replay."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    first, state = _states(model)
+    last = _decoder_layers(model)[-1]
+    bypass = {"on": False}
+    for module, name in ((fpg, "_state_of_call"), (rcg, "_state_of_first_pass")):
+        lookup = getattr(module, name)
+        monkeypatch.setattr(
+            module, name, lambda layer, kwargs, f=lookup: None if bypass["on"] and layer is last else f(layer, kwargs)
+        )
+
+    def between(at, model):
+        bypass["on"] = at == step
+
+    _train(model, 9, between=between)
+    lost = _lost(caplog)
+    assert len(lost) == (2 if step < 8 else 0) and all(f"{CALLS - 1} of {CALLS - 1}" in line for line in lost), lost
+    assert _log_summaries(first, state) == [
+        "Inkling-2-Mini's first-pass graphs over this run: forwards 9, whole replays 6, captured 1, eager 2, "
+        "refused 0, first whole replay at forward 3.",
+        "Inkling-2-Mini's recompute graphs over this run: backwards 9, whole replays 6, captured 1, eager 2, "
+        "refused 0, first whole replay at backward 3.",
+    ]
+
+
+@pytest.mark.parametrize("step", [2, 5])
+def test_a_forward_without_its_backward_counts_no_backward_and_warns_nothing(caplog, step):
+    """Nine forwards, one of them, before or after the first whole replay, left without a backward. The recompute
+    counts eight backwards, the forward that waited joining the next one, whose recomputes ran for one forward: no
+    backward is compared as two, so none warns, and six replay whole. The first pass counts its nine forwards. Red if
+    a forward whose recomputes never ran counts toward a backward's forwards."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    caplog.set_level("INFO", logger=rcg.__name__)
+    model = _model()
+    first, state = _states(model)
+    for at in range(9):
+        loss = model(**_batch(at)).logits.float().square().mean()
+        if at != step:
+            loss.backward()
+        del loss
+    assert not _lost(caplog), _lost(caplog)
+    assert _tally(first) == (9, 7, 1, 1, 0, 3) and _tally(state) == (8, 6, 1, 1, 0, 3), (_tally(first), _tally(state))
+
+
+def test_a_recompute_of_a_call_no_graph_supports_counts_eager():
+    """A keyword no graph supports reaches every layer call: the first pass runs them eager, and the recompute counts
+    each of their recomputes eager under that reason, so every backward is counted and none is whole. Red if such a
+    recompute runs uncounted, which would leave its backward waiting for one that never comes."""
+    model = _model()
+    first, state = _states(model)
+    _train(model, 3, batch=lambda step: {**_batch(step), "opaque": _Opaque()})
+    assert _tally(first) == _tally(state) == (3, 0, 0, 3, 0, None)
+    assert all(f["eager"] == {"opaque is a _Opaque": CALLS} for f in _every_forward(state)), _every_forward(state)
 
 
 def test_anomaly_detection_runs_every_recompute_eager_and_warns_once(monkeypatch, caplog):

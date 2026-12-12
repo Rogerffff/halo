@@ -9,7 +9,9 @@ before any replay; the pool goes with the model. On any other GPU: the knob chan
 
 import contextlib
 import gc
+import logging
 import os
+import re
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -144,16 +146,44 @@ def _pool(memory, handle) -> tuple[int, int]:
     return memory.pools().get(tuple(handle), (0, 0))
 
 
+# The recompute's status line, its counts in order: recomputes replayed, recomputes, plans held.
+_WHOLE_REPLAY = re.compile(
+    r"recompute graphs replay a whole backward: (\d+) of (\d+) layer recomputes replayed, (\d+) plans"
+)
+
+
+@contextlib.contextmanager
+def _whole_replays():
+    """The recompute's status lines written inside the block, as (replayed, recomputes, plans)."""
+    told = []
+    handler = logging.Handler()
+    handler.emit = lambda record: told.extend(
+        tuple(map(int, m.groups())) for m in [_WHOLE_REPLAY.search(record.getMessage())] if m
+    )
+    logging.getLogger(rcg.__name__).addHandler(handler)
+    try:
+        yield told
+    finally:
+        logging.getLogger(rcg.__name__).removeHandler(handler)
+
+
 def check_steps_replay_every_recompute(attention: str, kernel: str) -> None:
-    """Every recompute replayed from the second step, in the knob-off bits, the padding moving each step. Under the
-    flex attention F reads the first pass's block masks staged and refilled, the relative-attention kernel's (its knob
-    on) or FlexAttention's, and builds none of its own: one it built would stay in the pool and turn the graphs off. The
-    captures leave no byte in the pool."""
-    with _knob(kernel, ATTENTION_KERNEL):
+    """Every recompute replayed from the second step, in the knob-off bits, the padding moving each step, the status
+    line told once with sixteen of sixteen replayed and the plans held, and the run's tally five backwards, three whole
+    replays, one capture, one eager. Under the flex attention F reads the first pass's block masks staged and
+    refilled, the relative-attention kernel's (its knob on) or FlexAttention's, and builds none of its own: one it
+    built would stay in the pool and turn the graphs off. The captures leave no byte in the pool."""
+    with _knob(kernel, ATTENTION_KERNEL), _whole_replays() as told:
         got, want, state = _compare(lambda model: _train(model, 5, padded=True), attention=attention)
     _assert_same_bits(got, want)
     assert state.disabled is None, state.disabled
     assert _replays(state)[1:] == [CALLS] * (len(_replays(state)) - 1), _replays(state)
+    # Once, at the fourth forward's start: the third backward is the first whose plans were all captured before it.
+    assert told == [(CALLS, CALLS, len(state.plans))], told
+    tally = state.tally.resolve_with_open_pass()
+    # Five backwards: the first eager, the second replaying plans its forward's start captured, three whole replays.
+    counts = (tally.passes, tally.whole, tally.captured, tally.eager, tally.refused, tally.first_whole)
+    assert counts == (5, 3, 1, 1, 0, 3), counts
     if attention == "inkling2_relative_flex":
         keys = [key for plan in state.plans.values() for key in plan.mask_keys]
         assert keys and all(plan.mask_keys for plan in state.plans.values()) and state.statics.masks

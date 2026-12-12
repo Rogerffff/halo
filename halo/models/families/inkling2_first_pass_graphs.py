@@ -6,9 +6,12 @@ a layer module's attributes, inside a subclass of one (an OrderedDict, a set) or
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import copy
 import functools
 import gc
+import logging
 import operator
 import threading
 import traceback
@@ -86,6 +89,9 @@ _GENERATOR_CAPTURING = "Offset increment outside graph capture"
 # threads, never reads it.
 _forward = threading.local()
 _warned: set[str] = set()
+# Each run summary for the process's exit, by its tally's id (the entry holds the tally, so no other takes the id):
+# the tally, the tier and its pass, its logger, and whether this process is rank 0.
+_run_summaries: dict[int, tuple] = {}
 
 
 def uses_first_pass_graphs() -> bool:
@@ -776,6 +782,56 @@ class _Graph:
         return _map_tensors(self.outputs, torch.Tensor.detach)
 
 
+class PassTally:
+    """One tier's passes over a run (forwards for the first pass, backwards for the recompute), each counted once
+    closed: all of them, whole replays, those that captured, those with a call run eager (a capture's first sight is
+    both), those no call of which reached the tier, and the number of the first whole replay. ``open`` notes the pass in
+    progress from its counts alone, which outlive the tier's state."""
+
+    __slots__ = ("passes", "whole", "captured", "eager", "refused", "first_whole", "open")
+
+    def __init__(self):
+        self.passes = self.whole = self.captured = self.eager = self.refused = 0
+        self.first_whole: int | None = None
+        self.open: Callable[[PassTally], object] | None = None
+
+    def note(self, replays: int, calls: int, captures: int, eager: int, qualified: bool) -> bool:
+        """One closed pass of ``calls`` counted layer calls; whether it was a whole replay: it qualified, and every call
+        replayed a graph held before it, none eager, none captured. A pass with counted calls that does not qualify (it
+        lost its eligibility at a layer, or counted other calls than its shape's first whole replay) counts as one with
+        calls run eager."""
+        self.passes += 1
+        if captures:
+            self.captured += 1
+        if eager or (calls and not qualified):
+            self.eager += 1
+        if not calls:
+            self.refused += 1
+        whole = bool(calls) and qualified and replays == calls and not captures and not eager
+        if whole:
+            self.whole += 1
+            if self.first_whole is None:
+                self.first_whole = self.passes
+        return whole
+
+    def resolve_with_open_pass(self) -> PassTally:
+        """This run's counts, the pass in progress, which no later pass's start closed, counted in."""
+        tally = copy.copy(self)
+        tally.open = None
+        if self.open is not None:
+            self.open(tally)
+        return tally
+
+
+def _note_forward(tally: PassTally, record: dict, first: int | None) -> tuple[bool, int]:
+    """``record``'s forward into ``tally``: whether it replayed whole, and its counted calls. A whole replay counts as
+    many as ``first``, its shape's first whole replay's, where there is one: a call that reached no counter leaves
+    fewer."""
+    calls = record["replays"] + record["eager"]
+    qualified = record["reason"] is None and first in (None, calls)
+    return tally.note(record["replays"], calls, record["captures"], record["eager"], qualified), calls
+
+
 class _Forward:
     """The forward a first layer's first pass opened: the state, its position ids, whether it runs graphs and the key
     every call of it shares."""
@@ -831,6 +887,11 @@ class FirstPassGraphs:
         self._structure_readers: list[weakref.WeakMethod] = []
         self.current: dict | None = None
         self.finished: deque = deque(maxlen=KEPT_FORWARD_COUNTS)
+        # The run's forwards, each counted at the next forward's start; by forward shape, the layer calls of the first
+        # whole replay (told once), and the shapes a later forward of which was no whole replay (warned once).
+        self.tally = PassTally()
+        self.whole_calls: dict = {}
+        self.lost_shapes: set = set()
         # Pools of either tier no graph replays again, each with its graphs (:meth:`retire`), and the pools released so
         # far: the allocator frees a private pool's segments only once no graph holds the pool.
         self.retired: list[tuple[tuple, list]] = []
@@ -856,6 +917,7 @@ class FirstPassGraphs:
         sits in any more, check this forward, open it for every later layer. This state where the forward runs graphs,
         else None."""
         if self.current is not None:
+            self._close_pass(self.current)
             self.finished.append(self.current)
         self._follow_shape(forward_shape(args, kwargs))
         self._release_at_start()
@@ -885,11 +947,47 @@ class FirstPassGraphs:
             "reason": reason,
             "structure": structure,
         }
+        self.tally.open = functools.partial(_note_forward, record=self.current, first=self.whole_calls.get(self.shape))
         self.planner.begin_forward(reason is None)
         _forward.current = _Forward(
             self, positions if isinstance(positions, torch.Tensor) else None, reason is None, self.step_key
         )
         return self if reason is None else None
+
+    def _close_pass(self, finished: dict) -> None:
+        """At the next forward's start, the closed forward: into the run's tally, then, once per forward shape and on
+        rank 0, its first whole replay told, and after it the first forward of that shape that is not one warned."""
+        first = self.whole_calls.get(self.shape)
+        whole, calls = _note_forward(self.tally, finished, first)
+        if self.disabled is not None:
+            return
+        if first is None:
+            if whole:
+                self.whole_calls[self.shape] = calls
+                if is_global_main_process():
+                    logger.info(
+                        "Inkling-2-Mini's first-pass graphs replay a whole forward: %d of %d layer calls replayed, %d "
+                        "graphs held (logged once per forward shape).",
+                        finished["replays"],
+                        calls,
+                        len(self.planner.graphs),
+                    )
+        elif not whole and self.shape not in self.lost_shapes:
+            self.lost_shapes.add(self.shape)
+            if is_global_main_process():
+                logger.warning(
+                    "Inkling-2-Mini's first-pass graphs no longer replay a whole forward of a shape they replayed "
+                    "whole: forward %d, %d of %d layer calls replayed (%d at its first whole replay), %d captured, %d "
+                    "eager (%d while a graph's output lived); reason: %s.",
+                    self.tally.passes,
+                    finished["replays"],
+                    calls,
+                    first,
+                    finished["captures"],
+                    finished["eager"],
+                    finished["eager_live"],
+                    finished["reason"] or "none",
+                )
 
     def _graphs_may_run(self) -> bool:
         """Whether either tier may still capture or replay: this tier on and not stopped, or a reader of the structure
@@ -1516,10 +1614,53 @@ def memory_savers_off(head: nn.Module) -> list[str]:
     return off
 
 
+def _log_run_summaries() -> None:
+    """At the process's exit: each registered tally's summary on rank 0, the pass in progress counted in. Never raises
+    and logs no traceback: a run's exit code is its verdict."""
+    try:
+        entries = list(_run_summaries.values())
+    except Exception:  # noqa: BLE001 - nothing at exit may change the process's exit code
+        return
+    for entry in entries:
+        try:
+            tally, tier, unit, log, main = entry
+            if not main:
+                continue
+            counts = tally.resolve_with_open_pass()
+            log.info(
+                "Inkling-2-Mini's %s over this run: %ss %d, whole replays %d, captured %d, eager %d, refused %d, first "
+                "whole replay at %s %s.",
+                tier,
+                unit,
+                counts.passes,
+                counts.whole,
+                counts.captured,
+                counts.eager,
+                counts.refused,
+                unit,
+                "none" if counts.first_whole is None else counts.first_whole,
+            )
+        except Exception as error:  # noqa: BLE001 - nothing at exit may change the process's exit code
+            with contextlib.suppress(Exception):
+                logger.warning("Inkling-2-Mini's graphs logged no run summary: %s: %s.", type(error).__name__, error)
+
+
+def register_run_summary(tally: PassTally, tier: str, unit: str, log: logging.Logger) -> None:
+    """``tally``'s summary line, logged on rank 0 when the process exits (``atexit``), as ``log``: the ``tier``'s
+    ``unit`` passes over the run, by kind. Once per tally; the tally alone is kept, so the line counts the pass in
+    progress whether or not its state still stands. Whether this process is rank 0 is read now, while the process group
+    stands."""
+    if id(tally) not in _run_summaries:
+        _run_summaries[id(tally)] = (tally, tier, unit, log, is_global_main_process())
+    atexit.unregister(_log_run_summaries)
+    atexit.register(_log_run_summaries)
+
+
 def warm_first_pass_graphs(model: nn.Module) -> None:
     """For Inkling-2-Mini with its head, on a single Hopper process with the knob on: the capture stream's cuBLAS
-    workspaces made and the state set on the first decoder layer, and a line on rank 0 saying so or why not. Captures
-    nothing: each call structure captures at its second sight. Any other model does nothing. Rank-local."""
+    workspaces made, the state set on the first decoder layer and its run summary registered for the exit, and a line
+    on rank 0 saying so or why not. Captures nothing: each call structure captures at its second sight. Any other model
+    does nothing. Rank-local."""
     if find_mini_parts(model) is None:
         return
     reason = _inactive_reason()
@@ -1527,7 +1668,9 @@ def warm_first_pass_graphs(model: nn.Module) -> None:
         if is_global_main_process():
             logger.info("Inkling-2-Mini's first pass runs eager: %s.", reason)
         return
-    apply_first_pass_graphs(model, backend=CudaGraphBackend())
+    register_run_summary(
+        apply_first_pass_graphs(model, backend=CudaGraphBackend()).tally, "first-pass graphs", "forward", logger
+    )
     if is_global_main_process():
         logger.info(
             "Inkling-2-Mini's first pass replays CUDA graphs where a training forward qualifies (single process, bf16, "

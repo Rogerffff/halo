@@ -8,7 +8,9 @@ the knob changes nothing."""
 
 import contextlib
 import gc
+import logging
 import os
+import re
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -163,12 +165,42 @@ def _routes_to(pool) -> bool:
     return True
 
 
+# The first pass's status line, its counts in order: calls replayed, calls, graphs held.
+_WHOLE_REPLAY = re.compile(
+    r"first-pass graphs replay a whole forward: (\d+) of (\d+) layer calls replayed, (\d+) graphs"
+)
+
+
+@contextlib.contextmanager
+def _whole_replays():
+    """The first pass's status lines written inside the block, as (replayed, calls, graphs)."""
+    told = []
+    handler = logging.Handler()
+    handler.emit = lambda record: told.extend(
+        tuple(map(int, m.groups())) for m in [_WHOLE_REPLAY.search(record.getMessage())] if m
+    )
+    logging.getLogger(fpg.__name__).addHandler(handler)
+    try:
+        yield told
+    finally:
+        logging.getLogger(fpg.__name__).removeHandler(handler)
+
+
 def check_steps_replay_every_call_from_the_third_forward(attention: str) -> None:
-    got, want, state, _ = _compare(lambda model: _train(model, 6), attention=attention)
+    """Every call replayed from the third forward, in the knob-off bits; the status line goes out once, at the fourth
+    forward's start, with sixteen calls of sixteen replayed and the graphs held, and the run's tally reads six forwards,
+    four whole replays, one capture, one eager."""
+    with _whole_replays() as told:
+        got, want, state, _ = _compare(lambda model: _train(model, 6), attention=attention)
     _assert_same_bits(got, want)
     forwards = state.counts()["forwards"]
     assert forwards[1]["captures"] == CALLS, forwards
     assert all(f["replays"] == CALLS and f["eager"] == 0 and f["eager_live"] == 0 for f in forwards[2:]), forwards
+    assert told == [(CALLS, CALLS, len(state.planner.graphs))], told
+    tally = state.tally.resolve_with_open_pass()
+    # Six forwards: the first eager, the second capturing, four whole replays from the third.
+    counts = (tally.passes, tally.whole, tally.captured, tally.eager, tally.refused, tally.first_whole)
+    assert counts == (6, 4, 1, 1, 0, 3), counts
     log(f"    {attention}: replays per forward {_replays(state)}")
 
 

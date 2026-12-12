@@ -32,6 +32,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     RETIRED_POOL_WAITS,
     CallInputs,
     CudaGraphBackend,
+    PassTally,
     apply_first_pass_graphs,
     call_key,
     call_settings,
@@ -43,6 +44,7 @@ from halo.models.families.inkling2_first_pass_graphs import (
     is_out_of_memory,
     memory_savers_off,
     private_pools,
+    register_run_summary,
     settings_of_key,
     span_elements,
     tensor_attributes,
@@ -400,6 +402,23 @@ def _reads_output(layer: nn.Module | None) -> bool:
     return layer is not None and bool(layer._forward_hooks or layer._backward_hooks or layer._backward_pre_hooks)
 
 
+def _note_backward(
+    tally: PassTally, record: dict, first: tuple | None, recomputed: set, waiting: int
+) -> tuple[bool, int, int] | None:
+    """``record``'s backward into ``tally``, with ``waiting``, the captures of the forwards that waited for it: whether
+    it replayed whole, its counted recomputes, and the forwards they ran for (``recomputed``). A whole replay counts as
+    many recomputes per forward as ``first``, its shape's first whole replay's (recomputes, forwards), where there is
+    one. None where a qualifying forward none of whose recomputes ran yet waits: two forwards before one backward count
+    as one."""
+    eager = sum(record["eager"].values())
+    calls = record["replays"] + eager
+    if not calls and record["reason"] is None:
+        return None
+    forwards = len(recomputed)
+    qualified = record["reason"] is None and (first is None or calls * first[1] == first[0] * forwards)
+    return tally.note(record["replays"], calls, record["captures"] + waiting, eager, qualified), calls, forwards
+
+
 class RecomputeGraphs:
     """The recompute's graphs of one Mini model, held by its first decoder layer: the plans in one private pool, the
     records waiting for a capture, the statics, and the counts. Captures go through the first pass's backend, and a
@@ -458,6 +477,16 @@ class RecomputeGraphs:
         self.positions = None
         self.current: dict | None = None
         self.finished: deque = deque(maxlen=KEPT_FORWARD_COUNTS)
+        # The run's backwards, each counted at the next forward's start; by forward shape, the layer recomputes and
+        # forwards of the first whole replay (told once), and the shapes a later backward of which was no whole replay
+        # (warned once); the captures of the forwards waiting for a backward to run their recomputes, the forwards
+        # begun, and those whose recomputes ran since the last backward counted.
+        self.tally = PassTally()
+        self.whole_calls: dict = {}
+        self.lost_shapes: set = set()
+        self._waiting_captures = 0
+        self._forwards_begun = 0
+        self._recomputed: set = set()
 
     def __deepcopy__(self, memo):
         return None
@@ -470,9 +499,18 @@ class RecomputeGraphs:
         records ready since captured, this forward's reading opened, and whether the first pass walks the layers for
         this forward."""
         if self.current is not None:
+            self._close_pass(self.current)
             self.finished.append(self.current)
         self._follow_shape(forward_shape(args, kwargs))
         self.current = {"replays": 0, "eager": Counter(), "captures": 0, "reused_inputs": 0, "reason": None}
+        self._forwards_begun += 1
+        self.tally.open = functools.partial(
+            _note_backward,
+            record=self.current,
+            first=self.whole_calls.get(self.shape),
+            recomputed=self._recomputed,
+            waiting=self._waiting_captures,
+        )
         if self._calls:
             self._calls_per_forward = self._calls
         self._calls, self._checked_at, self._checked_calls = 0, None, None
@@ -487,6 +525,52 @@ class RecomputeGraphs:
         self.reading = None
         if self.disabled is None:
             self.reading = {"peak": self.memory.peak_allocated(), "before_head": None, "head": None}
+
+    def _close_pass(self, finished: dict) -> None:
+        """At the next forward's start, the closed forward's backward: into the run's tally, then, once per forward
+        shape and on rank 0, its first whole replay told (every layer recompute replayed a plan captured before its
+        forward), and after it the first backward of that shape that is not one warned, with its eager recomputes'
+        reasons."""
+        first = self.whole_calls.get(self.shape)
+        noted = _note_backward(self.tally, finished, first, self._recomputed, self._waiting_captures)
+        if noted is None:
+            self._waiting_captures += finished["captures"]
+            return
+        whole, calls, forwards = noted
+        captures = finished["captures"] + self._waiting_captures
+        self._waiting_captures = 0
+        self._recomputed.clear()
+        if self.disabled is not None:
+            return
+        if first is None:
+            if whole:
+                self.whole_calls[self.shape] = (calls, forwards)
+                if is_global_main_process():
+                    logger.info(
+                        "Inkling-2-Mini's recompute graphs replay a whole backward: %d of %d layer recomputes "
+                        "replayed, %d plans held (logged once per forward shape).",
+                        finished["replays"],
+                        calls,
+                        len(self.plans),
+                    )
+        elif not whole and self.shape not in self.lost_shapes:
+            self.lost_shapes.add(self.shape)
+            if is_global_main_process():
+                logger.warning(
+                    "Inkling-2-Mini's recompute graphs no longer replay a whole backward of a shape they replayed "
+                    "whole: backward %d, %d of %d layer recomputes replayed over %d forwards (%d over %d at its first "
+                    "whole replay), %d captured at its forwards' start, %d eager (%s); reason: %s.",
+                    self.tally.passes,
+                    finished["replays"],
+                    calls,
+                    forwards,
+                    first[0],
+                    first[1],
+                    captures,
+                    sum(finished["eager"].values()),
+                    ", ".join(f"{reason}: {count}" for reason, count in finished["eager"].most_common()) or "none",
+                    finished["reason"] or "none",
+                )
 
     def uses_structure_verdict(self) -> bool:
         """Whether this forward's calls may take graphs, so the first pass's walk of the layers is read."""
@@ -561,6 +645,7 @@ class RecomputeGraphs:
         """A first-pass call of a qualifying forward: its key into the slot, and a record when its key may capture."""
         inputs = CallInputs(args, kwargs)
         if inputs.unsupported is not None:
+            slot["unsupported"] = inputs.unsupported
             return
         key = call_key(self._index.get(id(layer)), layer, inputs, self.first_pass.step_key)
         slot["state"], slot["key"] = self, key
@@ -575,8 +660,11 @@ class RecomputeGraphs:
             taking = next((arg for arg in args if isinstance(arg, torch.Tensor) and arg.requires_grad), None)
             if taking is not None:
                 taking.register_hook(functools.partial(self._note_peak, reading))
+        self._recomputed.add(slot.get("forward"))
         key = slot.get("key")
         if key is None:
+            if slot.get("unsupported") is not None:
+                self._count_eager(slot["unsupported"])
             return upstream(layer, *args, **kwargs)
         plan = self.plans.get(key)
         if plan is not None and self.disabled is None:
@@ -1005,7 +1093,7 @@ def build_recompute_graph_forward(upstream):
             slot["reading"] = state.reading
         state.note_call_done()
         # Every call of the forward reaches the state in its recompute.
-        slot["state"] = state
+        slot["state"], slot["forward"] = state, state._forwards_begun
         if state.eligible:
             state.note_first_pass(self, upstream, args, kwargs, slot)
         return output
@@ -1052,9 +1140,10 @@ def _warm_device_thread(stream) -> None:
 
 def warm_recompute_graphs(model: nn.Module) -> None:
     """For Inkling-2-Mini with its head, on a single Hopper process: the state set on the first decoder layer whatever
-    the knob says (with the first pass's, whose backend and checks it shares), the device thread's workspaces made, and
-    a line on rank 0 saying whether the recompute replays graphs. Captures nothing: each call structure captures at the
-    start of the forward after its first recompute. Any other model does nothing. Rank-local."""
+    the knob says (with the first pass's, whose backend and checks it shares), the device thread's workspaces made, its
+    run summary registered for the exit with the knob on, and a line on rank 0 saying whether the recompute replays
+    graphs. Captures nothing: each call structure captures at the start of the forward after its first recompute. Any
+    other model does nothing. Rank-local."""
     if find_mini_parts(model) is None:
         return
     reason = find_process_refusal()
@@ -1065,6 +1154,8 @@ def warm_recompute_graphs(model: nn.Module) -> None:
     # Set whatever the knob says: the memory check after a capture of either tier lives here.
     state = apply_recompute_graphs(model)
     _warm_device_thread(state.backend.stream)
+    if uses_recompute_graphs():
+        register_run_summary(state.tally, "recompute graphs", "backward", logger)
     if is_global_main_process():
         off = memory_savers_off(find_mini_parts(model)[1])
         if off and uses_recompute_graphs():

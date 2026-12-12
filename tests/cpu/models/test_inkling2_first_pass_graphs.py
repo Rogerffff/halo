@@ -9,7 +9,12 @@ import contextlib
 import copy
 import functools
 import gc
+import os
 import pathlib
+import re
+import subprocess
+import sys
+import textwrap
 import types
 import weakref
 
@@ -158,6 +163,12 @@ def _knob_on(monkeypatch):
     monkeypatch.setenv(KNOB, "1")
 
 
+@pytest.fixture(autouse=True)
+def _own_run_summaries(monkeypatch):
+    """A table of exit summaries per test: a load step registers its state in it for the process's exit."""
+    monkeypatch.setattr(fpg, "_run_summaries", {})
+
+
 def _no_shape_rule(monkeypatch) -> None:
     """The rule that keeps one shape's pools at a time, off: row lengths stand in for structures, so a test reaches
     the eviction and recapture rules beneath it, which a run reaches within one shape (a recapture after a drop)."""
@@ -184,6 +195,239 @@ def test_training_steps_replay_every_call_from_the_third_forward_in_the_knob_off
     }
     assert (forwards[1]["captures"], forwards[1]["replays"]) == (CALLS, CALLS)
     assert all(f["replays"] == CALLS and f["eager"] == 0 and f["eager_live"] == 0 for f in forwards[2:])
+
+
+# The first pass's status line, its counts in order: calls replayed, calls, graphs held.
+_WHOLE_REPLAY = re.compile(
+    r"first-pass graphs replay a whole forward: (\d+) of (\d+) layer calls replayed, (\d+) graphs"
+)
+
+
+def _whole_replays(caplog) -> list[tuple[int, int, int]]:
+    return [tuple(map(int, m.groups())) for r in caplog.records if (m := _WHOLE_REPLAY.search(r.getMessage()))]
+
+
+def test_the_first_forward_that_replays_every_call_is_told_once_per_shape(monkeypatch, caplog):
+    """Two shapes, four steps each: each shape's first forward whose sixteen calls all replay graphs held before it
+    (its third, after a first sight and a capture) is told once, at the next forward's start, with its counts and the
+    graphs held; later forwards that replay every call are not told again. Red if a forward that captured or ran a call
+    eager is told, or the line repeats."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    told = []
+    _train(
+        model,
+        9,
+        batch=lambda step: _batch(step, length=11 if step < 4 else 13),
+        before_step=lambda step: told.append(len(_whole_replays(caplog))),
+    )
+    assert _whole_replays(caplog) == [(CALLS, CALLS, CALLS), (CALLS, CALLS, CALLS)], caplog.text
+    # Told at the fourth and the eighth forward's start: after each shape's third forward, its first whole replay.
+    assert told == [0, 0, 0, 0, 1, 1, 1, 1, 2], told
+    assert len(state.whole_calls) == 2
+
+
+@pytest.mark.parametrize("held", ["knob off", "dropout", "disabled", "one layer draws"])
+def test_no_forward_that_runs_a_call_eager_is_told(monkeypatch, caplog, held):
+    """The knob off, LoRA dropout on from the first step, the graphs turned off by a capture out of memory, or the
+    fourth layer's MLP drawing random numbers (its calls refused, every other call replaying): no forward replays
+    every call, and no status line is written. Red if the line goes out for a forward the graphs did not run whole."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    if held == "knob off":
+        monkeypatch.setenv(KNOB, "0")
+    backend = FakeGraphBackend(oom_captures={0}) if held == "disabled" else None
+    model = _model(dropout=0.1 if held == "dropout" else 0.0)
+    if held == "one layer draws":
+        _NOISE["on"] = True
+        _layers(model)[3].mlp = _Noisy(_layers(model)[3].mlp)
+    state = _state(model, backend)
+    _train(model, 5)
+    assert not _whole_replays(caplog) and not state.whole_calls, caplog.text
+
+
+def test_no_forward_is_told_once_the_graphs_stopped(caplog):
+    """Three steps, the third forward a whole replay, then the graphs turned off before the fourth forward, which
+    would tell it: no line goes out, then or later. Red if a stopped tier still tells a whole replay."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    _train(model, 3)
+    assert [f["replays"] for f in _forwards(state)][-1:] == [CALLS], _forwards(state)
+    state.disable("stopped for the test")
+    _train(model, 3)
+    assert not _whole_replays(caplog), caplog.text
+
+
+# The run summary's line, its counts by name, in this order.
+_SUMMARY = re.compile(
+    r"Inkling-2-Mini's (?P<tier>first-pass|recompute) graphs over this run: (?P<unit>forward|backward)s "
+    r"(?P<passes>\d+), whole replays (?P<whole>\d+), captured (?P<captured>\d+), eager (?P<eager>\d+), "
+    r"refused (?P<refused>\d+), "
+    r"first whole replay at (?:forward|backward) (?P<first>\d+|none)\."
+)
+
+
+def _tally(state) -> tuple:
+    """The run's passes, whole replays, captured, eager, refused, the first whole replay's number."""
+    tally = state.tally.resolve_with_open_pass()
+    return tuple(getattr(tally, name) for name in ("passes", "whole", "captured", "eager", "refused", "first_whole"))
+
+
+def _summaries(text: str) -> list[tuple]:
+    return [match.groups() for match in _SUMMARY.finditer(text)]
+
+
+def _log_summary(state) -> None:
+    fpg.register_run_summary(state.tally, "first-pass graphs", "forward", fpg.logger)
+    fpg._log_run_summaries()
+
+
+def test_a_run_tallies_its_forwards_and_logs_them_at_exit(caplog):
+    """Four steps of one shape: the first forward runs every call eager, the second captures, the third and fourth
+    (still open, as at the run's end) replay whole. The summary the exit hook logs reads the same, the first whole
+    replay at the third forward. Red if the open forward goes uncounted, or a kind is miscounted."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    _train(model, 4)
+    assert _tally(state) == (4, 2, 1, 1, 0, 3) and state.tally.passes == 3, _tally(state)
+    _log_summary(state)
+    assert _summaries(caplog.text) == [("first-pass", "forward", "4", "2", "1", "1", "0", "3")], caplog.text
+
+
+def test_a_run_with_no_whole_replay_yet_reads_none(caplog):
+    """Two steps: no whole replay yet, and the summary reads it as ``none``."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    _train(model, 2)
+    _log_summary(state)
+    assert _summaries(caplog.text) == [("first-pass", "forward", "2", "0", "1", "1", "0", "none")], caplog.text
+
+
+def test_the_whole_replay_line_counts_the_graphs_held_apart_from_the_calls(monkeypatch, caplog):
+    """A ``HALO_`` setting the calls' keys hold changed before the third forward: that forward's calls are new
+    structures (eager), the fourth captures them, the fifth replays whole with both settings' graphs held. Its line
+    reads sixteen calls of sixteen replayed and thirty-two graphs. Red if the line puts any other count in a slot."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+
+    def before_step(step):
+        monkeypatch.setenv("HALO_TEST_FIRST_PASS_SETTING", "b" if step >= 2 else "a")
+
+    _train(model, 6, before_step=before_step)
+    assert _whole_replays(caplog) == [(CALLS, CALLS, 2 * CALLS)], caplog.text
+    assert _tally(state) == (6, 2, 2, 2, 0, 5), _tally(state)
+
+
+def test_a_shape_back_after_another_warns_once_that_it_no_longer_replays_whole(caplog):
+    """Shape A for four steps, B for three, A again for three: A replayed whole before, and its first forward after
+    B captures again (its pools went with the change), so one warning names it, with that forward's counts; the
+    tally counts both captures. Red if a forward of a shape that replayed whole can stop doing so in silence."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model)
+    _train(model, 10, batch=lambda step: _batch(step, length=13 if 4 <= step < 7 else 11))
+    lost = [r.getMessage() for r in caplog.records if "no longer replay a whole forward" in r.getMessage()]
+    assert len(lost) == 1 and f"forward 8, {CALLS} of {CALLS} layer calls replayed ({CALLS} at its first" in lost[0]
+    assert f"{CALLS} captured" in lost[0], lost
+    assert _tally(state) == (10, 5, 3, 2, 0, 3), _tally(state)
+
+
+def test_a_run_summary_is_registered_once_per_tally(caplog):
+    """The same tally registered twice holds one entry, two states' two, each logging its own line; a state gone still
+    logs every forward, the one in progress counted in, and raises nothing. Red if a reload doubles a state's line, or
+    the line needs the state alive."""
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model, other = _model(), _model()
+    first, second = _state(model), _state(other)
+    _train(model, 4)
+    for state in (first, first, second):
+        fpg.register_run_summary(state.tally, "first-pass graphs", "forward", fpg.logger)
+    assert len(fpg._run_summaries) == 2, fpg._run_summaries
+    fpg._log_run_summaries()
+    assert sorted(_summaries(caplog.text)) == [
+        ("first-pass", "forward", "0", "0", "0", "0", "0", "none"),
+        ("first-pass", "forward", "4", "2", "1", "1", "0", "3"),
+    ], caplog.text
+    caplog.clear()
+    gone = weakref.ref(first)
+    del model, first
+    gc.collect()
+    assert gone() is None
+    fpg._log_run_summaries()
+    assert sorted(_summaries(caplog.text)) == [
+        ("first-pass", "forward", "0", "0", "0", "0", "0", "none"),
+        ("first-pass", "forward", "4", "2", "1", "1", "0", "3"),
+    ], caplog.text
+
+
+_EXIT_SCRIPT = """
+import gc, logging, sys, weakref
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
+from halo.models.families import inkling2_first_pass_graphs as fpg
+from halo.models.families import inkling2_recompute_graphs as rcg
+from tests.cpu.models import test_inkling2_recompute_graphs as t
+case, kept = sys.argv[1], []
+def run_trainer(model):
+    t._train(model, 4)
+    if case == "raises":
+        raise RuntimeError("training failed")
+def main():
+    model = t._model()
+    first, state = t._states(model)
+    fpg.register_run_summary(first.tally, "first-pass graphs", "forward", fpg.logger)
+    fpg.register_run_summary(state.tally, "recompute graphs", "backward", rcg.logger)
+    run_trainer(model)
+    if case == "broken":
+        first.tally.open = lambda tally: 1 / 0
+    if case == "kept":
+        kept.append((model, first, state))
+    if case == "deleted":
+        refs = [weakref.ref(first), weakref.ref(state)]
+        del model, first, state
+        gc.collect()
+        print("states collected:", all(ref() is None for ref in refs), file=sys.stderr)
+main()
+"""
+
+
+@pytest.mark.parametrize("case", ["scoped", "deleted", "kept", "raises", "broken"])
+def test_the_run_summary_is_logged_when_the_process_exits(case):
+    """A process trains four steps inside a function, as an entry script's main does through its trainer, and exits.
+    Each tier logs its summary on the way out, the pass in progress counted in, the same six numbers whether the
+    states went with the function (``scoped``), were deleted and collected first (``deleted``) or stood to the end
+    (``kept``), and whether training ended normally (exit 0) or raised (exit 1, after the traceback). A tally that
+    raises logs a warning in place of its line, with no traceback, and the other tier's line stands. Red if a line
+    needs its state alive, misses the pass in progress, or a failure in it changes the exit code."""
+    root = pathlib.Path(fpg.__file__).resolve().parents[3]
+    path = [str(root), *(entry for entry in sys.path if entry)]
+    run = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(_EXIT_SCRIPT), case],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        cwd=str(root),
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(path),
+            KNOB: "1",
+            "HALO_INKLING2_RECOMPUTE_GRAPHS": "1",
+        },
+    )
+    err = run.stderr[-3000:]
+    assert run.returncode == (1 if case == "raises" else 0), err
+    assert ("Traceback" in run.stderr) == (case == "raises"), err
+    whole = ("4", "2", "1", "1", "0", "3")
+    want = [("first-pass", "forward", *whole), ("recompute", "backward", *whole)]
+    if case == "broken":
+        want = want[1:]
+        assert "logged no run summary: ZeroDivisionError" in run.stderr, err
+    assert _summaries(run.stderr) == want, err
+    if case == "deleted":
+        assert "states collected: True" in run.stderr, err
 
 
 def test_two_forwards_before_one_backward_keep_their_bits(monkeypatch):
