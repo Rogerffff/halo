@@ -1,4 +1,4 @@
-"""Inkling-2-Mini's softcapped SwiGLU on the Triton kernel of ``halo/kernels/softcapped_glu.py``, behind
+"""Inkling-2-Mini's softcapped SwiGLU on the Triton kernel of ``halo/kernels/softcapped_glu.py``, on Hopper, behind
 ``HALO_SOFTCAPPED_GLU`` and ``HALO_FUSED_GLU``. Which calls the kernel serves (``is_softcapped_glu_fusable``; any other
 runs upstream's forward, the reference), and the load-time warm-up of the kernel's one variant."""
 
@@ -12,6 +12,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch import nn
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_process
 from halo.kernels.fused_glu import fused_glu_enabled
 from halo.kernels.softcapped_glu import SUPPORTED_DTYPES, softcapped_glu, warm_softcapped_glu_kernels
 from halo.log import info_logger, warn_once
@@ -21,8 +22,9 @@ from halo.runtime.ranks import is_global_main_process
 # INFO: the warm-up's status line is the record of whether a run's activation takes the kernel.
 logger = info_logger(__name__)
 
-# The reason of a call off CUDA, empty or in another dtype than bf16: expected, so never logged.
-_EXPECTED_FALLBACK = "off CUDA, empty or not bf16"
+# The reason of a call off CUDA, empty, in another dtype than bf16 or off Hopper: expected, so never logged. The
+# kernel is verified bit for bit on Hopper alone, so another GPU runs upstream's forward.
+_EXPECTED_FALLBACK = "off CUDA, empty, not bf16 or off Hopper"
 _SOFTCAPPED_SWIGLU_CLASSES = (inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,)
 _SOFTCAP_CLASSES = (inkling2_loop_modeling.Inkling2LoopSoftcap,)
 _warned_fallbacks: set[str] = set()
@@ -45,7 +47,7 @@ def _unfusable_reason(module: nn.Module, gate: torch.Tensor, up: torch.Tensor) -
     take one path."""
     if not (gate.is_cuda and up.is_cuda) or gate.device != up.device or gate.numel() == 0:
         return _EXPECTED_FALLBACK
-    if gate.dtype not in SUPPORTED_DTYPES:
+    if gate.dtype not in SUPPORTED_DTYPES or not is_hopper_process():
         return _EXPECTED_FALLBACK
     softcaps = (module.gate_softcap, module.up_softcap)
     if any(type(softcap) not in _SOFTCAP_CLASSES for softcap in softcaps):
@@ -73,9 +75,10 @@ def _log_fallback(reason: str) -> None:
 
 
 def is_softcapped_glu_fusable(module: nn.Module, gate: torch.Tensor, up: torch.Tensor) -> bool:
-    """Whether ``module`` runs on the kernel for this call: both knobs are on, ``gate`` and ``up`` are non-empty CUDA
-    bf16 tensors of one shape (autocast off or to bf16), and both softcaps are upstream's unhooked modules holding a
-    Python bound. A call the knobs would take but that cannot run logs its reason once on rank 0."""
+    """Whether ``module`` runs on the kernel for this call: both knobs are on, the process runs on Hopper, ``gate`` and
+    ``up`` are non-empty CUDA bf16 tensors of one shape (autocast off or to bf16), and both softcaps are upstream's
+    unhooked modules holding a Python bound. A call the knobs would take but that cannot run logs its reason once on
+    rank 0, unless it is off Hopper."""
     if not uses_softcapped_glu_kernel():
         return False
     reason = _unfusable_reason(module, gate, up)
@@ -104,14 +107,16 @@ def _inactive_reason() -> str | None:
         return "HALO_FUSED_GLU=0"
     if not torch.cuda.is_available():
         return "no CUDA device"
+    if not is_hopper_process():
+        return "a GPU other than Hopper (SM90), on which the kernel is not verified"
     return None
 
 
 def warm_softcapped_swiglu(model: nn.Module) -> None:
-    """Compile the kernel for a model holding Inkling-2-Mini's activation, on the current CUDA device at the config's
-    expert width, and say on rank 0 whether the kernel serves it; any other model does nothing. Only bf16 compiles: the
-    one dtype the kernel takes, which a weight stored or configured in fp32 still reaches through FSDP2's compute dtype
-    or autocast. Rank-local, no collective."""
+    """Compile the kernel for a model holding Inkling-2-Mini's activation, on the current CUDA device if it is Hopper,
+    at the config's expert width, and say on rank 0 whether the kernel serves it; any other model does nothing. Only
+    bf16 compiles: the one dtype the kernel takes, which a weight stored or configured in fp32 still reaches through
+    FSDP2's compute dtype or autocast. Rank-local, no collective."""
     if not any(isinstance(module, _SOFTCAPPED_SWIGLU_CLASSES) for module in model.modules()):
         return
     reason = _inactive_reason()

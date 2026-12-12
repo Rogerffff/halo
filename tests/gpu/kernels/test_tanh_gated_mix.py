@@ -9,6 +9,7 @@ import copy
 import itertools
 import os
 import statistics
+import sys
 from typing import NamedTuple
 from unittest import mock
 
@@ -728,13 +729,13 @@ def test_gates_sharing_h_are_the_eager_gates_bit_for_bit():
     """A sliding layer's q, k and v gates read one ``h``, whose gradient adds nine contributions, gate after gate:
     each gate's mix, its norm's product and its square. On the kernels they arrive one at a time in eager order, so
     every output and gradient holds the eager bits, on bf16 and fp32 projections, with ``h``'s row factor computed
-    once (on Hopper, ``HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM`` on) or once per gate, with grad on and in the
+    once (``HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM`` on) or once per gate, with grad on and in the
     no-grad first pass alike, beside each message's own; a pre-summed norm pair moves ``h``'s gradient."""
     source, messages = _norm_inputs(2, 129, MINI_HIDDEN, "sliding", seed=44)
     for config, shared in itertools.product(("bf16", "fp32"), ("1", "0")):
         gates = [_gate(MINI_HIDDEN, config, seed=k) for k in range(3)]
         # (the factors of h, every factor): once and once per message where shared, else one each per gate.
-        counts = (1, 4) if shared == "1" and is_hopper_gpu() else (0, 6)
+        counts = (1, 4) if shared == "1" else (0, 6)
         for grad in (True, False):
             with (
                 counted_kernel_calls() as (concat, mix),
@@ -1482,6 +1483,10 @@ def test_timing_at_minis_width(metrics: dict):
 
 @gpu_test_main(exact_world_size=1, prefix="tanh_gated_mix", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the message gate's kernels serve Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}

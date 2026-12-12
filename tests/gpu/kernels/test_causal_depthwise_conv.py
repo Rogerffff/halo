@@ -9,6 +9,7 @@ Inkling-2-Small's convolution runs the shape list on upstream's forward with no 
 import math
 import os
 import random
+import sys
 import time
 import zlib
 from unittest import mock
@@ -19,6 +20,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 import triton.language as tl
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import causal_depthwise_conv as kernels
 from halo.kernels.causal_depthwise_conv import (
     _tap,
@@ -635,6 +637,10 @@ def test_runs_repeat_bit_for_bit(metrics: dict) -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="causal_depthwise_conv", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the causal depthwise convolution kernel serves Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}

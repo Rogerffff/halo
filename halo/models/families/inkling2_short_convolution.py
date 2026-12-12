@@ -1,7 +1,8 @@
 """Inkling 2's short convolutions: the static and dynamic convolutions of a packed row with each tap stopped at its
 document's start, on every release; Inkling-2-Mini's static convolution of a row holding one document on the kernel of
-``halo/kernels/causal_depthwise_conv.py`` behind ``HALO_SHORT_CONVOLUTION_KERNELS`` (``is_short_convolution_fusable``;
-any other call runs upstream's forward), and the load-time warm-up of the kernel variants Mini's convolutions meet."""
+``halo/kernels/causal_depthwise_conv.py``, on Hopper, behind ``HALO_SHORT_CONVOLUTION_KERNELS``
+(``is_short_convolution_fusable``; any other call runs upstream's forward), and the load-time warm-up of the kernel
+variants Mini's convolutions meet."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch import nn
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_process
 from halo.kernels.causal_depthwise_conv import (
     SUPPORTED_DTYPES,
     SUPPORTED_KERNEL_SIZES,
@@ -38,8 +40,9 @@ logger = info_logger(__name__)
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 _CONVOLUTION_CLASSES = (inkling2_loop_modeling.Inkling2LoopShortConvolution,)
-# The reason of a call off CUDA, empty, under a KV cache or of a shape upstream rejects: expected, so never logged.
-_EXPECTED_FALLBACK = "off CUDA, empty, cached or misshapen input"
+# The reason of a call off CUDA, empty, under a KV cache, of a shape upstream rejects or off Hopper: expected, so never
+# logged. The kernel is verified bit for bit on Hopper alone, so another GPU runs upstream's forward.
+_EXPECTED_FALLBACK = "off CUDA, empty, cached, misshapen input or off Hopper"
 _warned_fallbacks: set[str] = set()
 
 
@@ -117,6 +120,8 @@ def _unfusable_reason(
     nothing, then upstream's convolution, the module's structure and the call's tensors."""
     if cache is not None or not hidden_states.is_cuda or hidden_states.numel() == 0 or hidden_states.dim() != 3:
         return _EXPECTED_FALLBACK
+    if not is_hopper_process():
+        return _EXPECTED_FALLBACK
     # The kernel reproduces causal-conv1d's bits, not those of torch's conv1d, which upstream runs without it.
     if not _upstream_runs_the_package(module):
         return (
@@ -183,14 +188,15 @@ def _log_fallback(reason: str) -> None:
 def is_short_convolution_fusable(
     module: nn.Module, hidden_states: torch.Tensor, cache, conv_mask: torch.Tensor | None, kwargs: dict
 ) -> bool:
-    """Whether static convolution ``module``'s call on ``hidden_states`` runs on the kernel: the knob is on, upstream's
-    ``causal_conv1d_fn`` runs causal-conv1d's kernel, the call has no KV cache and no ``seq_idx`` and runs outside
-    autocast, its input is CUDA bf16 or fp32 with unit-stride channels and tokens further apart, the layout on which
-    causal-conv1d runs its channel-last kernel, any ``conv_mask`` is an int64 ``[batch, tokens]``, and the weight a
-    frozen plain bias-free parameter of 2 to 4 taps without an accelerate hook. Upstream reads ``conv1d``'s weight
-    without calling the module, so no other hook on it fires on either path. It reads the weight's own
-    ``requires_grad``, never the grad mode, so a reentrant checkpoint's no-grad pass and its recompute take one path. A
-    CUDA call the knob would take but that cannot run logs its reason once on rank 0."""
+    """Whether static convolution ``module``'s call on ``hidden_states`` runs on the kernel: the knob is on, the
+    process runs on Hopper, upstream's ``causal_conv1d_fn`` runs causal-conv1d's kernel, the call has no KV cache and
+    no ``seq_idx`` and runs outside autocast, its input is CUDA bf16 or fp32 with unit-stride channels and tokens
+    further apart, the layout on which causal-conv1d runs its channel-last kernel, any ``conv_mask`` is an int64
+    ``[batch, tokens]``, and the weight a frozen plain bias-free parameter of 2 to 4 taps without an accelerate hook.
+    Upstream reads ``conv1d``'s weight without calling the module, so no other hook on it fires on either path. It
+    reads the weight's own ``requires_grad``, never the grad mode, so a reentrant checkpoint's no-grad pass and its
+    recompute take one path. A CUDA call the knob would take but that cannot run logs its reason once on rank 0, unless
+    it is off Hopper."""
     if not uses_short_convolution_kernels():
         return False
     reason = _unfusable_reason(module, hidden_states, cache, conv_mask, kwargs)
@@ -326,9 +332,10 @@ def _log_status(status: str) -> None:
 
 
 def warm_short_convolutions(model: nn.Module) -> None:
-    """Compile on the current CUDA device the kernel variants each of Inkling-2-Mini's static short convolutions in
-    ``model`` can meet, wherever the convolutions sit (meta included), so no step compiles one; a model without one
-    does nothing. Rank-local, no collective. Rank 0 logs whether the convolutions take the kernel and, if not, why."""
+    """Compile on the current CUDA device, if it is Hopper, the kernel variants each of Inkling-2-Mini's static short
+    convolutions in ``model`` can meet, wherever the convolutions sit (meta included), so no step compiles one; a model
+    without one does nothing. Rank-local, no collective. Rank 0 logs whether the convolutions take the kernel and, if
+    not, why."""
     convolutions = [module for module in model.modules() if isinstance(module, _CONVOLUTION_CLASSES)]
     if not convolutions:
         return
@@ -337,6 +344,9 @@ def warm_short_convolutions(model: nn.Module) -> None:
         return
     if not torch.cuda.is_available():
         _log_status("run upstream's forward: no CUDA device")
+        return
+    if not is_hopper_process():
+        _log_status("run upstream's forward: a GPU other than Hopper (SM90), on which the kernel is not verified")
         return
     if not any(_upstream_runs_the_package(module) for module in convolutions):
         _log_status(

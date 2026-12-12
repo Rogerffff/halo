@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""The block attention residual's kernels on CUDA (``--part checks``, the default): the premises of the Hopper rules
+"""The block attention residual's kernels on Hopper (``--part checks``, the default): the premises of the Hopper rules
 (cuBLAS rounds a lone query's ``K = 1`` products over two sources or more once and makes every zero +0; the forward's
 written-out norm gives the norm call's bits) and one source left to cuBLAS, each launch against its torch form bit for
 bit, layouts included, the forward's sources read in place against the tensors the stacked path hands torch, no
-compile after the warm-up, and the predicate on CUDA tensors. ``--part timing`` prints
+compile after the warm-up, the default step's small matmuls included, and the predicate on CUDA tensors. Another GPU
+skips: the kernels serve Hopper alone. ``--part timing`` prints
 milliseconds per call at Inkling-2-Mini's call sites, kernel path against plain autograd, weighted by their count per
 step, and a tile and warp sweep."""
 
@@ -14,6 +15,7 @@ import itertools
 import math
 import os
 import statistics
+import sys
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest import mock
@@ -96,7 +98,12 @@ MINI_LOOP_SPAN, MINI_LOOP_LAYER = (6, 18), 2
 WARM_REPS, TIMED_REPS = 5, 20
 SWEEP_BLOCK_ROWS = (4, 8, 16)
 SWEEP_WARPS = (2, 4, 8)
-_KERNEL_FUNCTIONS = (kernels._norm_products_kernel, kernels._source_gradients_kernel, kernels._source_rows_kernel)
+_KERNEL_FUNCTIONS = (
+    kernels._norm_products_kernel,
+    kernels._source_gradients_kernel,
+    kernels._source_rows_kernel,
+    kernels._ordered_matmul_kernel,
+)
 IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
 SMALL_MATMUL_KNOB = "HALO_ATTENTION_RESIDUAL_SMALL_MATMULS"
 
@@ -130,6 +137,14 @@ def knob(value: str):
     """The kernels' knob at ``value``, the small matmuls on cuBLAS: their fixed order on Hopper leaves plain
     autograd's bits, which the checks here hold the kernel path to."""
     return mock.patch.dict(os.environ, {KNOB: value, SMALL_MATMUL_KNOB: "0"})
+
+
+@contextlib.contextmanager
+def defaults():
+    """The kernels' knob on and the small matmuls at their default, on Halo's kernel: a default run's settings."""
+    with mock.patch.dict(os.environ, {KNOB: "1"}):
+        os.environ.pop(SMALL_MATMUL_KNOB, None)
+        yield
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -226,9 +241,9 @@ def test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do():
     """P3, the premise of the Hopper rule: with fp32 matmuls at full precision, each ``K = 1`` matmul of a lone
     query's backward whose outer products the kernels form (two sources or more) rounds every product once and makes
     every zero +0, bit for bit, on training's factors and on adversarial ones, at the tiny model's shapes and at Mini's
-    width over two to five sources and ``PREMISE_TOKENS``. Asserted on Hopper, where the kernels form these products;
-    red there when a cuBLAS build rounds otherwise, and the outer products must then go back to cuBLAS. One source's
-    products stay in cuBLAS on every GPU, so the rule its matmuls follow is logged, not asserted, as is another GPU's.
+    width over two to five sources and ``PREMISE_TOKENS``. Red when a cuBLAS build rounds otherwise, and the outer
+    products must then go back to cuBLAS. One source's products stay in cuBLAS, so the rule its matmuls follow is
+    logged, not asserted.
     The controls: across the adversarial cases the kernels form each other rule parts from theirs on each matmul, and
     an operand one ulp off moves the bits. Every case runs before the verdict."""
     misses, followed, parted, cases = [], {}, set(), {}
@@ -263,9 +278,7 @@ def test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do():
     ]
     for (scope, name, rule), shapes in sorted(followed.items()):
         log(f"  {scope}: {name} follows {rule} on {len(shapes)} of {cases[(scope, name)]} cases")
-    if not is_hopper_gpu():
-        log(f"  not Hopper: the kernels leave these products to cuBLAS; {len(misses)} cases off mul_plus_zero")
-    failures = (misses if is_hopper_gpu() else []) + controls
+    failures = misses + controls
     assert not failures, (
         "cuBLAS rounds a lone query's outer products apart from the kernels, or a control fails:\n"
         + "\n".join(failures)
@@ -305,8 +318,7 @@ def test_the_written_out_norm_is_the_norm_calls_bits():
     row mean in torch and the kernels' product on the sources read in place) gives the module call's normalized
     sources bit for bit, and its factor is the one autograd's product saves, on bf16 finished blocks beside an fp32 or
     bf16 partial block, at the tiny model's shapes and at Mini's width over one to five sources and
-    ``PREMISE_TOKENS``, on training's values and on rows holding zeros of either sign, tiny and large values. Asserted
-    on Hopper, where the forward hands the factor over; logged elsewhere, where the backward recomputes it. Red there
+    ``PREMISE_TOKENS``, on training's values and on rows holding zeros of either sign, tiny and large values. Red
     when a torch build reduces the written-out ops apart from the norm's, or a kernel rounds a square or a product
     apart from torch's. The control: sources one ulp off move the bits."""
     module = _residual(1, MINI_WIDTH)
@@ -329,7 +341,7 @@ def test_the_written_out_norm_is_the_norm_calls_bits():
     nudged = torch.nextafter(stacked, torch.tensor(math.inf, device=DEV))
     control = _bit_report(nudged * residual_family.row_rstd(nudged, module.norm.eps), module.norm(stacked))
     log(f"  the written-out norm parts from the norm call on {len(misses)} of {4 * cases} comparisons")
-    failures = misses if is_hopper_gpu() else []
+    failures = misses
     if not control:
         failures.append("control: sources one ulp off kept the bits")
     assert not failures, "the written-out norm parts from the module's, or its control fails:\n" + "\n".join(
@@ -576,9 +588,9 @@ def test_sources_read_in_place_feed_torch_the_stacked_paths_tensors():
     assert not misses, f"{len(misses)} misses:\n" + "\n".join(misses[:20])
 
 
-def _compiled_binaries() -> int:
+def _compiled_binaries(functions: tuple = _KERNEL_FUNCTIONS) -> int:
     device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+    return sum(len(fn.device_caches[device][0]) for fn in functions)
 
 
 def _clear_kernel_caches() -> None:
@@ -668,10 +680,10 @@ def _adversarial_run(call: ResidualCall) -> tuple[torch.Tensor, ...]:
 
 
 def test_one_source_keeps_its_outer_products_in_cublas():
-    """A lone query's call over one source forms no outer product in the kernels on any GPU: cuBLAS forms both, and its
-    outputs and gradients are plain autograd's bit for bit on sources and output gradients holding zeros of either
-    sign, products that underflow and subnormals, at ``PREMISE_TOKENS``. Two sources, the control, form them in the
-    kernels on Hopper. Red when a one-source call's products reach the kernels. The log counts the calls on which the
+    """A lone query's call over one source forms no outer product in the kernels: cuBLAS forms both, and its outputs
+    and gradients are plain autograd's bit for bit on sources and output gradients holding zeros of either sign,
+    products that underflow and subnormals, at ``PREMISE_TOKENS``. Two sources, the control, form them in the
+    kernels. Red when a one-source call's products reach the kernels. The log counts the calls on which the
     kernels' rule would have moved a bit, the premise's reach on the gradients."""
     module = _residual(1, MINI_WIDTH)
     formed, misses, moved = {1: set(), 2: set()}, [], 0
@@ -693,16 +705,13 @@ def test_one_source_keeps_its_outer_products_in_cublas():
                 )
                 if (report := _bit_report(got, want))
             ]
-            if sources == 1 and is_hopper_gpu():
+            if sources == 1:
                 with knob("1"), mock.patch.object(residual_family, "_forms_outer_products", return_value=True):
                     kernels_rule = _adversarial_run(call)
                 moved += int(any(_bit_report(got, want) for got, want in zip(kernels_rule, plain, strict=True)))
-    if is_hopper_gpu():
-        log(f"  one source: the kernels' rule would move a bit on {moved} of {len(PREMISE_TOKENS)} token counts")
+    log(f"  one source: the kernels' rule would move a bit on {moved} of {len(PREMISE_TOKENS)} token counts")
     assert formed[1] == {False}, f"one source formed its outer products in the kernels: {formed[1]}"
-    assert formed[2] == {is_hopper_gpu()}, (
-        f"control: two sources formed their outer products in the kernels: {formed[2]}"
-    )
+    assert formed[2] == {True}, f"control: two sources formed their outer products in the kernels: {formed[2]}"
     assert not misses, f"{len(misses)} differences from plain autograd:\n" + "\n".join(misses[:10])
 
 
@@ -745,11 +754,15 @@ def test_a_removed_warm_up_is_caught_by_the_count():
     assert _compiled_binaries() > 0
 
 
-def test_finalizing_mini_leaves_nothing_to_compile_in_a_step():
+def test_finalizing_mini_leaves_nothing_to_compile_in_a_step(small_matmuls: bool):
     """End to end: finalizing tiny Inkling-2-Mini in bf16 with its queries frozen warms the kernels, and a step
-    compiles nothing more, its lone queries' outer products formed in the kernels on Hopper. Red when the family
-    warm-up misses a variant a step meets, or when no residual of the step runs its backward on the kernels, which
-    would make the count vacuous."""
+    compiles nothing more, its lone queries' outer products formed in the kernels. At a default run's settings
+    (``small_matmuls``) the warm-up covers the small matmuls' kernel and the step sums them on it; with
+    ``HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0`` the step leaves them to cuBLAS and the warm-up compiles none of their
+    binaries. Red when the family warm-up misses a variant a step meets or compiles small matmuls the step does not
+    run, or when no residual of the step runs its backward, its outer products or, at the default, a small matmul on
+    the kernels, which would make the count vacuous."""
+    settings = defaults if small_matmuls else functools.partial(knob, "1")
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     excite_fused_paths(model)
@@ -759,20 +772,24 @@ def test_finalizing_mini_leaves_nothing_to_compile_in_a_step():
             param.requires_grad_(False)
     kernel_warmups.register_kernel_warmup(warm_attention_residuals)
     _clear_kernel_caches()
-    with knob("1"):
+    with settings():
         finalize_loaded_model(model)
     warm = _compiled_binaries()
     assert warm > 0, "finalizing warmed no kernel"
+    ordered_warm = _compiled_binaries((kernels._ordered_matmul_kernel,))
+    assert (ordered_warm > 0) is small_matmuls, f"finalizing compiled {ordered_warm} small-matmul binaries"
     input_ids = torch.randint(0, model.config.vocab_size, (2, 37), device=DEV)
     with (
-        knob("1"),
+        settings(),
         mock.patch.object(residual_family, "attention_residual_backward", wraps=attention_residual_backward) as calls,
         mock.patch.object(residual_family, "norm_gradient_products", wraps=norm_gradient_products) as launches,
+        mock.patch.object(residual_family, "ordered_matmul", wraps=kernels.ordered_matmul) as ordered,
     ):
         model(input_ids=input_ids, labels=input_ids, use_cache=False).loss.backward()
     assert calls.call_count > 0, "no residual of the step ran its backward on the kernels"
+    assert (ordered.call_count > 0) is small_matmuls, f"{ordered.call_count} small matmuls on the kernel in the step"
     formed = sum(isinstance(call.args[1], OuterProductFactors) for call in launches.call_args_list)
-    assert (formed > 0) is is_hopper_gpu(), f"{formed} backwards formed their outer products in the kernels"
+    assert formed > 0, "no backward formed its outer products in the kernels"
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled in the step"
 
 
@@ -845,16 +862,18 @@ def _agrees(call: ResidualCall) -> bool:
 
 
 def test_mini_call_sites_timed(metrics: dict):
-    """Milliseconds per call at each of Mini's call sites over 16,384 tokens, kernel path against plain autograd and,
-    on Hopper, a lone query's outer products left to cuBLAS and the forward's sources stacked in fp32 rather than read
-    in place, and the per-step totals weighted by forwards and count. Its check is that each timed call's gradients
-    are autograd's bit for bit; the timings are metrics, not bounds."""
-    variants = {"kernel": ("1", contextlib.nullcontext), "plain": ("0", contextlib.nullcontext)}
-    if is_hopper_gpu():
-        cublas = functools.partial(mock.patch.object, residual_family, "_forms_outer_products", return_value=False)
-        variants["kernel, cuBLAS outer products"] = ("1", cublas)
-        stacked = functools.partial(mock.patch.dict, os.environ, {IN_PLACE_KNOB: "0"})
-        variants["kernel, stacked sources"] = ("1", stacked)
+    """Milliseconds per call at each of Mini's call sites over 16,384 tokens, kernel path against plain autograd, a
+    lone query's outer products left to cuBLAS and the forward's sources stacked in fp32 rather than read in place,
+    and the per-step totals weighted by forwards and count. Its check is that each timed call's gradients are
+    autograd's bit for bit; the timings are metrics, not bounds."""
+    cublas = functools.partial(mock.patch.object, residual_family, "_forms_outer_products", return_value=False)
+    stacked = functools.partial(mock.patch.dict, os.environ, {IN_PLACE_KNOB: "0"})
+    variants = {
+        "kernel": ("1", contextlib.nullcontext),
+        "plain": ("0", contextlib.nullcontext),
+        "kernel, cuBLAS outer products": ("1", cublas),
+        "kernel, stacked sources": ("1", stacked),
+    }
     totals = dict.fromkeys(variants, 0.0)
     log(f"  {'site':<16} n q  partial   " + "   ".join(f"{name} fwd/bwd ms" for name in variants))
     for call in MINI_CALLS:
@@ -912,6 +931,10 @@ def run(ctx) -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--part", choices=("checks", "timing"), default="checks")
     args = parser.parse_args()
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the attention residual's kernels serve Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     # Full fp32, as model loading pins it for a run and the Hopper rule requires.
     torch.backends.cuda.matmul.allow_tf32 = False
     checks: dict[str, bool] = {}
@@ -929,7 +952,14 @@ def run(ctx) -> dict:
     record_check(checks, "in_place_forward", test_sources_read_in_place_feed_torch_the_stacked_paths_tensors)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "removed_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
-    record_check(checks, "finalizing_mini_warms", test_finalizing_mini_leaves_nothing_to_compile_in_a_step)
+    record_check(
+        checks, "finalizing_mini_warms", lambda: test_finalizing_mini_leaves_nothing_to_compile_in_a_step(True)
+    )
+    record_check(
+        checks,
+        "finalizing_mini_warms_small_matmuls_off",
+        lambda: test_finalizing_mini_leaves_nothing_to_compile_in_a_step(False),
+    )
     record_check(checks, "predicate_on_cuda", test_the_predicate_admits_frozen_cuda_calls_only)
     return {"checks": checks, "metrics": metrics}
 

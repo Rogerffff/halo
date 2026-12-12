@@ -2063,7 +2063,9 @@ def test_the_attention_reads_staged_masks_refilled_once_a_backward_in_the_knob_o
     keys = {key for plan in state.plans.values() for key in plan.mask_keys}
     assert keys and all(plan.mask_keys for plan in state.plans.values())
     assert all((key[0] == flex._KERNEL_MASKS) == (path == "kernel") for key in keys), keys
-    assert all(cleared) and copies[1:] == [len(state.statics.masks)] * 4, copies
+    # One copy per staged call: FlexAttention's calls are one per row, the kernel's one over the batch.
+    staged_calls = sum(len(own) for own in state.statics.masks.values())
+    assert all(cleared) and copies[1:] == [staged_calls] * 4, copies
     staged = {
         t.data_ptr()
         for own in state.statics.masks.values()
@@ -2077,9 +2079,15 @@ def test_the_attention_reads_staged_masks_refilled_once_a_backward_in_the_knob_o
             by_graph.setdefault(graph, []).append((kind, arguments))
     assert len(by_graph) == CALLS
     for seen in by_graph.values():
-        (kind, arguments), *replays = seen
-        assert kind == "capture" and set(arguments[2]) <= staged and len(replays) == 4
-        assert all(kind == "replay" and again == arguments for kind, again in replays)
+        # The capture's launches, then each replay's in their order: the kernel launches once a layer call,
+        # FlexAttention once a row.
+        captured = [arguments for kind, arguments in seen if kind == "capture"]
+        assert captured and all(set(arguments[2]) <= staged for arguments in captured)
+        assert (
+            seen
+            == [("capture", arguments) for arguments in captured]
+            + [("replay", arguments) for arguments in captured] * 4
+        )
 
 
 def _on_the_kernel(monkeypatch, model) -> None:

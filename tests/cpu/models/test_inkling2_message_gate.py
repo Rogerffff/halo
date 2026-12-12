@@ -58,7 +58,9 @@ LORA_RANK = 4
 
 
 @pytest.fixture(autouse=True)
-def _patched():
+def _patched(monkeypatch):
+    # The kernels serve Hopper alone: the calls here report CUDA on a Hopper device unless a test says otherwise.
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     apply_inkling2_patches()
 
 
@@ -219,6 +221,19 @@ def test_every_unservable_call_names_its_reason(gate, mutate, reason):
 
 def test_a_servable_call_has_no_reason(gate):
     assert family._unfusable_reason(gate, *_cuda_views()) is None
+
+
+def test_off_hopper_a_servable_call_runs_the_eager_forward_silently(gate, monkeypatch):
+    """On a GPU other than Hopper a call the kernels serve on Hopper is an expected fallback: the eager forward, no
+    log. Red when the check admits it off Hopper, where the kernels are unverified."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
+    monkeypatch.setattr(family, "_warned_fallbacks", set())
+    monkeypatch.setattr(family, "is_global_main_process", lambda: True)
+    h, m = _cuda_views()
+    assert family._unfusable_reason(gate, h, m) == family._EXPECTED_FALLBACK
+    with logged_messages(family.logger) as messages:
+        assert not is_message_gate_fusable(gate, h, m)
+    assert messages == []
 
 
 def _refuse_to_read(name: str):
@@ -415,20 +430,16 @@ def test_gates_sharing_h_hand_it_every_gradient_in_eager_order(stand_ins, monkey
     assert not torch.equal(summed["source"], stock[1]["source"]), "control: pre-summed gradients agreed"
 
 
-@pytest.mark.parametrize(
-    ("knob", "hopper", "hidden_factors"), [("1", True, 1), ("0", True, 3), ("1", False, 3)],
-    ids=["shared", "knob off", "another GPU"],
-)  # fmt: skip
+@pytest.mark.parametrize(("knob", "hidden_factors"), [("1", 1), ("0", 3)], ids=["shared", "knob off"])
 @pytest.mark.parametrize("dtypes", ["bf16", "fp32"])
 def test_gates_on_one_hidden_state_compute_its_row_factor_once_on_hopper(
-    stand_ins, monkeypatch, dtypes, knob, hopper, hidden_factors
+    stand_ins, monkeypatch, dtypes, knob, hidden_factors
 ):
-    """A sliding loop layer's q, k and v gates on one ``h`` compute its row factor once on Hopper with the knob on and
-    once each otherwise, beside each message's own, and give the stock forward's bits either way, the outputs and
-    every gradient, each gate's backward its own. Red when the gates stop sharing, share off Hopper or with the knob
-    off, or a shared factor moves a bit."""
+    """A sliding loop layer's q, k and v gates on one ``h`` compute its row factor once with the knob on and once each
+    with it off, beside each message's own, and give the stock forward's bits either way, the outputs and every
+    gradient, each gate's backward its own. Red when the gates stop sharing, share with the knob off, or a shared
+    factor moves a bit."""
     monkeypatch.setenv(SHARED_KNOB, knob)
-    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     gates = [build_message_gate(HIDDEN, RANK, *PROJECTION_DTYPES[dtypes], seed=k) for k in range(3)]
     source, messages = _leaves("sliding")
     stock = _sliding_layer(stock_message_gate_forward, gates, source, messages)
@@ -436,23 +447,18 @@ def test_gates_on_one_hidden_state_compute_its_row_factor_once_on_hopper(
     for module in (kernels, family):
         monkeypatch.setattr(module, "row_rstd", lambda x, eps: factors.append(x) or real(x, eps))
     fused = _sliding_layer(fused_message_gate_forward, gates, source, messages)
-    _assert_same_bits(fused, stock, f"{dtypes} shared h, knob {knob}, Hopper {hopper}")
+    _assert_same_bits(fused, stock, f"{dtypes} shared h, knob {knob}")
     assert len(factors) == hidden_factors + 3, f"{len(factors)} row factors for three gates"
 
 
-@pytest.mark.parametrize(
-    ("knob", "hopper", "hidden_factors"), [("1", True, 1), ("0", True, 3), ("1", False, 3)],
-    ids=["shared", "knob off", "another GPU"],
-)  # fmt: skip
+@pytest.mark.parametrize(("knob", "hidden_factors"), [("1", 1), ("0", 3)], ids=["shared", "knob off"])
 def test_a_no_grad_pass_shares_the_hidden_states_factor_as_the_recorded_one_does(
-    stand_ins, monkeypatch, knob, hopper, hidden_factors
+    stand_ins, monkeypatch, knob, hidden_factors
 ):
     """A reentrant checkpoint's no-grad first pass, about half a step's gate forwards, computes ``h``'s row factor
-    once on Hopper with the knob on and once per gate otherwise, beside each message's own, and gives the stock
-    gates' outputs bit for bit. Red when the no-grad branch of ``unit_rms_concat`` recomputes the factor it is
-    handed."""
+    once with the knob on and once per gate with it off, beside each message's own, and gives the stock gates'
+    outputs bit for bit. Red when the no-grad branch of ``unit_rms_concat`` recomputes the factor it is handed."""
     monkeypatch.setenv(SHARED_KNOB, knob)
-    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     gates = [build_message_gate(HIDDEN, RANK, *PROJECTION_DTYPES["bf16"], seed=k) for k in range(3)]
     source, messages = _leaves("sliding")
     pairs = list(zip(gates, messages.unbind(-2)[:3], strict=True))
@@ -466,11 +472,10 @@ def test_a_no_grad_pass_shares_the_hidden_states_factor_as_the_recorded_one_does
     assert len(factors) == hidden_factors + 3, f"{len(factors)} row factors for three gates"
 
 
-def test_a_hidden_states_factor_serves_only_its_tensor_version_and_eps(monkeypatch):
+def test_a_hidden_states_factor_serves_only_its_tensor_version_and_eps():
     """The held factor serves only the tensor it was computed for at the version and eps it saw: another eps or the
     tensor changed in place computes it again, and an inference tensor, which keeps no version, holds none. Red when
     a check is dropped, which hands such a gate a stale factor."""
-    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     hidden = torch.randn(BATCH, SEQ, HIDDEN)
     first = family._hidden_row_factor(hidden, EPS)
     assert family._hidden_row_factor(hidden, EPS) is first and torch.equal(first, row_rstd(hidden, EPS))
@@ -843,12 +848,11 @@ def test_the_layout_is_read_off_the_text_config_wherever_the_gates_sit():
 
 @pytest.fixture
 def warmed(monkeypatch):
-    """A CUDA host whose current device is ``CURRENT_DEVICE``, a GPU other than Hopper; the warm-up records instead of
-    compiling, and the status lines are collected."""
+    """A CUDA host whose current device is ``CURRENT_DEVICE``, a Hopper GPU unless a test says otherwise; the warm-up
+    records instead of compiling, and the status lines are collected."""
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: CURRENT_DEVICE)
-    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
     monkeypatch.setattr(family, "warm_tanh_gated_mix_kernels", lambda *arguments: calls.append(arguments))
     monkeypatch.setattr(family, "is_global_main_process", lambda: True)
@@ -872,34 +876,36 @@ def test_finalizing_warms_the_current_device_for_a_model_on_cpu(warmed, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("knob", "hopper", "status"),
-    [
-        ("1", True, "share its row factor"),
-        ("0", True, f"each compute its row factor ({SHARED_KNOB}=0)"),
-        ("1", False, "each compute its row factor (a GPU other than Hopper"),
-    ],
-    ids=["shared", "knob off", "another GPU"],
+    ("knob", "status"),
+    [("1", "share its row factor"), ("0", f"each compute its row factor ({SHARED_KNOB}=0)")],
+    ids=["shared", "knob off"],
 )
-def test_the_warm_up_says_whether_gates_share_a_hidden_states_row_factor(warmed, monkeypatch, knob, hopper, status):
+def test_the_warm_up_says_whether_gates_share_a_hidden_states_row_factor(warmed, monkeypatch, knob, status):
     """Red when the status line no longer says whether the gates on one hidden state share its row factor, or why
     not."""
     _, lines = warmed
     monkeypatch.setenv(SHARED_KNOB, knob)
-    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     warm_message_gate(_tiny_mini())
     assert len(lines) == 1 and status in lines[0], lines
 
 
 @pytest.mark.parametrize(
     ("setting", "status"),
-    [("knob-off", "HALO_INKLING2_MESSAGE_GATE_KERNELS=0"), ("no-cuda", "no CUDA device")],
+    [
+        ("knob-off", "HALO_INKLING2_MESSAGE_GATE_KERNELS=0"),
+        ("no-cuda", "no CUDA device"),
+        ("another-gpu", "a GPU other than Hopper (SM90), on which the kernels are not verified"),
+    ],
 )
 def test_a_warm_up_that_cannot_run_says_why_on_rank_0(warmed, monkeypatch, setting, status):
+    """Red when a run off the kernels, a GPU other than Hopper's among them, compiles them at load or says nothing."""
     calls, lines = warmed
     if setting == "knob-off":
         monkeypatch.setenv(KNOB, "0")
-    else:
+    elif setting == "no-cuda":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    else:
+        monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     warm_message_gate(_tiny_mini())
     assert calls == []
     assert len(lines) == 1 and "run their eager forward" in lines[0] and status in lines[0], lines

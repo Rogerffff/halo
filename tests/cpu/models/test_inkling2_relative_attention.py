@@ -212,13 +212,12 @@ def test_the_batch_flag_runs_the_kernel_over_the_batch_or_per_row(monkeypatch, c
 
 
 def test_the_kernel_masks_and_the_flex_masks_of_one_forward_keep_apart(calls):
-    """One forward's cache holds both paths' masks: a one-row FlexAttention call's key would otherwise meet the
-    kernel's (``True == 1``), and one path would read the other's masks."""
+    """One forward's cache holds both paths' masks under keys of their own, so neither path reads the other's."""
     position_ids = torch.arange(1500).unsqueeze(0)
-    flex_masks = attention._block_masks(position_ids, None, WINDOW, 1, 1500, 1)
+    flex_masks = attention._block_masks(position_ids, None, WINDOW, 1, 1500)
     kernel_masks = attention._kernel_masks(position_ids, None, WINDOW, 1, 1500, True)
     assert kernel_masks is not flex_masks and all(isinstance(m, relative_kernel.CallMasks) for m in kernel_masks)
-    assert attention._block_masks(position_ids, None, WINDOW, 1, 1500, 1) is flex_masks
+    assert attention._block_masks(position_ids, None, WINDOW, 1, 1500) is flex_masks
 
 
 def test_the_mask_build_caps_rows_at_the_32bit_index_range():
@@ -495,7 +494,7 @@ def _warmup_status(monkeypatch, caplog, *, hopper: bool, flag: str, dtype: torch
     )
     monkeypatch.setattr(attention, "_warmup_calls", lambda model: signatures)
     monkeypatch.setattr(attention, "_attention_on_kernel", lambda query, *args: query.transpose(1, 2).float() * 0)
-    monkeypatch.setattr(attention, "_attention_in_calls", lambda query, *args, **kwargs: query.transpose(1, 2) * 0)
+    monkeypatch.setattr(attention, "_attention_by_row", lambda query, *args: query.transpose(1, 2) * 0)
     monkeypatch.setattr(attention, "register_warmed_variant", lambda variant: None)
     monkeypatch.setattr(attention, "is_global_main_process", lambda: main)
     with caplog.at_level(logging.INFO, logger=attention.__name__):
@@ -643,11 +642,12 @@ def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signa
     monkeypatch.setattr(attention, "_warmup_calls", lambda model: {call})
     monkeypatch.setattr(attention, "_uses_relative_attention_kernel", lambda *args: on_kernel)
     monkeypatch.setattr(attention, "_attention_on_kernel", fake("kernel"))
-    monkeypatch.setattr(attention, "_attention_in_calls", fake("flex"))
+    monkeypatch.setattr(attention, "_attention_by_row", fake("flex"))
     monkeypatch.setattr(attention, "register_warmed_variant", registered.append)
     attention.warm_inkling2_relative_flex_kernels(None, dtype=torch.bfloat16, device=torch.device("cpu"))
-    path = "kernel" if on_kernel else "flex"
-    assert sorted(ran) == sorted((path, batch, grad) for batch in (1, 2) for grad in (True, False)), ran
+    # The kernel warms a one-row and a several-row call, FlexAttention the one-row call each of its calls is.
+    path, batches = ("kernel", (1, 2)) if on_kernel else ("flex", (1,))
+    assert sorted(ran) == sorted((path, batch, grad) for batch in batches for grad in (True, False)), ran
     expected = [
         relative_kernel.variant_key(
             torch.bfloat16, torch.device("cpu"), HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5

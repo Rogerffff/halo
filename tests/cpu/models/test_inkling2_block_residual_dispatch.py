@@ -64,6 +64,8 @@ class _ShardedQuery(nn.Parameter):
 def _fresh_fallback_log(monkeypatch):
     monkeypatch.setattr(family, "_warned_fallbacks", set())
     monkeypatch.setenv(KNOB, "1")
+    # The kernels serve Hopper alone: the calls here report CUDA on a Hopper device unless a test says otherwise.
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     # The kernel path holds plain autograd's bits with the small matmuls on cuBLAS, which their fixed order on Hopper
     # leaves; the small matmuls' own tests set the switch, or unset it for its default.
     monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
@@ -116,6 +118,18 @@ def test_a_frozen_cuda_residual_runs_on_the_kernels(module, sources, queries):
     module = _message_residual() if module == "message" else _block_residual(module)
     assert family._unfusable_reason(module, *_call(sources, queries)) is None
     assert family.is_attention_residual_fusable(module, *_call(sources, queries))
+
+
+@pytest.mark.parametrize(("module", "sources", "queries"), [(1, 2, 1), (3, 5, 3), ("message", 2, 4)])
+def test_off_hopper_a_call_the_kernels_serve_keeps_plain_autograd_silently(monkeypatch, module, sources, queries):
+    """On a GPU other than Hopper, a call the kernels take on Hopper keeps plain autograd as an expected fallback and
+    logs nothing. Red when the predicate admits it off Hopper, where the kernels are unverified."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
+    module = _message_residual() if module == "message" else _block_residual(module)
+    assert family._unfusable_reason(module, *_call(sources, queries)) == family._EXPECTED_FALLBACK
+    with logged_messages(family.logger) as messages:
+        assert not family.is_attention_residual_fusable(module, *_call(sources, queries))
+    assert messages == []
 
 
 def _drop_storage(query: torch.Tensor) -> torch.Tensor:
@@ -950,11 +964,10 @@ def test_the_layouts_are_read_off_the_config_and_queries(name, text, queries):
 
 @pytest.fixture
 def warmed(monkeypatch):
-    """The kernel warm-ups' calls, on a CUDA device the host does not have, a GPU other than Hopper."""
+    """The kernel warm-ups' calls, on a CUDA device the host does not have, Hopper unless a test says otherwise."""
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
     monkeypatch.setattr(family, "warm_block_attention_residual_kernels", lambda *arguments: calls.append(arguments))
@@ -974,19 +987,15 @@ _FP32_CALLS = {
 }
 
 
-@pytest.mark.parametrize("hopper", [False, True], ids=["other GPU", "Hopper"])
 @pytest.mark.parametrize(
     ("dtype", "device", "dtype_calls"),
     [(torch.float32, "cpu", _FP32_CALLS), (torch.bfloat16, "cpu", _BF16_CALLS), (torch.bfloat16, "meta", _BF16_CALLS)],
 )
-def test_finalizing_warms_every_variant_a_run_can_meet(
-    registry, warmed, monkeypatch, dtype, device, dtype_calls, hopper
-):
-    """Each kernel variant once, on the current CUDA device, wherever the residuals sit: the width, the sources' dtypes
-    and, on Hopper, the lone query's outer products in the kernels. The queries reach the kernels in fp32, so their
-    dtype picks no variant. Red when a variant a run meets is left out, warmed twice, or skipped for a model not yet on
-    its GPU."""
-    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+def test_finalizing_warms_every_variant_a_run_can_meet(registry, warmed, monkeypatch, dtype, device, dtype_calls):
+    """Each kernel variant once, on the current Hopper device, wherever the residuals sit: the width, the sources'
+    dtypes, the sources read in place or stacked, and the lone query's outer products in the kernels or not. The
+    queries reach the kernels in fp32, so their dtype picks no variant. Red when a variant a run meets is left out,
+    warmed twice, or skipped for a model not yet on its GPU."""
     apply_inkling2_patches()
     model = _tiny("inkling2_loop_text", dtype).to(device)
     # This module's warm-up alone: another one the patches register would build its kernels on the faked device.
@@ -996,18 +1005,16 @@ def test_finalizing_warms_every_variant_a_run_can_meet(
         finalize_loaded_model(model)
     width = TINY_INKLING2_LOOP_TEXT["hidden_size"]
     expected = {
-        (CUDA, width, hopper and q == 1 and sources > 1, block, partial, split)
+        (CUDA, width, q == 1 and sources > 1, block, partial, split)
         for q in (1, 3, 4)
         for sources in (1, 2)
         for block, partial, _ in dtype_calls
-        for split in ((False, True) if hopper else (False,))
+        for split in (False, True)
     }
     assert sorted(warmed, key=str) == sorted(expected, key=str)
-    outer = "in the kernels over two sources or more" if hopper else "by cuBLAS"
-    sources = "read in place on the kernels" if hopper else "stacked in fp32 (a norm factor the backward recomputes"
     assert any(
-        f"the forward's sources {sources}" in message
-        and f"outer products formed {outer}; {len(expected)} warm-up calls" in message
+        "the forward's sources read in place on the kernels" in message
+        and f"outer products formed in the kernels over two sources or more; {len(expected)} warm-up calls" in message
         for message in messages
     ), messages
 
@@ -1068,15 +1075,23 @@ def test_the_warm_up_ignores_whether_the_queries_train(warmed):
 
 
 @pytest.mark.parametrize(
-    ("knob", "cuda", "status"), [("0", True, f"{KNOB} is off"), (None, False, "no CUDA device")], ids=["0", "no CUDA"]
+    ("knob", "cuda", "hopper", "status"),
+    [
+        ("0", True, True, f"{KNOB} is off"),
+        (None, False, True, "no CUDA device"),
+        (None, True, False, "a GPU other than Hopper (SM90), on which the kernels are not verified"),
+    ],
+    ids=["0", "no CUDA", "another GPU"],
 )
-def test_a_run_off_the_kernels_warms_nothing_and_says_why(warmed, monkeypatch, knob, cuda, status):
-    """Red when a run with the knob at 0, or without CUDA under the default, compiles the kernels at load."""
+def test_a_run_off_the_kernels_warms_nothing_and_says_why(warmed, monkeypatch, knob, cuda, hopper, status):
+    """Red when a run with the knob at 0, without CUDA or on a GPU other than Hopper under the default compiles the
+    kernels at load."""
     if knob is None:
         monkeypatch.delenv(KNOB)
     else:
         monkeypatch.setenv(KNOB, knob)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     with logged_messages(family.logger) as messages:
         family.warm_attention_residuals(_tiny("inkling2_loop_text"))
     assert warmed == []
@@ -1498,18 +1513,23 @@ def test_one_inner_element_multiplies_on_torch_keeping_a_zeros_sign(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    ("switch", "hopper", "clause"),
+    ("switch", "hopper", "ending"),
     [
-        (None, True, "run in a fixed order on Halo's kernel"),
-        (None, False, "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"),
-        ("0", True, "run on cuBLAS (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0)"),
+        (None, True, "the matmuls over the sources or queries run in a fixed order on Halo's kernel."),
+        (None, False, "keep plain autograd: a GPU other than Hopper (SM90), on which the kernels are not verified."),
+        (
+            "0",
+            True,
+            "the matmuls over the sources or queries run on cuBLAS (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0).",
+        ),
     ],
     ids=["default on Hopper", "default on another GPU", "0 on Hopper"],
 )
-def test_the_warm_up_compiles_the_ordered_matmul_only_where_it_runs(warmed, monkeypatch, switch, hopper, clause):
+def test_the_warm_up_compiles_the_ordered_matmul_only_where_it_runs(warmed, monkeypatch, switch, hopper, ending):
     """One ``warm_ordered_matmul`` per width by default on Hopper, none otherwise, and the rank-0 line says where the
-    small matmuls run, naming the switch where it is set off. Red when a run off the kernel compiles it at load, as
-    the switch at 0 must not, or a run on it leaves it to its first step."""
+    small matmuls run, naming the switch where it is set off, or that the residuals keep plain autograd off Hopper.
+    Red when a run off the kernel compiles it at load, as the switch at 0 and another GPU must not, or a run on it
+    leaves it to its first step."""
     _set_small_matmul_switch(monkeypatch, switch)
     monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     ordered = []
@@ -1518,7 +1538,7 @@ def test_the_warm_up_compiles_the_ordered_matmul_only_where_it_runs(warmed, monk
         family.warm_attention_residuals(_tiny("inkling2_loop_text"))
     width = TINY_INKLING2_LOOP_TEXT["hidden_size"]
     assert ordered == ([(CUDA, width, inner) for inner in (2, 3, 4, 5)] if switch is None and hopper else []), ordered
-    assert len(messages) == 1 and messages[0].endswith(f"the matmuls over the sources or queries {clause}."), messages
+    assert len(messages) == 1 and messages[0].endswith(ending), messages
 
 
 if __name__ == "__main__":

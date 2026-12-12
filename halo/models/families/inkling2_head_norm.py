@@ -1,7 +1,7 @@
 """Inkling-2-Mini's head-vector norms (the query, key and relative-bias L2 clips and the value RMS norm) on the kernels
-of ``halo/kernels/head_vector_norm.py``, behind ``HALO_INKLING2_NORM_KERNELS``: which calls the kernels serve
-(``is_head_norm_fusable``; any other runs upstream's forward, the reference), the patched forwards, the decoder layer's
-mark on its value norm, and the load-time warm-up of each head width."""
+of ``halo/kernels/head_vector_norm.py``, on Hopper, behind ``HALO_INKLING2_NORM_KERNELS``: which calls the kernels
+serve (``is_head_norm_fusable``; any other runs upstream's forward, the reference), the patched forwards, the decoder
+layer's mark on its value norm, and the load-time warm-up of each head width."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch import nn
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_process
 from halo.kernels.head_vector_norm import (
     ALIGNMENT,
     MAX_WIDTH,
@@ -29,9 +30,10 @@ from halo.runtime.ranks import is_global_main_process
 # INFO: the warm-up's status line is the record of whether a run's head-vector norms take the kernels.
 logger = info_logger(__name__)
 
-# The reason of a call off CUDA, empty, not bf16, of a shape upstream rejects, or on an RMS norm not marked as a
-# head-vector norm: expected, so never logged.
-_EXPECTED_FALLBACK = "off CUDA, empty, not bf16, misshapen or not a head-vector norm"
+# The reason of a call off CUDA, empty, not bf16, of a shape upstream rejects, on an RMS norm not marked as a
+# head-vector norm, or off Hopper: expected, so never logged. The kernels are verified bit for bit on Hopper alone, so
+# another GPU runs upstream's forward.
+_EXPECTED_FALLBACK = "off CUDA, empty, not bf16, misshapen, not a head-vector norm or off Hopper"
 # Set on each value projection's RMS norm by ``build_value_norm_marking_forward``: upstream's class also normalizes the
 # block residuals' sources and the message gate's inputs, whose widths the warm-up does not cover.
 HEAD_VECTOR_NORM_ATTR = "normalizes_head_vectors"
@@ -104,6 +106,8 @@ def _unfusable_reason(module: nn.Module, x: torch.Tensor, position_ids: torch.Te
         return _EXPECTED_FALLBACK
     if x.dim() != 4:
         return _EXPECTED_FALLBACK  # not head vectors
+    if not is_hopper_process():
+        return _EXPECTED_FALLBACK
     if not _is_power_of_two(x.shape[-1]):
         return f"head width {x.shape[-1]}, where the kernels take a power of two up to {MAX_WIDTH}"
     if not has_kernel_layout(x):
@@ -120,11 +124,12 @@ def _log_fallback(reason: str) -> None:
 
 
 def is_head_norm_fusable(module: nn.Module, x: torch.Tensor, position_ids: torch.Tensor | None = None) -> bool:
-    """Whether ``module``'s call on ``x`` runs on the kernels: the knob is on; ``x`` is a contiguous, 16-byte-aligned
-    CUDA bf16 ``[B, N, H, D]`` with ``D`` a power of two; an RMS norm carries ``HEAD_VECTOR_NORM_ATTR``; a scale is a
-    frozen plain parameter of shape ``[H, D]``; thresholds and eps are Python numbers; a log-scaled clip holds
-    upstream's unhooked clip and log scale and takes ``[B or 1, N]`` positions. Autocast changes nothing on either
-    path. A call the knob would take but that cannot run logs its reason once on rank 0."""
+    """Whether ``module``'s call on ``x`` runs on the kernels: the knob is on; the process runs on Hopper; ``x`` is a
+    contiguous, 16-byte-aligned CUDA bf16 ``[B, N, H, D]`` with ``D`` a power of two; an RMS norm carries
+    ``HEAD_VECTOR_NORM_ATTR``; a scale is a frozen plain parameter of shape ``[H, D]``; thresholds and eps are Python
+    numbers; a log-scaled clip holds upstream's unhooked clip and log scale and takes ``[B or 1, N]`` positions.
+    Autocast changes nothing on either path. A call the knob would take but that cannot run logs its reason once on
+    rank 0, unless it is off Hopper."""
     if not uses_head_norm_kernels():
         return False
     reason = _unfusable_reason(module, x, position_ids)
@@ -220,14 +225,16 @@ def _inactive_reason() -> str | None:
         return "HALO_INKLING2_NORM_KERNELS=0"
     if not torch.cuda.is_available():
         return "no CUDA device"
+    if not is_hopper_process():
+        return "a GPU other than Hopper (SM90), on which the kernels are not verified"
     return None
 
 
 def warm_head_norms(model: nn.Module) -> None:
-    """Compile the kernels for a model holding Inkling-2-Mini's clips, on the current CUDA device at each head width
-    the config names (query and key, sliding and full, and the relative states), and say on rank 0 whether the kernels
-    serve it; any other model does nothing. A width that is no power of two compiles nothing: its calls run upstream's
-    forward. Rank-local, no collective."""
+    """Compile the kernels for a model holding Inkling-2-Mini's clips, on the current CUDA device if it is Hopper, at
+    each head width the config names (query and key, sliding and full, and the relative states), and say on rank 0
+    whether the kernels serve it; any other model does nothing. A width that is no power of two compiles nothing: its
+    calls run upstream's forward. Rank-local, no collective."""
     clips = _L2_CLIP_CLASSES + _SCALED_L2_CLIP_CLASSES + _LOG_SCALED_L2_CLIP_CLASSES
     if not any(isinstance(module, clips) for module in model.modules()):
         return

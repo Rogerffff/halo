@@ -1,4 +1,4 @@
-"""Inkling-2-Mini's message gate on the kernels of ``halo/kernels/tanh_gated_mix.py``, behind
+"""Inkling-2-Mini's message gate on the kernels of ``halo/kernels/tanh_gated_mix.py``, on Hopper, behind
 ``HALO_INKLING2_MESSAGE_GATE_KERNELS``: the norms ahead of the gate's three projections and the mix after them, with
 the eager forward's bits forward and backward, while the projections keep their module calls. Which calls the kernels
 serve (``is_message_gate_fusable``; any other runs the eager forward), the hidden state's row factor the gates that
@@ -29,8 +29,9 @@ from halo.runtime.ranks import is_global_main_process
 # INFO: the warm-up's status line is the record of whether a run's message gates take the kernels.
 logger = info_logger(__name__)
 
-# The reason of a call off CUDA, empty, or with a message the eager forward rejects: expected, so never logged.
-_EXPECTED_FALLBACK = "off CUDA, empty or mismatched input"
+# The reason of a call off CUDA, empty, with a message the eager forward rejects or off Hopper: expected, so never
+# logged. The kernels are verified bit for bit on Hopper alone, so another GPU runs the eager forward.
+_EXPECTED_FALLBACK = "off CUDA, empty, mismatched input or off Hopper"
 # The attribute on a gate's fp32 hidden states holding their row factor, with the version and eps it was computed at.
 _HIDDEN_ROW_FACTOR_ATTR = "_halo_message_gate_row_factor"
 _warned_fallbacks: set[str] = set()
@@ -42,7 +43,7 @@ def uses_message_gate_kernels() -> bool:
 
 
 def uses_shared_hidden_norm() -> bool:
-    """Whether gates on the kernels that read one hidden-state tensor share its row factor, on Hopper. Read per call."""
+    """Whether gates on the kernels that read one hidden-state tensor share its row factor. Read per call."""
     return env_flag("HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM", True)
 
 
@@ -62,6 +63,8 @@ def _unfusable_reason(gate: nn.Module, hidden_states: torch.Tensor, message: tor
         return _EXPECTED_FALLBACK
     if message.shape != hidden_states.shape:
         return _EXPECTED_FALLBACK  # a mismatched pair raises in the eager forward, as it always has
+    if not is_hopper_process():
+        return _EXPECTED_FALLBACK
     norm = gate.norm
     if type(norm) is not inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm:
         return f"a {type(norm).__name__} norm where the kernels stand in for upstream's unweighted RMS norm"
@@ -105,9 +108,10 @@ def _log_fallback(reason: str) -> None:
 
 def is_message_gate_fusable(gate: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor) -> bool:
     """Whether ``gate`` runs on the kernels for the fp32 ``hidden_states`` and ``message`` its forward upcast: the knob
-    is on, the norm is upstream's unhooked unweighted RMS norm, the two are CUDA tensors of one shape whose rows share
-    one stride, and ``down_proj`` holds bf16, fp16 or fp32. Frozen, trained and adapter-wrapped projections all run. A
-    CUDA call the knob would take but that cannot run logs its reason once on rank 0; a CPU call never logs."""
+    is on, the process runs on Hopper, the norm is upstream's unhooked unweighted RMS norm, the two are CUDA tensors of
+    one shape whose rows share one stride, and ``down_proj`` holds bf16, fp16 or fp32. Frozen, trained and
+    adapter-wrapped projections all run. A CUDA call the knob would take but that cannot run logs its reason once on
+    rank 0, unless it is off Hopper; a CPU call never logs."""
     if not uses_message_gate_kernels():
         return False
     reason = _unfusable_reason(gate, hidden_states, message)
@@ -117,20 +121,12 @@ def is_message_gate_fusable(gate: nn.Module, hidden_states: torch.Tensor, messag
     return False
 
 
-def _shared_hidden_norm_reason() -> str | None:
-    if not uses_shared_hidden_norm():
-        return "HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM=0"
-    if not is_hopper_process():
-        return "a GPU other than Hopper (SM90), on which it is not verified"
-    return None
-
-
 def _hidden_row_factor(hidden_states: torch.Tensor, eps: float) -> torch.Tensor | None:
     """``row_rstd(hidden_states, eps)``, computed once for the tensor at its version and held on it, so the q, k and v
     gates of a sliding loop layer, which read one hidden state, compute it once; ``None``, each gate computing its
-    own, where ``_shared_hidden_norm_reason`` gives a reason or the tensor keeps no version (an inference tensor). The
-    norm's ops are deterministic, so each gate would compute these bits; each gate's backward stays its own."""
-    if _shared_hidden_norm_reason() is not None or hidden_states.is_inference():
+    own, where ``uses_shared_hidden_norm`` is off or the tensor keeps no version (an inference tensor). The norm's ops
+    are deterministic, so each gate would compute these bits; each gate's backward stays its own."""
+    if not uses_shared_hidden_norm() or hidden_states.is_inference():
         return None
     key = (hidden_states._version, eps)
     held = getattr(hidden_states, _HIDDEN_ROW_FACTOR_ATTR, None)
@@ -176,10 +172,10 @@ def _log_status(status: str) -> None:
 
 
 def warm_message_gate(model: nn.Module) -> None:
-    """Compile on the current CUDA device every kernel of both functions, forward and backward, for the fp32 inputs
-    the gate's forward upcasts and the projections in each dtype they take (under FSDP2 a weight reads in its compute
-    dtype, not the stored one), so no step compiles one. Rank-local, no collective. Rank 0 logs whether the gates take
-    the kernels and, if not, why."""
+    """Compile on the current CUDA device, if it is Hopper, every kernel of both functions, forward and backward, for
+    the fp32 inputs the gate's forward upcasts and the projections in each dtype they take (under FSDP2 a weight reads
+    in its compute dtype, not the stored one), so no step compiles one. Rank-local, no collective. Rank 0 logs whether
+    the gates take the kernels and, if not, why."""
     layout = find_message_gate_layout(model)
     if layout is None:
         return
@@ -189,10 +185,16 @@ def warm_message_gate(model: nn.Module) -> None:
     if not torch.cuda.is_available():
         _log_status("run their eager forward: no CUDA device")
         return
+    if not is_hopper_process():
+        _log_status("run their eager forward: a GPU other than Hopper (SM90), on which the kernels are not verified")
+        return
     start = time.perf_counter()
     warm_tanh_gated_mix_kernels(torch.device("cuda", torch.cuda.current_device()), *layout)
-    reason = _shared_hidden_norm_reason()
-    shared = f"each compute its row factor ({reason})" if reason else "share its row factor"
+    shared = (
+        "share its row factor"
+        if uses_shared_hidden_norm()
+        else "each compute its row factor (HALO_INKLING2_MESSAGE_GATE_SHARED_HIDDEN_NORM=0)"
+    )
     _log_status(
         "run on the tanh-gated mix kernels where a call allows (fp32 CUDA inputs whose rows share a stride, an "
         f"unhooked norm), and the gates that read one hidden state {shared}; the warm-up took "

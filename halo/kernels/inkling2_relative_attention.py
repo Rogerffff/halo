@@ -176,11 +176,12 @@ class BackwardConfig(NamedTuple):
     delta_warps: int
 
 
-# The only launches, each FlexAttention's own on Inkling-2-Mini's Hopper calls: the forward's 64 queries a program on 4
-# warps and 2 stages over 64-key blocks, the backward's Hopper tiles on the template's sm90 warps and stages, and the
-# delta reduction's 8 rows a program, in the class of block sizes Inductor's first-launch timing takes on every bf16
-# shape measured. The same operations run in the same order, so a call's values are FlexAttention's bit for bit, and
-# no launch times itself.
+# The only launches, the ones FlexAttention's template runs on Hopper when handed these tiles: the forward's 64 queries
+# a program on 4 warps and 2 stages over 64-key blocks, the backward's (32, 128, 128, 32) on the template's sm90 warps
+# and stages, and the delta reduction's 8 rows a program, in the class of block sizes Inductor's first-launch timing
+# takes on every bf16 shape measured. The same operations run in the same order, so a call's values are those of
+# FlexAttention on these tiles bit for bit, but for a relative-logit gradient entry whose fp32 score gradient is
+# subnormal, which FlexAttention holds as +0; and no launch times itself.
 FORWARD_CONFIG = ForwardConfig(64, 64, 4, 2)
 BACKWARD_CONFIG = BackwardConfig(32, 128, 128, 32, 8, 3, 8, 4)
 

@@ -7,6 +7,7 @@ the comparison must see. Inkling-2-Small's LoRA row launches no kernel and keeps
 
 import copy
 import os
+import sys
 from contextlib import ExitStack, contextmanager
 from unittest import mock
 
@@ -19,6 +20,7 @@ from torch.distributed.tensor import DTensor
 from transformers.models.inkling2.modeling_inkling2 import Inkling2ShortConvolution
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopShortConvolution
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import causal_depthwise_conv as kernels
 from halo.models.families import inkling2_short_convolution as family
 from halo.models.families.inkling2 import apply_inkling2_patches
@@ -354,6 +356,10 @@ def check_decoding():
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_short_convolution", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the causal depthwise convolution kernel serves Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}

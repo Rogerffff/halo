@@ -108,6 +108,8 @@ def _patched(monkeypatch):
     monkeypatch.setattr(family, "_warned_fallbacks", set())
     monkeypatch.setattr(hub_kernel_dispatch, "_package_kernel_functions", set())
     monkeypatch.setenv(KNOB, "1")
+    # The kernel serves Hopper alone: the calls here report CUDA on a Hopper device unless a test says otherwise.
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     apply_inkling2_patches()
     for modeling in (inkling2_modeling, inkling2_loop_modeling):
         _capture(monkeypatch, modeling, CAUSAL_CONV1D)
@@ -206,6 +208,21 @@ def test_smalls_static_convolution_runs_upstream_on_a_call_minis_takes_to_the_ke
         assert mini(x, conv_mask=_padding()) is sentinel
         assert len(calls) == len(checked) == 1
     _assert_upstream_result(out, small, UPSTREAM_SHORT_CONVOLUTION_FORWARD, x, conv_mask=_padding())
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(("cls", "upstream"), KERNEL_FAMILIES)
+def test_off_hopper_a_frozen_cuda_call_runs_upstream_silently(kernel_calls, caplog, monkeypatch, cls, upstream):
+    """On a GPU other than Hopper the call the kernel takes on Hopper runs upstream's forward and logs nothing. Red
+    when the predicate lets it through off Hopper, where the kernel is unverified."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
+    calls, _ = kernel_calls
+    module = _convolution(cls)
+    x = _hidden()
+    with caplog.at_level(logging.WARNING, logger=family.__name__):
+        out = module(x, conv_mask=_padding())
+    assert calls == []
+    _assert_upstream_result(out, module, upstream, x, conv_mask=_padding())
     assert _warnings(caplog) == []
 
 
@@ -574,18 +591,26 @@ def test_the_warmup_compiles_each_variant_the_convolutions_can_meet(monkeypatch,
 
 @pytest.mark.parametrize(
     "case",
-    ["HALO_SHORT_CONVOLUTION_KERNELS=0", "no CUDA device", "causal_conv1d_fn runs torch's conv1d", "no convolution"],
+    [
+        "HALO_SHORT_CONVOLUTION_KERNELS=0",
+        "no CUDA device",
+        "a GPU other than Hopper (SM90)",
+        "causal_conv1d_fn runs torch's conv1d",
+        "no convolution",
+    ],
 )
 def test_the_warmup_does_nothing_off_or_without_a_convolution(monkeypatch, caplog, case):
-    """Red if a kernel no call can take compiled (switched off, no CUDA device, or upstream's convolution on torch's
-    conv1d), or the load said nothing about why it is off; a model without a static convolution is another family's,
-    about which the line stays silent."""
+    """Red if a kernel no call can take compiled (switched off, no CUDA device, a GPU other than Hopper, or upstream's
+    convolution on torch's conv1d), or the load said nothing about why it is off; a model without a static convolution
+    is another family's, about which the line stays silent."""
     warmed = _record_warmups(monkeypatch)
     model = _convolutions()
     if case == "HALO_SHORT_CONVOLUTION_KERNELS=0":
         monkeypatch.setenv(KNOB, "0")
     elif case == "no CUDA device":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    elif case == "a GPU other than Hopper (SM90)":
+        monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     elif case == "causal_conv1d_fn runs torch's conv1d":
         for modeling in (inkling2_modeling, inkling2_loop_modeling):
             _capture(monkeypatch, modeling, None)

@@ -52,6 +52,8 @@ def _patched(monkeypatch):
     monkeypatch.setattr(family, "_warned_fallbacks", set())
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     monkeypatch.setenv(KNOB, "1")
+    # The kernel serves Hopper alone: the calls here report CUDA on a Hopper device unless a test says otherwise.
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     apply_inkling2_patches()
 
 
@@ -155,6 +157,23 @@ def test_expected_fallbacks_run_upstream_silently(kernel_calls, caplog, build, c
     assert _warnings(caplog) == []
 
 
+@pytest.mark.parametrize(("cls", "config_cls", "upstream"), KERNEL_FAMILIES)
+def test_off_hopper_a_cuda_bf16_call_runs_upstream_silently(
+    kernel_calls, caplog, monkeypatch, cls, config_cls, upstream
+):
+    """On a GPU other than Hopper the call the kernel takes on Hopper runs upstream's forward and logs nothing. Red
+    when the predicate lets it through off Hopper, where the kernel is unverified."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
+    calls, _ = kernel_calls
+    module = _module(cls, config_cls)
+    gate, up = _operands()
+    with caplog.at_level(logging.WARNING, logger=family.__name__):
+        out = module(gate, up)
+    assert calls == []
+    _assert_upstream_result(out, module, upstream, gate, up)
+    assert _warnings(caplog) == []
+
+
 def _broadcast_up(module):
     gate, up = _operands()
     return gate, up[:, :1]
@@ -246,10 +265,13 @@ def test_the_warmup_compiles_once_on_the_current_device_at_the_config_width(
     assert len(lines) == 1 and "runs on Halo's kernel" in lines[0] and str(WARM_WIDTH) in lines[0], lines
 
 
-@pytest.mark.parametrize("case", ["HALO_SOFTCAPPED_GLU=0", "HALO_FUSED_GLU=0", "no CUDA", "no activation"])
+@pytest.mark.parametrize(
+    "case",
+    ["HALO_SOFTCAPPED_GLU=0", "HALO_FUSED_GLU=0", "no CUDA", "a GPU other than Hopper (SM90)", "no activation"],
+)
 def test_the_warmup_does_nothing_off_or_without_the_activation(monkeypatch, caplog, case):
-    """Red if a switched-off kernel compiled, or the load said nothing about why it is off; a model without the
-    activation is another family's, about which the line stays silent."""
+    """Red if a switched-off kernel compiled, on a GPU other than Hopper among others, or the load said nothing about
+    why it is off; a model without the activation is another family's, about which the line stays silent."""
     warmed = _record_warmups(monkeypatch)
     model = _activation_model(inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU, Inkling2LoopTextConfig)
     if case == "HALO_SOFTCAPPED_GLU=0":
@@ -258,6 +280,8 @@ def test_the_warmup_does_nothing_off_or_without_the_activation(monkeypatch, capl
         monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", False)
     elif case == "no CUDA":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    elif case == "a GPU other than Hopper (SM90)":
+        monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     else:
         model = torch.nn.Linear(2, 2)
     with caplog.at_level(logging.INFO, logger=family.__name__):

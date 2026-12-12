@@ -4,16 +4,17 @@ residual, 8,192 tokens, one and three queries: the matmul forward matches upstre
 with the query frozen Small's residual keeps it and plain autograd. At Inkling-2-Mini's width (2304), with the query
 frozen and the small matmuls on cuBLAS, the kernel path gives plain autograd's outputs and gradients bit for bit, on
 every call Mini makes and over its
-final residual's four finished blocks in no more memory, a lone query's outer products in the kernels on Hopper, a
-later pass's message reads sharing one norm and, on Hopper, the forward handing its norm factor to the backward and
-reading its sources in place. Then
-tiny Inkling-2-Mini end to end, bit for bit against the knob-off step: the LoRA row's trainable set on the kernels, a
-trained query on plain autograd, decoding, row shapes, the three checkpointing settings and FSDP2, each with a planted
-fault; and tiny Inkling-2-Small, whose residuals never reach the kernel path."""
+final residual's four finished blocks in no more memory, a lone query's outer products in the kernels, a later
+pass's message reads sharing one norm and the forward handing its norm factor to the backward and reading its sources
+in place. Then tiny Inkling-2-Mini end to end, bit for bit against the knob-off step: the LoRA row's trainable set on
+the kernels, a trained query on plain autograd, decoding, row shapes, the three checkpointing settings and FSDP2, each
+with a planted fault; and tiny Inkling-2-Small, whose residuals never reach the kernel path. Another GPU skips: the
+kernels serve Hopper alone."""
 
 import contextlib
 import copy
 import os
+import sys
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -99,10 +100,10 @@ def kernel_backwards(fault=None):
 
 
 def _assert_outer_products(record, label: str) -> None:
-    """On Hopper at full fp32 precision each lone query's backward over two sources or more forms its outer products in
-    the kernels; no other does. Red when the rule's dispatch is lost or widened; on Hopper it shows the bitwise checks
-    ran those products."""
-    outer = is_hopper_gpu() and not torch.backends.cuda.matmul.allow_tf32
+    """At full fp32 precision each lone query's backward over two sources or more forms its outer products in the
+    kernels; no other does. Red when the rule's dispatch is lost or widened; it shows the bitwise checks ran those
+    products."""
+    outer = not torch.backends.cuda.matmul.allow_tf32
     expected = [
         queries == 1 and sources > 1 and outer for queries, sources in zip(record.queries, record.sources, strict=True)
     ]
@@ -338,14 +339,13 @@ def check_minis_calls_keep_autograds_bits_on_the_kernels() -> None:
 
 
 def check_the_forward_hands_its_norm_factor_over_on_hopper() -> None:
-    """A. On Hopper the kernel path's forward writes the norm out and saves its factor, and reads the sources in place:
-    it saves the finished blocks and the partial block, which the caller holds anyway, beside the norm, the factor,
-    the weights and the queries, six tensors. With ``HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES=0`` it saves their fp32
-    stack in place of the two, five; with ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0``, and on any other GPU, the
-    stack, the norm, the weights and the queries, four, and the backward recomputes the factor. Outputs and input
-    gradients are plain autograd's bit for bit each way, on Mini's lone-query, three-query and message calls at its
-    width, whose layouts the kernels read in place. Red when another GPU takes the written-out norm or the in-place
-    read, a knob stops turning its part off, or a bit moves."""
+    """A. The kernel path's forward writes the norm out and saves its factor, and reads the sources in place: it
+    saves the finished blocks and the partial block, which the caller holds anyway, beside the norm, the factor, the
+    weights and the queries, six tensors. With ``HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES=0`` it saves their fp32 stack
+    in place of the two, five; with ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0`` the stack, the norm, the weights
+    and the queries, four, and the backward recomputes the factor. Outputs and input gradients are plain autograd's bit
+    for bit each way, on Mini's lone-query, three-query and message calls at its width, whose layouts the kernels read
+    in place. Red when a knob stops turning its part off, or a bit moves."""
     failures = []
     for kind, sources in ((1, 5), (3, 3), ("message", 2)):
         with knob("0"):
@@ -359,7 +359,7 @@ def check_the_forward_hands_its_norm_factor_over_on_hopper() -> None:
             ):
                 fused = _mini_call(kind, sources, torch.float32)
             label = f"{kind} queries, {sources} sources, {FACTOR_KNOB}={saved}, {IN_PLACE_KNOB}={in_place}"
-            expected = {("1", "1"): 6, ("1", "0"): 5}.get((saved, in_place), 4) if is_hopper_gpu() else 4
+            expected = {("1", "1"): 6, ("1", "0"): 5}.get((saved, in_place), 4)
             if len(packed) != expected:
                 failures.append(f"{label}: {len(packed)} tensors saved, expected {expected}")
             failures += [
@@ -430,8 +430,8 @@ def check_a_passs_message_reads_share_one_norm() -> None:
             saved=saved_bytes,
             held=held,
         )
-    # Two rows a token: the fp32 norm; on Hopper the norm factor the forward hands over; and the fp32 stack of the
-    # sources where the forward does not read them in place (it reads them in place on Hopper unless the knob is off).
+    # Two rows a token: the fp32 norm; the norm factor the forward hands over; and the fp32 stack of the sources where
+    # the forward does not read them in place (it reads them in place unless the knob is off).
     in_place = inkling2_block_residual._in_place_sources_reason() is None
     width = (1 if in_place else 2) * MINI_HIDDEN + inkling2_block_residual._saves_norm_factor()
     norm_bytes = MINI_CALL_TOKENS * 2 * width * 4
@@ -709,6 +709,10 @@ def check_smalls_residuals_never_reach_the_kernels():
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the attention residual's kernels serve Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     record_check(checks, "one_query", lambda: check_matches_upstream_in_no_more_memory(1))

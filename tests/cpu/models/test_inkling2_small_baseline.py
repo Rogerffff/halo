@@ -7,6 +7,7 @@ runs on the tiny Inkling-2-Mini too, the control that it sees the kernels where 
 import functools
 import inspect
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -90,6 +91,7 @@ KERNEL_ENTRIES = (
 # (module, name) of the call in each warm-up that works on the device: a kernel's compile or a stream's workspaces.
 KERNEL_WARMERS = (
     (block_residual, "warm_block_attention_residual_kernels"),
+    (block_residual, "warm_ordered_matmul"),
     (message_gate, "warm_tanh_gated_mix_kernels"),
     (softcapped_glu, "warm_softcapped_glu_kernels"),
     (short_convolution, "warm_causal_depthwise_conv_kernels"),
@@ -101,12 +103,14 @@ KERNEL_WARMERS = (
     (recompute_graphs, "_warm_device_thread"),
 )
 WARMUP_LOGGERS = {module.__name__ for module, _ in KERNEL_WARMERS}
-# How many times each warmer runs for the tiny bf16 Mini, the attention residuals on a GPU other than Hopper: the
-# residuals once per partial block's dtype (bf16, and fp32 at the MLP input), the convolutions once per (taps,
+# How many times each warmer runs for the tiny bf16 Mini on Hopper: the residuals once per partial block's dtype
+# (bf16, and fp32 at the MLP input), sources read in place or stacked and a lone query's outer products formed in the
+# kernels or not, and their small matmuls once per inner dimension (two to five); the convolutions once per (taps,
 # channels) and the head norms once per head width, two of each in the tiny model; every other warmer once, the graph
 # tiers' backend and device thread among them, which the second tier takes from the first.
 MINI_WARMS = {
-    "warm_block_attention_residual_kernels": 2,
+    "warm_block_attention_residual_kernels": 8,
+    "warm_ordered_matmul": 4,
     "warm_tanh_gated_mix_kernels": 1,
     "warm_softcapped_glu_kernels": 1,
     "warm_causal_depthwise_conv_kernels": 2,
@@ -119,8 +123,6 @@ MINI_WARMS = {
 }
 # What each warmer's stand-in returns: as a backend, the capture stream the recompute's device warm-up reads.
 STAND_IN_BACKEND = SimpleNamespace(stream=None)
-# The family modules with a path that serves Hopper alone (the message gates' shared row factor among them).
-HOPPER_GATED = (output_gate, logit_softcap, residual_add, first_pass_graphs, message_gate)
 # The classes past the family prefix whose forward the kernels serve on Mini and upstream's stays on Small.
 KERNEL_CLASSES = (
     "SoftcappedSwiGLU",
@@ -135,15 +137,17 @@ KERNEL_CLASSES = (
 @pytest.fixture(autouse=True)
 def _patched(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
-    # The kernels gated to Hopper see one, so Mini's control reaches them on a host without a GPU.
-    for module in HOPPER_GATED:
-        monkeypatch.setattr(module, "is_hopper_process", lambda: True)
     # Mini's copied head and layers run only on CUDA, so their dispatch here keeps the knob and drops the device.
     monkeypatch.setattr(logit_softcap, "uses_head_copy", lambda model: logit_softcap.uses_logit_softcap_kernel())
     monkeypatch.setattr(residual_add, "uses_layer_copy", lambda layer: residual_add.uses_residual_add_kernel())
     for knob in KNOBS:
         monkeypatch.setenv(knob, "1")
     apply_inkling2_patches()
+    # Every module of the family's warm-ups serves Hopper alone and sees one, so Mini's control reaches the kernels on
+    # a host without a GPU.
+    for name in {warmup.__module__ for warmup in kernel_warmups._warmups}:
+        if hasattr(sys.modules[name], "is_hopper_process"):
+            monkeypatch.setattr(sys.modules[name], "is_hopper_process", lambda: True)
 
 
 def _wrapped_codes(forward) -> list:
@@ -285,16 +289,15 @@ def test_every_warmups_status_line_survives_a_warning_root():
 
 @pytest.mark.parametrize(("name", "warms"), [(SMALL, False), (MINI, True)])
 def test_the_warmups_compile_and_say_nothing_for_a_small_model(monkeypatch, caplog, name, warms):
-    """Every registered warm-up, on a CUDA device the host lacks and with upstream's convolution on causal-conv1d:
+    """Every registered warm-up, on a Hopper device the host lacks and with upstream's convolution on causal-conv1d:
     Inkling-2-Small's model compiles no kernel, makes no workspace and logs no status line; Inkling-2-Mini's, in bf16,
     runs each warmer as often as ``MINI_WARMS`` says, one graph-tier backend and one device warm-up among them, and
-    logs one line per warm-up, the control. Red when a warm-up reads Small's modules, or Mini's misses or repeats
-    one."""
+    logs one line per warm-up's module, the control. Red when a warm-up reads Small's modules, or Mini's misses or
+    repeats one."""
     compiled = {warmer: 0 for _, warmer in KERNEL_WARMERS}
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(block_residual, "is_hopper_process", lambda: False)
     monkeypatch.setattr(short_convolution, "_upstream_runs_the_package", lambda module: True)
 
     def counted(*_, warmer: str):
@@ -310,7 +313,7 @@ def test_the_warmups_compile_and_say_nothing_for_a_small_model(monkeypatch, capl
         warm_registered_kernels(model)
     lines = [record.getMessage() for record in caplog.records if record.name in WARMUP_LOGGERS]
     if warms:
-        assert compiled == MINI_WARMS and len(lines) == len(KERNEL_WARMERS), (compiled, lines)
+        assert compiled == MINI_WARMS and len(lines) == len(WARMUP_LOGGERS), (compiled, lines)
     else:
         assert set(compiled.values()) == {0} and lines == [], (compiled, lines)
 

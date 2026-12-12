@@ -9,6 +9,7 @@ bits at every call. Inkling-2-Small's class and its tiny model's EP layers launc
 import functools
 import hashlib
 import os
+import sys
 import time
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,7 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.hardware import is_hopper_gpu
 from halo.kernels import softcapped_glu as kernels
 from halo.kernels.rounded_arithmetic import fp32_scalar_and_reciprocal, sigmoid_rn, tanh_keeping_subnormals
 from halo.kernels.softcapped_glu import (
@@ -830,6 +832,10 @@ def test_smalls_ep_layers_keep_upstreams_activation(metrics: dict) -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="softcapped_glu", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the softcapped SwiGLU kernel serves Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}

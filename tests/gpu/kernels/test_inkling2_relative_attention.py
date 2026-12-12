@@ -71,6 +71,18 @@ WARMUP_LAUNCHES = 3
 TIMED_LAUNCHES = 10
 # Kernels listed per profiled layer call, by GPU time.
 PROFILED_KERNELS = 12
+# FlexAttention's options for the kernel's own launches, the reference its bits are held to: the forward's queries,
+# warps and stages and the backward's tiles, the key block and the backward's warps and stages left to FlexAttention,
+# which picks the kernel's.
+KERNEL_TILES = {
+    "BLOCK_M1": kernel.BACKWARD_CONFIG.block_m1,
+    "BLOCK_N1": kernel.BACKWARD_CONFIG.block_n1,
+    "BLOCK_M2": kernel.BACKWARD_CONFIG.block_m2,
+    "BLOCK_N2": kernel.BACKWARD_CONFIG.block_n2,
+    "fwd_BLOCK_M": kernel.FORWARD_CONFIG.block_m,
+    "fwd_num_warps": kernel.FORWARD_CONFIG.warps,
+    "fwd_num_stages": kernel.FORWARD_CONFIG.stages,
+}
 
 
 class _Case(NamedTuple):
@@ -133,7 +145,6 @@ _PROFILED_CASES = (_Case(MINI, 5, 1024), _Case(MINI, 1, 16384))
 _COUNTED_PATHS = {
     "_attention_on_kernel": "kernel_layer",
     "relative_attention": "kernel_call",
-    "_attention_in_calls": "flex_layer",
     "_attention_by_row": "flex_layer",
     "_compiled_flex": "flex_call",
 }
@@ -323,6 +334,60 @@ def _reference(case: _Case, seed: int = 0) -> dict[str, torch.Tensor]:
     return {"output": out.detach(), **{name: t.grad for name, t in leaves.items() if t.grad is not None}}
 
 
+def _natural_score_mod(bias: torch.Tensor):
+    """Adds the ``[rows, q_len, heads, rel_extent]`` logits' entry at each score's distance, none at or past
+    ``rel_extent``: the layout the kernel reads them in."""
+    extent = bias.shape[-1]
+
+    def score_mod(score, b, h, q_idx, kv_idx):
+        distance = q_idx - kv_idx
+        relative = bias[b, q_idx, h, torch.clamp(distance, 0, extent - 1)]
+        return torch.where(distance < extent, score + relative, score)
+
+    return score_mod
+
+
+def _flex_on_kernel_tiles(query, key, value, bias, calls, scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(out, lse)`` over the batch: FlexAttention over the kernel's calls ``calls`` (their block masks and rows) on
+    ``KERNEL_TILES``, reading the relative logits ``bias`` in their ``[batch, length, heads, rel_extent]`` layout."""
+    rows = calls[0].first.shape[0]
+    outputs, normalizers = [], []
+    pieces = zip(*(t.split(rows) for t in (query, key, value, bias)), strict=True)
+    for masks, (query_rows, key_rows, value_rows, bias_rows) in zip(calls, pieces, strict=True):
+        out, aux = attention._compiled_flex(
+            query_rows, key_rows, value_rows, score_mod=_natural_score_mod(bias_rows), block_mask=masks.block_mask,
+            scale=scale, enable_gqa=key.shape[1] != query.shape[1], return_aux=AuxRequest(lse=True),
+            kernel_options=KERNEL_TILES,
+        )  # fmt: skip
+        outputs.append(out)
+        normalizers.append(aux.lse)
+    out, lse = (parts[0] if len(parts) == 1 else torch.cat(parts) for parts in (outputs, normalizers))
+    return out, lse
+
+
+def _flex_reference(case: _Case, seed: int = 0) -> dict[str, torch.Tensor]:
+    """The output and the input gradients of the layer call ``_run`` makes, on FlexAttention as the kernel launches:
+    over the kernel's calls and block masks, on its tiles, the relative logits read in its layout, every input a leaf
+    that records a gradient, as the kernel's calls take them, and the sinks scaled on torch's ops."""
+    leaves = _leaves(case, seed)
+    attention_mask, position_ids = _bounds(case)
+    if position_ids is None:
+        position_ids = torch.arange(case.length, device=DEV).unsqueeze(0)
+    calls = attention._kernel_masks(position_ids, attention_mask, case.window, case.batch, case.length, True)
+    query, key, value, relative = attention._call_inputs(
+        *(leaves[name].transpose(1, 2) for name in ("query", "key", "value", "relative")), case.length
+    )
+    # A frozen input joins as a detached leaf; the relative logits' keeps their layout.
+    query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
+    if not relative.requires_grad:
+        relative = relative.transpose(1, 2).detach().requires_grad_().transpose(1, 2)
+    with torch.autocast(DEV, enabled=False):
+        out, lse = _flex_on_kernel_tiles(query, key, value, relative.transpose(1, 2), calls, case.heads[2] ** -0.5)
+    out = attention._sink_scaled(out, lse, leaves["sinks"].transpose(1, 2).unsqueeze(-1), case.length)
+    (out.float() * _weights(case, seed)).sum().backward()
+    return {"output": out.detach(), **{name: t.grad for name, t in leaves.items() if t.grad is not None}}
+
+
 def _gap(got: torch.Tensor, reference: torch.Tensor) -> float:
     """The largest difference, as a share of the reference's largest magnitude."""
     return ((got.double() - reference.double()).abs().max() / reference.double().abs().max().clamp(min=1e-12)).item()
@@ -424,7 +489,8 @@ def _flushed_by_flex(got: torch.Tensor, flex: torch.Tensor) -> torch.Tensor:
 
 def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
     """Each case runs the kernel (a premise counted at the entry points), and its output and input gradients on it
-    equal FlexAttention's in every bit, zero signs included:
+    equal FlexAttention's in every bit, zero signs included, FlexAttention run on the kernel's tiles over its calls and
+    reading the relative logits in its layout (``_flex_reference``):
     the same template on the same tiles, warps, stages and argument specialization runs the same floating-point
     operations in the same order, the backward's ``delta`` reduction included. On the special values, whose fp32 score
     gradients reach the subnormal range, a relative-logit gradient entry may be FlexAttention's +0 where the kernel
@@ -450,7 +516,7 @@ def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
             on = _run(case, True, seed=index)
         if not paths["kernel_call"] or paths["flex_call"]:
             failures.append(f"{case.label()}: premise, the kernel's run took the paths {dict(paths)}")
-        off = _run(case, False, seed=index)
+        off = _flex_reference(case, seed=index)
         for name in reference:
             distance, share = _ulp_distance(on[name], off[name])
             units[name], shares[name] = max(units.get(name, 0.0), distance), max(shares.get(name, 0.0), share)
@@ -928,41 +994,27 @@ def _shape(case: _Case) -> str:
 
 def _stage_inputs(case: _Case) -> dict:
     """One call's kernel inputs as the layer hands them over (the relative logits in the patch's layout), the output
-    gradient, and the masks of FlexAttention's calls and of the kernel's."""
+    gradient, and the kernel's calls."""
     leaves = {name: t.detach() for name, t in _leaves(case, 0).items()}
     query, key, value = (leaves[name].transpose(1, 2).contiguous() for name in ("query", "key", "value"))
     position_ids = torch.arange(case.length, device=DEV).unsqueeze(0)
-    heads, _, head_dim, extent = case.heads
-    rows_per_call = attention._rows_per_call(max(case.length, attention._MIN_ROW_LENGTH), heads, head_dim, extent)
     return {
         "query": query,
         "key": key,
         "value": value,
         "bias": leaves["relative"].contiguous(),
         "grad_out": torch.randn_like(query),
-        "flex_masks": attention._block_masks(position_ids, None, case.window, case.batch, case.length, rows_per_call),
-        "rows_per_call": rows_per_call,
         "kernel_masks": attention._kernel_masks(position_ids, None, case.window, case.batch, case.length, True),
     }
 
 
 def _flex_milliseconds(inputs: dict, scale: float) -> tuple[float, float]:
-    """FlexAttention's forward and backward milliseconds over the call's rows, as Mini's calls run it on Hopper."""
-    options = attention._resolve_kernel_options(torch.bfloat16, mini=True)
-    rows = inputs["rows_per_call"]
+    """FlexAttention's forward and backward milliseconds over the kernel's calls on its tiles, the template the kernel
+    writes out, timed beside it."""
     leaves = [inputs[name].requires_grad_() for name in ("query", "key", "value", "bias")]
 
     def forward():
-        outputs = []
-        for block_mask, (query, key, value, bias) in zip(
-            inputs["flex_masks"], zip(*(t.split(rows) for t in leaves), strict=True), strict=True
-        ):
-            out, _ = attention._compiled_flex(
-                query, key, value, score_mod=attention._relative_score_mod(bias, natural=True), block_mask=block_mask,
-                scale=scale, enable_gqa=True, return_aux=AuxRequest(lse=True), kernel_options=options,
-            )  # fmt: skip
-            outputs.append(out)
-        return torch.cat(outputs) if len(outputs) > 1 else outputs[0]
+        return _flex_on_kernel_tiles(*leaves, inputs["kernel_masks"], scale)[0]
 
     def forward_and_backward():
         # Fresh gradients each launch, as the kernel allocates its own: none accumulates into ``.grad``.

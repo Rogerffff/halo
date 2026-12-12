@@ -1,6 +1,6 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same values saving what autograd saves, with a
-backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
+Mini's alone, on Hopper, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same values saving what autograd saves,
+with a backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
 autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd), the
 forward's sources read in place, the backward, the norm a later pass's message reads share, and the warm-up."""
 
@@ -43,8 +43,9 @@ _RESIDUAL_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
 )
-# The reason of a call off CUDA, empty or of a shape upstream rejects: expected, so never logged.
-_EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
+# The reason of a call off CUDA, empty, of a shape upstream rejects or off Hopper: expected, so never logged. The
+# kernels are verified bit for bit on Hopper alone, so another GPU keeps plain autograd.
+_EXPECTED_FALLBACK = "off CUDA, empty, misshapen input or off Hopper"
 # The pointer alignment cuBLAS can choose a kernel by: torch passes cublasLt an operand's alignment up to 256 bytes.
 _GEMM_OPERAND_ALIGNMENT = 256
 # The message read's attribute holding the normalized sources its reads of one pass share.
@@ -123,6 +124,8 @@ def _unfusable_reason(
         or not blocks.device == partial.device == query.device
     ):
         return _EXPECTED_FALLBACK  # the matmul form raises its own error
+    if not is_hopper_process():
+        return _EXPECTED_FALLBACK
     if type(module.norm) not in _NORM_CLASSES:
         return (
             f"a norm of type {type(module.norm).__name__} where the backward recomputes upstream's unweighted RMS norm"
@@ -165,11 +168,12 @@ def is_attention_residual_fusable(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor
 ) -> bool:
     """Whether ``module``'s call on ``blocks``, ``partial`` and its ``[q, H]`` ``query`` takes the kernels' backward:
-    the knob is on, the inputs are CUDA bf16, fp16 or fp32 outside autocast, the norm is upstream's and hook-free, and
-    the query a frozen plain parameter. It reads the parameter's own ``requires_grad``, never the grad mode, so a
-    reentrant checkpoint's no-grad pass and its recompute take one path. Under autocast the matmul form multiplies in
-    the autocast dtype, which the backward's fp32 ops would not match, so such a call keeps plain autograd. A CUDA call
-    the knob would take but that cannot run logs its reason once on rank 0."""
+    the knob is on, the process runs on Hopper, the inputs are CUDA bf16, fp16 or fp32 outside autocast, the norm is
+    upstream's and hook-free, and the query a frozen plain parameter. It reads the parameter's own ``requires_grad``,
+    never the grad mode, so a reentrant checkpoint's no-grad pass and its recompute take one path. Under autocast the
+    matmul form multiplies in the autocast dtype, which the backward's fp32 ops would not match, so such a call keeps
+    plain autograd. A CUDA call the knob would take but that cannot run logs its reason once on rank 0, unless it is
+    off Hopper."""
     if not uses_attention_residual_kernels():
         return False
     reason = _unfusable_reason(module, blocks, partial, query)
@@ -216,8 +220,9 @@ def attention_residual_matmul_form(
 
 def _saves_norm_factor() -> bool:
     """Whether the forward writes upstream's unweighted RMS norm out op for op and keeps its norm factor for the
-    backward: on Hopper, where the written-out norm is measured to give the module call's bits (H200). Elsewhere the
-    forward calls the norm and the backward recomputes the factor by the same ops."""
+    backward: on Hopper, where the written-out norm is measured to give the module call's bits (H200), unless
+    ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR`` is off, when the forward calls the norm and the backward recomputes
+    the factor by the same ops."""
     return uses_saved_norm_factor() and is_hopper_process()
 
 
@@ -230,12 +235,12 @@ def _orders_small_matmuls() -> bool:
 
 def _in_place_sources_reason() -> str | None:
     """Why the forward stacks its sources in fp32 rather than read them in place on the kernels, or ``None``: the knob
-    off, or a norm factor the forward does not hand over, which the backward would recompute off a stack, as on any
-    GPU but Hopper, the one both are verified on (H200)."""
+    off, or a norm factor the forward does not hand over (``_saves_norm_factor``), which the backward would recompute
+    off a stack."""
     if not uses_in_place_sources():
         return "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES=0"
     if not _saves_norm_factor():
-        return "a norm factor the backward recomputes, off Hopper or with HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0"
+        return "a norm factor the backward recomputes, with HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0"
     return None
 
 
@@ -326,8 +331,8 @@ def _forms_outer_products(n_queries: int, n_sources: int) -> bool:
     """Whether a call's outer products run in the kernels: a lone query's (``K = 1``) over two sources or more, on
     Hopper with fp32 matmuls at full precision, where cuBLAS rounds each as one product plus zero, measured on H200 and
     checked by the kernels' GPU test. Over one source the output's batched matmul is one row per token, whose zero
-    products cuBLAS leaves signed, as H200 shows; under TF32 cuBLAS rounds the factors first; elsewhere it forms them,
-    and a call of several queries sums over them in cuBLAS's order on every GPU."""
+    products cuBLAS leaves signed, as H200 shows, and under TF32 cuBLAS rounds the factors first, so the backward's
+    matmuls form them there, as they do for a call of several queries (``_orders_small_matmuls`` picks which)."""
     return n_queries == 1 and n_sources > 1 and not torch.backends.cuda.matmul.allow_tf32 and is_hopper_process()
 
 
@@ -496,8 +501,6 @@ def _call_dtypes(query_dtype: torch.dtype) -> set[tuple[torch.dtype, torch.dtype
 def _small_matmuls_status() -> str:
     if _orders_small_matmuls():
         return "run in a fixed order on Halo's kernel"
-    if uses_small_matmul_kernel():
-        return "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"
     return "run on cuBLAS (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0)"
 
 
@@ -507,12 +510,12 @@ def _log_status(status: str) -> None:
 
 
 def warm_attention_residuals(model: nn.Module) -> None:
-    """Compile on the current CUDA device the kernel variants each Inkling-2-Mini attention residual of ``model`` can
-    meet, wherever the residuals sit (meta included), so no step compiles one; a model without one does nothing. The
-    queries reach the kernels in fp32, so only the width, the sources' dtypes and where a lone query's outer products
-    are formed pick a variant; where the forward reads its sources in place, each variant also reading them so, since
-    a call of a layout the kernels do not read stacks them. Rank-local, no collective. Rank 0 logs whether the
-    residuals take the kernels and, if not, why."""
+    """Compile on the current CUDA device, if it is Hopper, the kernel variants each Inkling-2-Mini attention residual
+    of ``model`` can meet, wherever the residuals sit (meta included), so no step compiles one; a model without one
+    does nothing. The queries reach the kernels in fp32, so only the width, the sources' dtypes and where a lone
+    query's outer products are formed pick a variant; where the forward reads its sources in place, each variant also
+    reading them so, since a call of a layout the kernels do not read stacks them. Rank-local, no collective. Rank 0
+    logs whether the residuals take the kernels and, if not, why."""
     layouts = attention_residual_layouts(model)
     if not layouts:
         return
@@ -521,6 +524,9 @@ def warm_attention_residuals(model: nn.Module) -> None:
         return
     if not torch.cuda.is_available():
         _log_status("keep plain autograd: no CUDA device")
+        return
+    if not is_hopper_process():
+        _log_status("keep plain autograd: a GPU other than Hopper (SM90), on which the kernels are not verified")
         return
     device = torch.device("cuda", torch.cuda.current_device())
     in_place_reason = _in_place_sources_reason()

@@ -12,6 +12,7 @@ bit. The tiny Inkling 2 (Small) model, on the same rows and modes, calls no kern
 import contextlib
 import copy
 import os
+import sys
 from unittest import mock
 
 import torch
@@ -21,6 +22,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import head_vector_norm as kernels
 from halo.kernels.head_vector_norm import has_kernel_layout, head_vector_l2_clip, head_vector_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
@@ -489,6 +491,10 @@ def check_smalls_norms_reach_no_kernel() -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_head_norm", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the head-vector norm kernels serve Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     register_inkling2_relative_flex()
     checks: dict[str, bool] = {}

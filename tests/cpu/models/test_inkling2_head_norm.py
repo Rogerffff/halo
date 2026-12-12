@@ -69,6 +69,8 @@ def _patched(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
     monkeypatch.setattr(family, "_warned_fallbacks", set())
     monkeypatch.setenv(KNOB, "1")
+    # The kernels serve Hopper alone: the calls here report CUDA on a Hopper device unless a test says otherwise.
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     apply_inkling2_patches()
 
 
@@ -215,6 +217,26 @@ def test_expected_fallbacks_run_upstream_silently(kernel_calls, caplog, build, m
     calls, _ = kernel_calls
     module = _module(modeling, prefix, config_cls, name)
     x = build()
+    with caplog.at_level(logging.WARNING, logger=family.__name__):
+        out = _call(module, x)
+    assert calls == []
+    _assert_upstream_result(out, module, x)
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("modeling", "prefix", "config_cls", "name"),
+    [(*family_case[:3], name) for family_case in FAMILIES for name in CLASS_NAMES],
+)
+def test_off_hopper_a_call_the_kernels_serve_runs_upstream_silently(
+    kernel_calls, caplog, monkeypatch, modeling, prefix, config_cls, name
+):
+    """On a GPU other than Hopper a call the kernels take on Hopper runs upstream's forward and logs nothing. Red
+    when the predicate lets it through off Hopper, where the kernels are unverified."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: False)
+    calls, _ = kernel_calls
+    module = _module(modeling, prefix, config_cls, name)
+    x = _input()
     with caplog.at_level(logging.WARNING, logger=family.__name__):
         out = _call(module, x)
     assert calls == []
@@ -468,16 +490,20 @@ def test_the_warmup_compiles_each_power_of_two_width_once_on_the_current_device(
     assert "(widths 8)" in lines[1], lines
 
 
-@pytest.mark.parametrize("case", ["HALO_INKLING2_NORM_KERNELS=0", "no CUDA", "no clip"])
+@pytest.mark.parametrize(
+    "case", ["HALO_INKLING2_NORM_KERNELS=0", "no CUDA", "a GPU other than Hopper (SM90)", "no clip"]
+)
 def test_the_warmup_does_nothing_off_or_without_the_clips(monkeypatch, caplog, case):
-    """Red if a switched-off kernel compiled, or the load said nothing about why it is off; a model without the clips
-    is another family's, about which the line stays silent."""
+    """Red if a switched-off kernel compiled, on a GPU other than Hopper among others, or the load said nothing about
+    why it is off; a model without the clips is another family's, about which the line stays silent."""
     warmed = _record_warmups(monkeypatch)
     model = _clip_model()
     if case == "HALO_INKLING2_NORM_KERNELS=0":
         monkeypatch.setenv(KNOB, "0")
     elif case == "no CUDA":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    elif case == "a GPU other than Hopper (SM90)":
+        monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     else:
         model = torch.nn.Linear(2, 2)
     with caplog.at_level(logging.INFO, logger=family.__name__):

@@ -10,6 +10,7 @@ whole."""
 
 import contextlib
 import os
+import sys
 import time
 from typing import NamedTuple
 from unittest import mock
@@ -22,6 +23,7 @@ import triton.language as tl
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels import head_vector_norm as kernels
 from halo.kernels.head_vector_norm import (
     CLIP_EPS,
@@ -919,6 +921,10 @@ def test_other_input_forms_run_upstream(metrics: dict) -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="head_vector_norm", partial_state=False)
 def run(ctx) -> dict:
+    if not is_hopper_gpu():
+        # The launcher reads exit 0 with a SKIP line as a skip.
+        log("SKIP: the head-vector norm kernels serve Inkling-2-Mini on Hopper alone")
+        sys.exit(0)
     apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict = {}
