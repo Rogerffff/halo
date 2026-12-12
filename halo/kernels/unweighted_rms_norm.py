@@ -7,10 +7,16 @@ from __future__ import annotations
 import torch
 
 
+def rstd_of_squares(squares: torch.Tensor, eps: float) -> torch.Tensor:
+    """:func:`row_rstd` from the squares on: ``rsqrt(mean(squares) + eps)`` with a kept row axis, for ``squares`` of
+    the values, shape and strides ``x.square()`` gives."""
+    return torch.rsqrt(squares.mean(-1, keepdim=True) + eps)
+
+
 def row_rstd(x: torch.Tensor, eps: float) -> torch.Tensor:
     """``rsqrt(mean(x^2) + eps)`` with a kept row axis, through upstream's unweighted RMS norm's own ops on ``x`` as
     given, so the reduction adds in the order the eager norm's does."""
-    return torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    return rstd_of_squares(x.square(), eps)
 
 
 def square_gradient(products: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:

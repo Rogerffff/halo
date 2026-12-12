@@ -19,7 +19,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopUnweightedRMSNorm,
 )
 
-from halo.kernels.block_attention_residual import OuterProductFactors
+from halo.kernels.block_attention_residual import OuterProductFactors, SplitSources
 from halo.kernels.unweighted_rms_norm import row_rstd
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
@@ -46,6 +46,7 @@ from tests.cpu.models.inkling2_excitation import excite_fused_paths
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 FACTOR_KNOB = "HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR"
+IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
 HIDDEN = 64
 CUDA = torch.device("cuda", 0)
 LOOP_LAYERS = (2, 6)
@@ -413,17 +414,23 @@ def _layout(grad: torch.Tensor) -> tuple:
 
 
 def _plain_and_fused(
-    module: nn.Module, sources: int, dtypes, *, offset: bool = False, lead: tuple[int, ...] = (2, 7)
+    module: nn.Module,
+    sources: int,
+    dtypes,
+    *,
+    offset: bool = False,
+    lead: tuple[int, ...] = (2, 7),
+    cuda: bool = False,
 ) -> tuple[tuple, tuple]:
     """The plain path's and the kernel path's outputs, input gradients and the layouts the call hands its inputs'
     gradients on in (dtype, shape, strides, offset, and whether the two share a buffer), for one call on ``lead``
-    tokens of blocks sliced from a wider stack as the message read hands them, and on fresh gradients or, with
-    ``offset``, gradients 4 bytes into a buffer."""
+    tokens of blocks sliced from a wider stack as the message read hands them, reporting CUDA where ``cuda`` says,
+    and on fresh gradients or, with ``offset``, gradients 4 bytes into a buffer."""
     message = isinstance(module, Inkling2LoopMessageAttentionResidual)
     forward = _message_attention_residual_forward if message else _block_attention_residual_kernel_forward
     extra = (1,) if message else ()
     block_dtype, partial_dtype = dtypes
-    stack, partial, _ = _call(sources + 1, 1, cuda=False, lead=lead)
+    stack, partial, _ = _call(sources + 1, 1, cuda=cuda, lead=lead)
     stack, partial = stack.to(block_dtype), partial.to(partial_dtype)
 
     def scored():
@@ -455,6 +462,7 @@ def _use_torch_launches(monkeypatch) -> list[bool]:
 
     monkeypatch.setattr(family, "norm_gradient_products", recorded)
     monkeypatch.setattr(family, "source_gradients", TORCH_LAUNCH_FORMS["source_gradients"])
+    monkeypatch.setattr(family, "source_products", TORCH_LAUNCH_FORMS["source_products"])
     monkeypatch.setattr(family, "is_hopper_process", lambda: False)
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     return formed
@@ -625,6 +633,127 @@ def test_a_trained_query_takes_its_gradient_before_the_norm_backward(module):
 
 
 @pytest.fixture
+def in_place(torch_launches, monkeypatch) -> list[tuple[str, bool]]:
+    """The forward's in-place reads on CPU: the kernels' torch forms in their place and the norm factor handed over, as
+    on Hopper, with the outer products left to torch; returns each forward launch's sources and whether it scaled
+    them by a factor."""
+    monkeypatch.setattr(family, "_saves_norm_factor", lambda: True)
+    launches, form = [], TORCH_LAUNCH_FORMS["source_products"]
+
+    def recorded(sources, rstd=None):
+        launches.append((type(sources).__name__, rstd is not None))
+        return form(sources, rstd)
+
+    monkeypatch.setattr(family, "source_products", recorded)
+    return launches
+
+
+def test_the_in_place_knob_is_read_per_call_and_defaults_on(monkeypatch):
+    monkeypatch.delenv(IN_PLACE_KNOB, raising=False)
+    assert family.uses_in_place_sources()
+    monkeypatch.setenv(IN_PLACE_KNOB, "0")
+    assert not family.uses_in_place_sources()
+
+
+@pytest.mark.parametrize(
+    ("knob", "hopper", "factor_knob", "cuda", "reads"),
+    [
+        ("1", True, "1", True, True),
+        ("0", True, "1", True, False),
+        ("1", False, "1", True, False),
+        ("1", True, "0", True, False),
+        ("1", True, "1", False, False),
+    ],
+    ids=["on", "knob off", "another GPU", "factor recomputed", "CPU"],
+)
+def test_only_a_cuda_call_on_hopper_with_its_factor_handed_over_reads_in_place(
+    monkeypatch, knob, hopper, factor_knob, cuda, reads
+):
+    """The forward reads its sources in place only where its norm factor is handed over (on Hopper, the knob of the
+    saved factor on) and its own knob is on, for CUDA tensors. Red when another GPU, a recomputed factor (which the
+    in-place squares would not give the backward) or the knob at 0 reads in place."""
+    monkeypatch.setenv(IN_PLACE_KNOB, knob)
+    monkeypatch.setenv(FACTOR_KNOB, factor_knob)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    blocks, partial, _ = _call(3, 1, cuda=cuda)
+    found = family._find_split_sources(blocks, partial)
+    assert (found is not None) is reads
+    if reads:
+        assert found.blocks is blocks and found.partial is partial
+
+
+@pytest.mark.parametrize(
+    "dtypes",
+    [(torch.bfloat16, torch.float32), (torch.bfloat16, torch.bfloat16), (torch.float32, torch.float32)],
+    ids=["bf16 blocks, fp32 partial", "bf16", "fp32"],
+)
+@pytest.mark.parametrize(("module", "sources"), [(1, 1), (1, 5), (3, 5), ("message", 3)])
+def test_sources_read_in_place_are_plain_autograd_bit_for_bit(in_place, torch_launches, module, sources, dtypes):
+    """A CUDA call whose forward reads its sources in place, the kernels' torch forms in their place, gives the plain
+    path's outputs, input gradients and their layouts bit for bit, its forward launching the squares and then the
+    normalized sources, its backward reading the split sources again. Red when the forward or the Function's saves
+    hand the backward other sources, or the forward skips the in-place reads."""
+    module, _, _ = _module_and_queries(module)
+    plain, fused = _plain_and_fused(module, sources, dtypes, cuda=True)
+    _assert_bitwise(fused, plain)
+    assert fused[3] == plain[3], "the in-place path handed its gradients back in other layouts"
+    assert in_place == [("SplitSources", False), ("SplitSources", True)]
+    assert type(torch_launches.backwards[0][1]).__name__ == "SplitSources"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("module", "sources"), [(1, 2), (3, 9), ("message", 2)])
+def test_sources_read_in_place_save_the_inputs_not_a_stack(in_place, monkeypatch, module, sources, dtype):
+    """Read in place, the Function saves the call's inputs, the norm, its factor and the weights: the stacked path's
+    saves less its fp32 stack, with the norm and the factor of the same values. Red when a stack is still built and
+    saved, or the inputs saved are not the call's."""
+    module, loop_layer, _ = _module_and_queries(module)
+    blocks, partial, _ = _call(sources, 1, dtype)
+    blocks, partial = blocks.requires_grad_(), partial.requires_grad_()
+    saved = _saved_by(family.attend_with_kernel_backward, module, blocks, partial, loop_layer)
+    saved_blocks, saved_partial, normed, rstd, weights, _ = saved
+    assert (saved_blocks.data_ptr(), saved_partial.data_ptr()) == (blocks.data_ptr(), partial.data_ptr())
+    monkeypatch.setenv(IN_PLACE_KNOB, "0")
+    # A message read's held norm would serve the second read as it came: the stacked path normalizes afresh.
+    setattr(module, family._SHARED_MESSAGE_SOURCES_ATTR, None)
+    stacked_saves = _saved_by(family.attend_with_kernel_backward, module, blocks, partial, loop_layer)
+    stacked, *rest = stacked_saves
+    assert all(torch.equal(got, want) for got, want in zip((normed, rstd, weights), rest, strict=False))
+    in_place_bytes = _saved_bytes(saved, blocks, partial, module.query)
+    assert in_place_bytes == _saved_bytes(stacked_saves, blocks, partial, module.query) - stacked.nbytes
+
+
+_UNREAD_LAYOUTS = {
+    "strided rows": (lambda b, p: (torch.stack([b, b], -1).flatten(-2)[..., ::2], p), "rows are not contiguous"),
+    "padded rows": (lambda b, p: (torch.cat([b, b[..., :16]], -1)[..., :HIDDEN], p), "rows are not contiguous"),
+    "odd token stride": (lambda b, p: (b, torch.cat([p, p[..., :1]], -1)[..., :HIDDEN]), "no one multiple of 16"),
+    "tokens of two strides": (lambda b, p: (b, p.transpose(0, 1).contiguous().transpose(0, 1)), "no one multiple"),
+    "misaligned": (lambda b, p: (b, torch.empty(p.numel() + 1)[1:].view(p.shape).copy_(p)), "off 16 bytes"),
+    "token stride a multiple of 8 alone": (
+        lambda b, p: (b, torch.cat([p, p[..., :8]], -1)[..., :HIDDEN]),
+        "no one multiple of 16",
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", list(_UNREAD_LAYOUTS))
+def test_a_layout_the_kernels_do_not_read_stacks_its_sources_and_says_so_once(in_place, layout):
+    """Sources whose rows, token strides or address the kernels do not read in place stack in fp32 as before, the
+    call's values unchanged, and rank 0 names the reason once. Red when such a call is read in place, which would read
+    the wrong cells or compile a binary the warm-up did not."""
+    change, reason = _UNREAD_LAYOUTS[layout]
+    module = _block_residual(1)
+    blocks, partial, _ = _call(4, 1, cuda=False)
+    blocks, partial = (t.as_subclass(CudaLike) for t in change(blocks, partial))
+    assert reason in family.split_sources_refusal(SplitSources(blocks, partial))
+    with logged_messages(family.logger) as messages:
+        got = [family.attend_with_kernel_backward(module, blocks, partial) for _ in range(2)]
+    assert in_place == []
+    assert all(torch.equal(g, family.attention_residual_matmul_form(module, blocks, partial)) for g in got)
+    assert len(messages) == 1 and reason in messages[0] and "stacks its sources" in messages[0], messages
+
+
+@pytest.fixture
 def norms(monkeypatch) -> list[nn.Module]:
     """The module of each normalization the kernel path computes."""
     computed = []
@@ -731,6 +860,35 @@ def test_a_pass_cut_short_holds_its_norm_no_longer_than_its_inputs():
     assert getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR).sources == []
 
 
+@pytest.mark.parametrize(("module", "sources"), [(1, 3), ("message", 2)])
+def test_the_no_grad_first_pass_reads_its_sources_in_place(in_place, module, sources):
+    """A reentrant checkpoint's no-grad first pass, about half of a step's residual forwards, reads its sources in
+    place too and returns the matmul form's values. Red when only the recorded call reads in place."""
+    module, loop_layer, _ = _module_and_queries(module)
+    blocks, partial, _ = _call(sources, 1)
+    with torch.no_grad():
+        got = family.attend_with_kernel_backward(module, blocks, partial, loop_layer)
+    assert in_place == [("SplitSources", False), ("SplitSources", True)], in_place
+    assert torch.equal(got, family.attention_residual_matmul_form(module, blocks, partial, loop_layer))
+
+
+def test_a_pass_cut_short_holds_no_source_read_in_place(in_place):
+    """Read in place, the held norm keeps no stack and no reference to the inputs it was read from: a pass cut short
+    after its first read, its inputs and output then dropped, leaves neither the partial block nor the norm alive
+    through the module. Red when the held sources keep the inputs, as a held ``SplitSources`` would."""
+    module = _message_residual()
+    stack, partial, _ = _call(3, 1)
+    blocks, hidden = stack[..., 1:, :], partial.requires_grad_() * 2
+    output = family.attend_with_kernel_backward(module, blocks, hidden, 0)
+    held = getattr(module, family._SHARED_MESSAGE_SOURCES_ATTR)
+    assert in_place and held.sources[0].stacked is None
+    reachable = {"partial block": weakref.ref(hidden), "norm": weakref.ref(held.sources[0].normed)}
+    del blocks, hidden, output, held
+    gc.collect()
+    alive = [name for name, ref in reachable.items() if ref() is not None]
+    assert not alive, f"the module keeps the {alive} of a pass cut short alive"
+
+
 def test_a_replaced_norm_is_freed_without_a_collection():
     """A read off other tensors replaces the held norm, and the old stack and norm go at once, with the cyclic garbage
     collector off: nothing in the held entry refers back to it. Red when the entry sits in a reference cycle, which
@@ -830,16 +988,20 @@ def test_finalizing_warms_every_variant_a_run_can_meet(
         finalize_loaded_model(model)
     width = TINY_INKLING2_LOOP_TEXT["hidden_size"]
     expected = {
-        (CUDA, width, hopper and q == 1 and sources > 1, block, partial)
+        (CUDA, width, hopper and q == 1 and sources > 1, block, partial, split)
         for q in (1, 3, 4)
         for sources in (1, 2)
         for block, partial, _ in dtype_calls
+        for split in ((False, True) if hopper else (False,))
     }
     assert sorted(warmed, key=str) == sorted(expected, key=str)
     outer = "in the kernels over two sources or more" if hopper else "by cuBLAS"
-    assert any(f"outer products formed {outer}; {len(expected)} warm-up calls" in message for message in messages), (
-        messages
-    )
+    sources = "read in place on the kernels" if hopper else "stacked in fp32 (a norm factor the backward recomputes"
+    assert any(
+        f"the forward's sources {sources}" in message
+        and f"outer products formed {outer}; {len(expected)} warm-up calls" in message
+        for message in messages
+    ), messages
 
 
 @pytest.mark.parametrize(
@@ -882,7 +1044,7 @@ def test_a_lone_querys_residual_warms_its_one_source_variant_too(warmed, monkeyp
     monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     monkeypatch.setattr(family, "attention_residual_layouts", lambda model: {(torch.bfloat16, HIDDEN, 1)})
     family.warm_attention_residuals(nn.Module())
-    assert {(width, outer) for _, width, outer, _, _ in warmed} == {(HIDDEN, False), (HIDDEN, True)}, warmed
+    assert {(width, outer) for _, width, outer, *_ in warmed} == {(HIDDEN, False), (HIDDEN, True)}, warmed
 
 
 def test_the_warm_up_ignores_whether_the_queries_train(warmed):

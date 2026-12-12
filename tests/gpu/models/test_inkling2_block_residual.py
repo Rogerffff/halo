@@ -4,7 +4,8 @@ residual, 8,192 tokens, one and three queries: the matmul forward matches upstre
 with the query frozen Small's residual keeps it and plain autograd. At Inkling-2-Mini's width (2304), with the query
 frozen, the kernel path gives plain autograd's outputs and gradients bit for bit, on every call Mini makes and over its
 final residual's four finished blocks in no more memory, a lone query's outer products in the kernels on Hopper, a
-later pass's message reads sharing one norm and, on Hopper, the forward handing its norm factor to the backward. Then
+later pass's message reads sharing one norm and, on Hopper, the forward handing its norm factor to the backward and
+reading its sources in place. Then
 tiny Inkling-2-Mini end to end, bit for bit against the knob-off step: the LoRA row's trainable set on the kernels, a
 trained query on plain autograd, decoding, row shapes, the three checkpointing settings and FSDP2, each with a planted
 fault; and tiny Inkling-2-Small, whose residuals never reach the kernel path."""
@@ -58,6 +59,7 @@ MINI_LOOP_SPAN, MINI_LOOP_LAYER = (6, 18), 2
 KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 FACTOR_KNOB = "HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR"
+IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
 LORA_ROW = REPO_ROOT / "examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"
 _LORA_RANK = 4
 # Two tokens at least, the first target being the second token; decoding runs the one-token rows.
@@ -332,25 +334,28 @@ def check_minis_calls_keep_autograds_bits_on_the_kernels() -> None:
 
 
 def check_the_forward_hands_its_norm_factor_over_on_hopper() -> None:
-    """A. On Hopper the kernel path's forward writes the norm out and saves its factor beside the sources, their norm,
-    the weights and the queries; with ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0``, and on any other GPU, it saves
-    those four and the backward recomputes the factor. Outputs and input gradients are plain autograd's bit for bit
-    either way, on Mini's lone-query, three-query and message calls at its width. Red when another GPU takes the
-    written-out norm, the knob stops turning it off, or the handed-over factor moves a bit."""
+    """A. On Hopper the kernel path's forward writes the norm out and saves its factor, and reads the sources in place:
+    it saves the finished blocks and the partial block, which the caller holds anyway, beside the norm, the factor,
+    the weights and the queries, six tensors. With ``HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES=0`` it saves their fp32
+    stack in place of the two, five; with ``HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0``, and on any other GPU, the
+    stack, the norm, the weights and the queries, four, and the backward recomputes the factor. Outputs and input
+    gradients are plain autograd's bit for bit each way, on Mini's lone-query, three-query and message calls at its
+    width, whose layouts the kernels read in place. Red when another GPU takes the written-out norm or the in-place
+    read, a knob stops turning its part off, or a bit moves."""
     failures = []
     for kind, sources in ((1, 5), (3, 3), ("message", 2)):
         with knob("0"):
             plain = _mini_call(kind, sources, torch.float32)
-        for saved in ("1", "0"):
+        for saved, in_place in (("1", "1"), ("1", "0"), ("0", "1")):
             packed = []
             with (
                 knob("1"),
-                mock.patch.dict(os.environ, {FACTOR_KNOB: saved}),
+                mock.patch.dict(os.environ, {FACTOR_KNOB: saved, IN_PLACE_KNOB: in_place}),
                 torch.autograd.graph.saved_tensors_hooks(lambda t: packed.append(t) or t, lambda t: t),
             ):
                 fused = _mini_call(kind, sources, torch.float32)
-            label = f"{kind} queries, {sources} sources, {FACTOR_KNOB}={saved}"
-            expected = 5 if saved == "1" and is_hopper_gpu() else 4
+            label = f"{kind} queries, {sources} sources, {FACTOR_KNOB}={saved}, {IN_PLACE_KNOB}={in_place}"
+            expected = {("1", "1"): 6, ("1", "0"): 5}.get((saved, in_place), 4) if is_hopper_gpu() else 4
             if len(packed) != expected:
                 failures.append(f"{label}: {len(packed)} tensors saved, expected {expected}")
             failures += [
@@ -366,9 +371,10 @@ def check_the_forward_hands_its_norm_factor_over_on_hopper() -> None:
 def check_a_passs_message_reads_share_one_norm() -> None:
     """D. A later pass's twelve message reads at Mini's width on 1,024 tokens, every looped layer's off one bf16 block
     stack and bf16 partial block in upstream's order: shared, they normalize once and save, and leave allocated after
-    the forward, eleven stacks and norms fewer than when each read normalizes its own; outputs and input gradients are
-    the knob-off pass's bit for bit either way, with one kernel backward per read. Red when the reads stop sharing
-    (count, saved bytes, allocated bytes) or a shared read moves a bit."""
+    the forward, eleven norms fewer than when each read normalizes its own, and eleven fp32 stacks of the sources
+    fewer where the forward stacks them rather than read them in place; outputs and input gradients are the knob-off
+    pass's bit for bit either way, with one kernel backward per read. Red when the reads stop sharing (count, saved
+    bytes, allocated bytes), a read saves a stack it reads in place, or a shared read moves a bit."""
     start, end = MINI_LOOP_SPAN
     config = SimpleNamespace(
         hidden_size=MINI_HIDDEN, loop_layer_index_start=start, loop_layer_index_end=end, _attn_implementation="eager"
@@ -420,11 +426,14 @@ def check_a_passs_message_reads_share_one_norm() -> None:
             saved=saved_bytes,
             held=held,
         )
-    # The fp32 sources and their norm, two rows a token, and on Hopper the norm factor the forward hands over.
-    stack_bytes = MINI_CALL_TOKENS * 2 * (2 * MINI_HIDDEN + inkling2_block_residual._saves_norm_factor()) * 4
+    # Two rows a token: the fp32 norm; on Hopper the norm factor the forward hands over; and the fp32 stack of the
+    # sources where the forward does not read them in place (it reads them in place on Hopper unless the knob is off).
+    in_place = inkling2_block_residual._in_place_sources_reason() is None
+    width = (1 if in_place else 2) * MINI_HIDDEN + inkling2_block_residual._saves_norm_factor()
+    norm_bytes = MINI_CALL_TOKENS * 2 * width * 4
     reads = end - start
     weights_bytes = MINI_CALL_TOKENS * 2 * 4 * 4
-    expected = {"shared": stack_bytes + reads * weights_bytes, "per read": reads * (stack_bytes + weights_bytes)}
+    expected = {"shared": norm_bytes + reads * weights_bytes, "per read": reads * (norm_bytes + weights_bytes)}
     log(
         f"  a pass's message reads save {runs['shared'].saved / 2**20:.1f} MiB shared, "
         f"{runs['per read'].saved / 2**20:.1f} MiB per read; allocated after the forward "
@@ -438,7 +447,7 @@ def check_a_passs_message_reads_share_one_norm() -> None:
     # The allocator may hand a tensor a cached block up to 1 MiB larger than it asked for, at most once per stack or
     # norm of either run.
     spared = runs["per read"].held - runs["shared"].held
-    assert abs(spared - (reads - 1) * stack_bytes) <= 2 * reads * 2**20, f"sharing spared {spared:,} bytes"
+    assert abs(spared - (reads - 1) * norm_bytes) <= 2 * reads * 2**20, f"sharing spared {spared:,} bytes"
     for label in ("shared", "per read"):
         for name, got, want in zip(
             ("messages", "blocks'", "partial's"), runs[label].values, runs["knob off"].values, strict=True

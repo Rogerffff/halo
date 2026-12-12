@@ -1,8 +1,8 @@
-"""Triton kernels for the elementwise steps of the block attention residual's backward: the products of the normalized
-sources' gradient with the sources, whose row sums the caller takes in torch, and each source's gradient, cast and
-written in the layout autograd's cat backward hands on. Each step rounds once, where and in the order autograd's op
-rounds; a lone query's two outer products are formed here as a single product plus zero, the rounding of the cuBLAS
-kernels the caller vouches for."""
+"""Triton kernels for the elementwise steps of the block attention residual: the forward's squares and normalized
+sources read in place off the finished blocks and the partial block; the backward's products of the normalized
+sources' gradient with the sources, and each source's gradient in the layout autograd's cat backward hands on. Every
+row reduction stays the caller's torch op, and each step rounds once, where and in the order autograd's op rounds; a
+lone query's outer products are formed as a single product plus zero, the rounding of the cuBLAS kernels vouched for."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import triton.language as tl
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.kernels.rounded_arithmetic import add_rn
+from halo.kernels.tanh_gated_mix import row_stride
 
 # One program's tile: rows of the ``[tokens * sources, width]`` stack, and columns, a power of two as ``tl.arange``
 # takes.
@@ -25,6 +26,26 @@ _WARPS = 4
 # The alignment Triton assumes of a pointer it specializes. Every pointer a kernel takes meets it, a misaligned operand
 # being copied first, so no call compiles a binary the warm-up did not and the loads stay vectorized.
 _POINTER_ALIGNMENT = 16
+# The multiple of elements a source read in place keeps between its tokens: the kernels take the stride divided by it,
+# so the loads stay provably aligned while the stride stays out of the binaries' keys.
+_TOKEN_STRIDE_MULTIPLE = 16
+_TOKEN_STRIDE = tl.constexpr(_TOKEN_STRIDE_MULTIPLE)
+
+
+class SplitSources(NamedTuple):
+    """A call's sources where the kernels read them in place, each in its own dtype: the ``[..., n - 1, H]`` finished
+    blocks and the ``[..., H]`` partial block, standing for their fp32 ``[..., n, H]`` stack."""
+
+    blocks: torch.Tensor
+    partial: torch.Tensor
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size((*self.partial.shape[:-1], self.blocks.shape[-2] + 1, self.partial.shape[-1]))
+
+    @property
+    def device(self) -> torch.device:
+        return self.partial.device
 
 
 class OuterProductFactors(NamedTuple):
@@ -68,13 +89,49 @@ def _outer_normed_gradient(
     return add_rn(_single_product(weight[:, None], grad), _single_product(logit_grad[:, None], query[None, :]))
 
 
-# The row and source counts change with every call; specialized, each would compile its own binary mid-run. The width,
-# a model's constant, stays specialized, so the loads are provably aligned and vectorize.
-@triton.jit(do_not_specialize=["n_rows", "n_sources"])
+@triton.jit
+def _sources(
+    stacked_ptr, partial_ptr, rows, cols, cells, mask, n_sources, blocks_units, partial_units,
+    WIDTH: tl.constexpr, SPLIT: tl.constexpr,
+):  # fmt: skip
+    """The tile's sources in fp32: the stack's cells, or, ``SPLIT``, row ``r``'s token ``r // n`` and source ``r % n``
+    read off the finished blocks at ``stacked_ptr`` or, the last source, the partial block, each upcast exactly."""
+    # One return, past the branches: Triton generates a constexpr branch's return and then the code after the ``if``,
+    # whose load of the 16-bit blocks would be a second return of another dtype.
+    if SPLIT:
+        token = rows // n_sources
+        source = rows - token * n_sources
+        in_blocks = (source < n_sources - 1)[:, None]
+        blocks_cells = (token * blocks_units * _TOKEN_STRIDE + source * WIDTH)[:, None] + cols[None, :]
+        partial_cells = (token * partial_units * _TOKEN_STRIDE)[:, None] + cols[None, :]
+        from_blocks = tl.load(stacked_ptr + blocks_cells, mask=mask & in_blocks, other=0.0).to(tl.float32)
+        from_partial = tl.load(partial_ptr + partial_cells, mask=mask & ~in_blocks, other=0.0).to(tl.float32)
+        sources = tl.where(in_blocks, from_blocks, from_partial)
+    else:
+        sources = tl.load(stacked_ptr + cells, mask=mask, other=0.0)
+    return sources
+
+
+# The row and source counts and the token strides change with every call; specialized, each would compile its own
+# binary mid-run. The width, a model's constant, stays specialized, so the loads are provably aligned and vectorize.
+@triton.jit(do_not_specialize=["n_rows", "n_sources", "blocks_units", "partial_units"])
+def _source_rows_kernel(
+    blocks_ptr, partial_ptr, rstd_ptr, out_ptr, n_rows, n_sources, blocks_units, partial_units,
+    WIDTH: tl.constexpr, NORMED: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_COLUMNS: tl.constexpr,
+):  # fmt: skip
+    rows, cols, in_row, cells, mask = _tile(n_rows, WIDTH, BLOCK_ROWS, BLOCK_COLUMNS)
+    x = _sources(blocks_ptr, partial_ptr, rows, cols, cells, mask, n_sources, blocks_units, partial_units, WIDTH, True)
+    # One rounding, as torch's ``square`` and its broadcast product of fp32 operands each round.
+    factor = tl.load(rstd_ptr + rows, mask=in_row, other=0.0)[:, None] if NORMED else x
+    tl.store(out_ptr + cells, mul_rn(x, factor), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_sources", "blocks_units", "partial_units"])
 def _norm_products_kernel(
-    stacked_ptr, output_term_ptr, logits_term_ptr, weights_ptr, grad_rows_ptr, logit_grads_ptr, query_ptr,
-    products_ptr, n_rows, n_sources,
-    WIDTH: tl.constexpr, OUTER: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_COLUMNS: tl.constexpr,
+    stacked_ptr, partial_ptr, output_term_ptr, logits_term_ptr, weights_ptr, grad_rows_ptr, logit_grads_ptr,
+    query_ptr, products_ptr, n_rows, n_sources, blocks_units, partial_units,
+    WIDTH: tl.constexpr, OUTER: tl.constexpr, SPLIT: tl.constexpr, BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLUMNS: tl.constexpr,
 ):  # fmt: skip
     rows, cols, in_row, cells, mask = _tile(n_rows, WIDTH, BLOCK_ROWS, BLOCK_COLUMNS)
     if OUTER:
@@ -86,15 +143,21 @@ def _norm_products_kernel(
         normed_grad = add_rn(output_term, tl.load(logits_term_ptr + cells, mask=mask, other=0.0))
         tl.store(output_term_ptr + cells, normed_grad, mask=mask)
     # ``MulBackward0``'s gradient of the norm factor, ``grad * sources``, ahead of its row sum.
-    tl.store(products_ptr + cells, mul_rn(normed_grad, tl.load(stacked_ptr + cells, mask=mask, other=0.0)), mask=mask)
+    stacked = _sources(
+        stacked_ptr, partial_ptr, rows, cols, cells, mask, n_sources, blocks_units, partial_units, WIDTH, SPLIT
+    )
+    tl.store(products_ptr + cells, mul_rn(normed_grad, stacked), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_sources", "write_blocks", "write_partial"])
+@triton.jit(
+    do_not_specialize=["n_rows", "n_sources", "blocks_units", "partial_units", "write_blocks", "write_partial"]
+)
 def _source_gradients_kernel(
-    stacked_ptr, normed_grad_ptr, weights_ptr, grad_rows_ptr, logit_grads_ptr, query_ptr, rstd_ptr,
-    square_grads_ptr, stack_out_ptr, blocks_out_ptr, partial_out_ptr, n_rows, n_sources, write_blocks,
-    write_partial, WIDTH: tl.constexpr, OUTER: tl.constexpr, BLOCKS_TO_STACK: tl.constexpr,
-    PARTIAL_TO_STACK: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_COLUMNS: tl.constexpr,
+    stacked_ptr, partial_ptr, normed_grad_ptr, weights_ptr, grad_rows_ptr, logit_grads_ptr, query_ptr, rstd_ptr,
+    square_grads_ptr, stack_out_ptr, blocks_out_ptr, partial_out_ptr, n_rows, n_sources, blocks_units,
+    partial_units, write_blocks, write_partial, WIDTH: tl.constexpr, OUTER: tl.constexpr, SPLIT: tl.constexpr,
+    BLOCKS_TO_STACK: tl.constexpr, PARTIAL_TO_STACK: tl.constexpr, BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLUMNS: tl.constexpr,
 ):  # fmt: skip
     rows, cols, in_row, cells, mask = _tile(n_rows, WIDTH, BLOCK_ROWS, BLOCK_COLUMNS)
     if OUTER:
@@ -103,7 +166,9 @@ def _source_gradients_kernel(
         )
     else:
         normed_grad = tl.load(normed_grad_ptr + cells, mask=mask, other=0.0)
-    stacked = tl.load(stacked_ptr + cells, mask=mask, other=0.0)
+    stacked = _sources(
+        stacked_ptr, partial_ptr, rows, cols, cells, mask, n_sources, blocks_units, partial_units, WIDTH, SPLIT
+    )
     rstd = tl.load(rstd_ptr + rows, mask=in_row, other=0.0)
     square_grad = tl.load(square_grads_ptr + rows, mask=in_row, other=0.0)
     # The product's gradient ``grad * r`` plus the square's ``g_sq * (2 * x)`` (pow's backward; ``2 * x`` is exact).
@@ -167,6 +232,59 @@ def _cast_copy(source: torch.Tensor, dtype: torch.dtype, device: torch.device) -
     return torch.empty_strided(like.shape, like.stride(), dtype=dtype, device=device)
 
 
+def split_sources_refusal(sources: SplitSources) -> str | None:
+    """Why the kernels cannot read ``sources`` in place, else ``None``, naming no shape: each part's rows contiguous,
+    the finished blocks' ``H`` apart, its tokens one stride apart, a multiple of 16 elements, from a 16-byte-aligned
+    address."""
+    width = sources.partial.shape[-1]
+    for name, part, inner in (("finished blocks", sources.blocks, 2), ("partial block", sources.partial, 1)):
+        if not part.numel():
+            continue
+        if part.stride(-1) != 1 or (inner == 2 and part.shape[-2] > 1 and part.stride(-2) != width):
+            return f"{name} whose rows are not contiguous"
+        stride = row_stride(part, inner)
+        if stride is None or stride % _TOKEN_STRIDE_MULTIPLE:
+            return f"{name} whose tokens lie no one multiple of {_TOKEN_STRIDE_MULTIPLE} elements apart"
+        if part.data_ptr() % _POINTER_ALIGNMENT:
+            return f"{name} at an address off {_POINTER_ALIGNMENT} bytes"
+    return None
+
+
+def _source_operands(sources: torch.Tensor | SplitSources, n_rows: int, width: int) -> tuple:
+    """``(stack or finished blocks, partial block, the blocks' and the partial block's token strides in units of
+    _TOKEN_STRIDE_MULTIPLE elements, split)`` as the kernels read the sources: the fp32 stack, or ``SplitSources``.
+    Raises ``ValueError`` on split sources ``split_sources_refusal`` turns down, which would read other cells or
+    compile a binary the warm-up did not."""
+    if not isinstance(sources, SplitSources):
+        return _operand(sources, (n_rows, width)), _unused(sources.device), 0, 0, False
+    reason = split_sources_refusal(sources)
+    if reason is not None:
+        raise ValueError(f"block attention residual kernels cannot read {reason} in place: stack them in fp32 first")
+    blocks, partial = sources
+    blocks_units = row_stride(blocks, 2) // _TOKEN_STRIDE_MULTIPLE if blocks.numel() else 0
+    if not blocks.numel():
+        blocks = _unused(blocks.device, blocks.dtype)
+    return blocks, partial, blocks_units, row_stride(partial) // _TOKEN_STRIDE_MULTIPLE, True
+
+
+def source_products(sources: SplitSources, rstd: torch.Tensor | None = None) -> torch.Tensor:
+    """Each source upcast times its row's ``[..., n, 1]`` fp32 norm factor ``rstd`` or, without one, itself, fp32 and
+    contiguous at the stack's ``[..., n, H]`` shape: the values and layout of ``stacked * rstd``, or of
+    ``stacked.square()`` whose row means the caller takes, for ``stacked = cat([blocks, partial[..., None, :]],
+    -2).float()``, without that stack."""
+    shape = sources.shape
+    n_rows, width = math.prod(shape[:-1]), shape[-1]
+    out = torch.empty(shape, device=sources.device, dtype=torch.float32)
+    if n_rows:
+        blocks, partial, blocks_units, partial_units, _ = _source_operands(sources, n_rows, width)
+        grid, launch = _launch(n_rows, width)
+        _source_rows_kernel[grid](
+            blocks, partial, _unused(sources.device) if rstd is None else _operand(rstd, (n_rows,)), out, n_rows,
+            shape[-2], blocks_units, partial_units, NORMED=rstd is not None, **launch,
+        )  # fmt: skip
+    return out
+
+
 def _factor_operands(
     normed_grad: torch.Tensor | OuterProductFactors, n_rows: int, width: int, device: torch.device
 ) -> tuple[torch.Tensor, ...]:
@@ -183,37 +301,38 @@ def _factor_operands(
 
 
 def norm_gradient_products(
-    stacked: torch.Tensor,
+    stacked: torch.Tensor | SplitSources,
     normed_grad: torch.Tensor | OuterProductFactors,
     logits_term: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``normed_grad * stacked``, fp32 and contiguous at the ``[..., n, H]`` shape of the fp32 sources ``stacked``: the
-    products whose row sums give the norm factor's gradient. ``normed_grad`` is the normalized sources' gradient, as
-    the output's ``[..., n, H]`` term, to which this adds the logits' term ``logits_term`` in place, the products then
-    overwriting ``logits_term``; or as a lone query's ``OuterProductFactors``, the products then fresh."""
-    width = stacked.shape[-1]
-    n_rows = stacked.numel() // width
+    """``normed_grad * stacked``, fp32 and contiguous at the ``[..., n, H]`` shape of the fp32 sources ``stacked``, or
+    of the stack ``SplitSources`` stand for: the products whose row sums give the norm factor's gradient.
+    ``normed_grad`` is the normalized sources' gradient, as the output's ``[..., n, H]`` term, to which this adds the
+    logits' term ``logits_term`` in place, the products then overwriting ``logits_term``; or as a lone query's
+    ``OuterProductFactors``, the products then fresh."""
+    shape = stacked.shape
+    n_rows, width = math.prod(shape[:-1]), shape[-1]
     outer = isinstance(normed_grad, OuterProductFactors)
     if outer:
         output_term = logits_term = _unused(stacked.device)
-        products = torch.empty(stacked.shape, device=stacked.device, dtype=torch.float32)
+        products = torch.empty(shape, device=stacked.device, dtype=torch.float32)
     elif logits_term is None:
         raise ValueError("norm_gradient_products adds the logits' term to the output's: pass logits_term")
     else:
         output_term, logits_term = _written(normed_grad, (n_rows, width)), _written(logits_term, (n_rows, width))
         products = logits_term
     if n_rows:
+        first, partial, blocks_units, partial_units, split = _source_operands(stacked, n_rows, width)
         grid, launch = _launch(n_rows, width)
         _norm_products_kernel[grid](
-            _operand(stacked, (n_rows, width)), output_term, logits_term,
-            *_factor_operands(normed_grad, n_rows, width, stacked.device), products, n_rows, stacked.shape[-2],
-            OUTER=outer, **launch,
+            first, partial, output_term, logits_term, *_factor_operands(normed_grad, n_rows, width, stacked.device),
+            products, n_rows, shape[-2], blocks_units, partial_units, OUTER=outer, SPLIT=split, **launch,
         )  # fmt: skip
-    return products.view(stacked.shape)
+    return products.view(shape)
 
 
 def source_gradients(
-    stacked: torch.Tensor,
+    stacked: torch.Tensor | SplitSources,
     normed_grad: torch.Tensor | OuterProductFactors,
     rstd: torch.Tensor,
     square_grads: torch.Tensor,
@@ -224,10 +343,11 @@ def source_gradients(
     need_partial: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """``(dblocks, dpartial)``, each ``None`` unless needed: ``normed_grad * rstd + square_grads * (2 * stacked)``
-    for the fp32 ``[..., n, H]`` sources ``stacked``, the normalized sources' gradient as ``norm_gradient_products``
-    left it, and the ``[..., n, 1]`` fp32 norm factor and square gradient. Cast to the promotion of ``block_dtype``
-    and ``partial_dtype``, the result is split as autograd's cat backward hands it on: views into one ``[..., n, H]``
-    buffer, and for a source of another dtype a fresh tensor laid out as autograd's cast lays out its copy."""
+    for the fp32 ``[..., n, H]`` sources ``stacked`` (or the stack ``SplitSources`` stand for), the normalized sources'
+    gradient as ``norm_gradient_products`` left it, and the ``[..., n, 1]`` fp32 norm factor and square gradient. Cast
+    to the promotion of ``block_dtype`` and ``partial_dtype``, the result is split as autograd's cat backward hands it
+    on: views into one ``[..., n, H]`` buffer, and for a source of another dtype a fresh tensor laid out as autograd's
+    cast lays out its copy."""
     lead, (n_sources, width) = stacked.shape[:-2], stacked.shape[-2:]
     n_rows, device = math.prod(lead) * n_sources, stacked.device
     promoted = torch.promote_types(block_dtype, partial_dtype)
@@ -247,15 +367,16 @@ def source_gradients(
             partial_out = _cast_copy(stack_layout.narrow(-2, n_sources - 1, 1).squeeze(-2), partial_dtype, device)
     outer = isinstance(normed_grad, OuterProductFactors)
     if n_rows:
+        first, partial, blocks_units, partial_units, split = _source_operands(stacked, n_rows, width)
         grid, launch = _launch(n_rows, width)
         _source_gradients_kernel[grid](
-            _operand(stacked, (n_rows, width)), _unused(device) if outer else _operand(normed_grad, (n_rows, width)),
+            first, partial, _unused(device) if outer else _operand(normed_grad, (n_rows, width)),
             *_factor_operands(normed_grad, n_rows, width, device), _operand(rstd, (n_rows,)),
             _operand(square_grads, (n_rows,)), stack_out,
             _unused(device, block_dtype) if blocks_out is None else blocks_out,
             _unused(device, partial_dtype) if partial_out is None else partial_out,
-            n_rows, n_sources, int(need_blocks), int(need_partial),
-            OUTER=outer, BLOCKS_TO_STACK=blocks_to_stack, PARTIAL_TO_STACK=partial_to_stack, **launch,
+            n_rows, n_sources, blocks_units, partial_units, int(need_blocks), int(need_partial),
+            OUTER=outer, SPLIT=split, BLOCKS_TO_STACK=blocks_to_stack, PARTIAL_TO_STACK=partial_to_stack, **launch,
         )  # fmt: skip
     if need_blocks and blocks_out is None:
         blocks_out = stack_out.narrow(-2, 0, n_sources - 1)
@@ -265,19 +386,28 @@ def source_gradients(
 
 
 def warm_block_attention_residual_kernels(
-    device: torch.device, width: int, outer: bool, block_dtype: torch.dtype, partial_dtype: torch.dtype
+    device: torch.device, width: int, outer: bool, block_dtype: torch.dtype, partial_dtype: torch.dtype, split: bool
 ) -> None:
-    """Compile both kernels for sources of ``width`` in ``block_dtype`` and ``partial_dtype``, with a lone query's
-    outer products formed in them where ``outer``, on one token of two zero sources. Rank-local."""
-    stacked = torch.zeros(1, 2, width, device=device)
+    """Compile the backward's kernels for sources of ``width`` in ``block_dtype`` and ``partial_dtype``, with a lone
+    query's outer products formed in them where ``outer``, on one token of two zero sources: from their fp32 stack, or
+    with ``split`` read in place, the forward's kernel then too. Rank-local."""
     per_row = torch.zeros(1, 2, 1, device=device)
+    if split:
+        stacked = SplitSources(
+            torch.zeros(1, 1, width, device=device, dtype=block_dtype),
+            torch.zeros(1, width, device=device, dtype=partial_dtype),
+        )
+        source_products(stacked)
+        source_products(stacked, per_row)
+    else:
+        stacked = torch.zeros(1, 2, width, device=device)
     if outer:
         query = torch.zeros(1, width, device=device)
         normed_grad = OuterProductFactors(per_row, torch.zeros(1, 1, width, device=device), per_row, query)
         norm_gradient_products(stacked, normed_grad)
     else:
-        normed_grad = torch.zeros_like(stacked)
-        norm_gradient_products(stacked, normed_grad, torch.zeros_like(stacked))
+        normed_grad = torch.zeros(1, 2, width, device=device)
+        norm_gradient_products(stacked, normed_grad, torch.zeros(1, 2, width, device=device))
     source_gradients(
         stacked, normed_grad, per_row, per_row, block_dtype=block_dtype, partial_dtype=partial_dtype,
         need_blocks=True, need_partial=True,

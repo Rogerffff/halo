@@ -1,8 +1,8 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same forward saving what autograd saves, with a
+Mini's alone, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same values saving what autograd saves, with a
 backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
 autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd), the
-backward, the norm a later pass's message reads share, and the load-time warm-up of the kernel variants."""
+forward's sources read in place, the backward, the norm a later pass's message reads share, and the warm-up."""
 
 from __future__ import annotations
 
@@ -20,11 +20,14 @@ from halo.env import env_flag
 from halo.hardware import is_hopper_process
 from halo.kernels.block_attention_residual import (
     OuterProductFactors,
+    SplitSources,
     norm_gradient_products,
     source_gradients,
+    source_products,
+    split_sources_refusal,
     warm_block_attention_residual_kernels,
 )
-from halo.kernels.unweighted_rms_norm import row_rstd, square_gradient
+from halo.kernels.unweighted_rms_norm import row_rstd, rstd_of_squares, square_gradient
 from halo.log import info_logger, warn_once
 from halo.runtime.ranks import is_global_main_process
 
@@ -48,10 +51,10 @@ _warned_fallbacks: set[str] = set()
 
 class _NormalizedSources(NamedTuple):
     """A kernel-path call's sources as its backward reads them: the fp32 ``[..., n, H]`` stack of the finished blocks
-    and the partial block, its norm and, where the forward hands it over, the ``[..., n, 1]`` norm factor (``None``
-    where the backward recomputes it)."""
+    and the partial block (``None`` where the forward read those in place, as the backward then does), its norm and,
+    where the forward hands it over, the ``[..., n, 1]`` norm factor (``None`` where the backward recomputes it)."""
 
-    stacked: torch.Tensor
+    stacked: torch.Tensor | None
     normed: torch.Tensor
     rstd: torch.Tensor | None
 
@@ -79,6 +82,12 @@ def uses_saved_norm_factor() -> bool:
 def uses_shared_message_norm() -> bool:
     """Whether a pass's message reads on the kernel path normalize their sources once. Read per call."""
     return env_flag("HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM", True)
+
+
+def uses_in_place_sources() -> bool:
+    """Whether the kernel path's forward reads its sources in place where the forward hands its norm factor over.
+    Read per call."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -192,7 +201,38 @@ def _saves_norm_factor() -> bool:
     return uses_saved_norm_factor() and is_hopper_process()
 
 
+def _in_place_sources_reason() -> str | None:
+    """Why the forward stacks its sources in fp32 rather than read them in place on the kernels, or ``None``: the knob
+    off, or a norm factor the forward does not hand over, which the backward would recompute off a stack, as on any
+    GPU but Hopper, the one both are verified on (H200)."""
+    if not uses_in_place_sources():
+        return "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES=0"
+    if not _saves_norm_factor():
+        return "a norm factor the backward recomputes, off Hopper or with HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR=0"
+    return None
+
+
+def _find_split_sources(blocks: torch.Tensor, partial: torch.Tensor) -> SplitSources | None:
+    """``blocks`` and ``partial`` for the kernels to read in place, or ``None`` where the forward stacks them: in place
+    on CUDA, unless ``_in_place_sources_reason`` gives one; a layout the kernels do not read logs its reason once on
+    rank 0. Every step after the reads is the stacked path's op on a tensor of its layout, so the values do not move."""
+    if not blocks.is_cuda or _in_place_sources_reason() is not None:
+        return None
+    sources = SplitSources(blocks, partial)
+    reason = split_sources_refusal(sources)
+    if reason is None:
+        return sources
+    if is_global_main_process():
+        message = "Inkling 2's attention residual stacks its sources in fp32 for a call with %s."
+        warn_once(logger, _warned_fallbacks, reason, message, reason)
+    return None
+
+
 def _normalized_sources(module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor) -> _NormalizedSources:
+    split = _find_split_sources(blocks, partial)
+    if split is not None:
+        rstd = rstd_of_squares(source_products(split), module.norm.eps)
+        return _NormalizedSources(None, source_products(split, rstd), rstd)
     stacked = _stacked_states(blocks, partial)
     if _saves_norm_factor():
         rstd = row_rstd(stacked, module.norm.eps)
@@ -266,7 +306,7 @@ def _forms_outer_products(n_queries: int, n_sources: int) -> bool:
 
 def attention_residual_backward(
     grad_out: torch.Tensor,
-    stacked: torch.Tensor,
+    stacked: torch.Tensor | SplitSources,
     normed: torch.Tensor,
     weights: torch.Tensor,
     queries: torch.Tensor,
@@ -279,11 +319,11 @@ def attention_residual_backward(
     need_partial: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """``(dblocks, dpartial)``, each ``None`` unless needed: autograd's backward of ``attention_residual_matmul_form``
-    for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, their norm factor ``rstd``
-    and norm ``normed``, and the softmax ``weights``), bit for bit, the views it hands back included. Each matmul,
-    softmax backward and row sum is autograd's op on operands of autograd's shapes, strides and alignment, and the
-    elementwise steps between them run on the kernels, each rounded once in autograd's order. ``unbound``: the caller
-    unbinds the output, whose backward stacks the gradient."""
+    for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, or the ``SplitSources``
+    they stack, their norm factor ``rstd`` and norm ``normed``, and the softmax ``weights``), bit for bit, the views it
+    hands back included. Each matmul, softmax backward and row sum is autograd's op on operands of autograd's shapes,
+    strides and alignment, and the elementwise steps between them run on the kernels, each rounded once in autograd's
+    order. ``unbound``: the caller unbinds the output, whose backward stacks the gradient."""
     lead, (n_sources, width) = stacked.shape[:-2], stacked.shape[-2:]
     n_queries, tokens = queries.shape[0], math.prod(lead)
     queries = queries.float()
@@ -319,14 +359,16 @@ def attention_residual_backward(
 
 
 class _KernelBackwardResidual(torch.autograd.Function):
-    """The matmul form's values with no graph recorded, saving what its graph saves (the sources, their norm factor
-    where the forward hands it over, their norm and the weights) and the queries' view; the backward recomputes a
-    factor not handed over by the forward's ops and runs ``attention_residual_backward`` from them."""
+    """The matmul form's values with no graph recorded, saving what its graph saves (the sources, or the inputs where
+    the forward read them in place, their norm factor where the forward hands it over, their norm and the weights) and
+    the queries' view; the backward recomputes a factor not handed over by the forward's ops and runs
+    ``attention_residual_backward`` from them."""
 
     @staticmethod
     def forward(ctx, module, blocks, partial, loop_layer_idx):
         sources, queries, weights, attended = _kernel_path_forward(module, blocks, partial, loop_layer_idx)
-        ctx.save_for_backward(sources.stacked, sources.normed, sources.rstd, weights, queries)
+        stack = (blocks, partial) if sources.stacked is None else (sources.stacked, None)
+        ctx.save_for_backward(*stack, sources.normed, sources.rstd, weights, queries)
         ctx.eps = module.norm.eps
         ctx.unbound = loop_layer_idx is None
         ctx.source_dtypes = (blocks.dtype, partial.dtype)
@@ -335,7 +377,9 @@ class _KernelBackwardResidual(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        stacked, normed, rstd, weights, queries = ctx.saved_tensors
+        stacked, partial, normed, rstd, weights, queries = ctx.saved_tensors
+        if partial is not None:
+            stacked = SplitSources(stacked, partial)
         _, need_blocks, need_partial, _ = ctx.needs_input_grad
         block_dtype, partial_dtype = ctx.source_dtypes
         dblocks, dpartial = attention_residual_backward(
@@ -407,8 +451,9 @@ def warm_attention_residuals(model: nn.Module) -> None:
     """Compile on the current CUDA device the kernel variants each Inkling-2-Mini attention residual of ``model`` can
     meet, wherever the residuals sit (meta included), so no step compiles one; a model without one does nothing. The
     queries reach the kernels in fp32, so only the width, the sources' dtypes and where a lone query's outer products
-    are formed pick a variant. Rank-local, no collective. Rank 0 logs whether the residuals take the kernels and, if
-    not, why."""
+    are formed pick a variant; where the forward reads its sources in place, each variant also reading them so, since
+    a call of a layout the kernels do not read stacks them. Rank-local, no collective. Rank 0 logs whether the
+    residuals take the kernels and, if not, why."""
     layouts = attention_residual_layouts(model)
     if not layouts:
         return
@@ -419,13 +464,15 @@ def warm_attention_residuals(model: nn.Module) -> None:
         _log_status("keep plain autograd: no CUDA device")
         return
     device = torch.device("cuda", torch.cuda.current_device())
+    in_place_reason = _in_place_sources_reason()
     # One source and several: the source counts the outer products' rule tells apart.
     variants = {
-        (width, _forms_outer_products(queries, sources), block, partial)
+        (width, _forms_outer_products(queries, sources), block, partial, split)
         for dtype, width, queries in layouts
         if dtype in _SUPPORTED_DTYPES
         for sources in (1, 2)
         for block, partial, _ in _call_dtypes(dtype)
+        for split in ((False,) if in_place_reason else (False, True))
     }
     start = time.perf_counter()
     for variant in sorted(variants, key=str):
@@ -434,8 +481,9 @@ def warm_attention_residuals(model: nn.Module) -> None:
     shared = uses_shared_message_norm()
     reads = "a pass's message reads normalizing once" if shared else "each message read normalizing"
     factor = "handed over by the forward" if _saves_norm_factor() else "recomputed in the backward"
+    sources = f"stacked in fp32 ({in_place_reason})" if in_place_reason else "read in place on the kernels"
     _log_status(
         f"run their backward's elementwise steps on Halo's kernels where a call allows (a frozen query, CUDA inputs "
-        f"outside autocast), the norm factor {factor}, {reads}, a lone query's outer products formed {outer}; "
-        f"{len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s"
+        f"outside autocast), the forward's sources {sources}, the norm factor {factor}, {reads}, a lone query's "
+        f"outer products formed {outer}; {len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s"
     )

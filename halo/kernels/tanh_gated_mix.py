@@ -33,23 +33,26 @@ def _grid(x: torch.Tensor) -> tuple[int, int]:
     return x.numel() // hidden, triton.cdiv(hidden, _block(hidden))
 
 
-def _row_stride(x: torch.Tensor) -> int:
-    return x.view(-1, x.shape[-1]).stride(0)
+def row_stride(x: torch.Tensor, inner: int = 1) -> int | None:
+    """The one stride between consecutive rows of ``x``'s leading dimensions, all but its last ``inner`` (0 for a
+    single row), or ``None`` where they share none: ``x`` views as ``[rows, *x.shape[-inner:]]`` without a copy only
+    where there is one."""
+    stride, span = 0, None
+    for size, step in zip(reversed(x.shape[:-inner]), reversed(x.stride()[:-inner]), strict=True):
+        if size == 1:
+            continue
+        if span is None:
+            stride = step
+        elif step != span:
+            return None
+        span = step * size
+    return stride
 
 
 def has_row_stride(x: torch.Tensor) -> bool:
     """Whether ``x`` views as ``[rows, x.shape[-1]]`` without a copy, with unit column stride and one row stride: the
     layout both functions read."""
-    if x.dim() == 0 or x.stride(-1) != 1:
-        return False
-    span = None
-    for size, stride in zip(reversed(x.shape[:-1]), reversed(x.stride()[:-1]), strict=True):
-        if size == 1:
-            continue
-        if span is not None and stride != span:
-            return False
-        span = stride * size
-    return True
+    return x.dim() > 0 and x.stride(-1) == 1 and row_stride(x) is not None
 
 
 def _require_rows(*tensors: torch.Tensor) -> None:
@@ -197,7 +200,7 @@ def _unit_rms_concat_forward(
     out = torch.empty(*x.shape[:-1], 2 * hidden, device=x.device, dtype=out_dtype)
     if x.numel():
         _unit_rms_concat_fwd_kernel[_grid(x)](
-            x, y, x_rstd, y_rstd, out, _row_stride(x), _row_stride(y), hidden, BLOCK=_block(hidden)
+            x, y, x_rstd, y_rstd, out, row_stride(x), row_stride(y), hidden, BLOCK=_block(hidden)
         )
     return out
 
@@ -209,7 +212,7 @@ def _norm_backward_products(grad: torch.Tensor, x: torch.Tensor, y: torch.Tensor
     if x.numel():
         hidden = x.shape[-1]
         _norm_products_kernel[_grid(x)](
-            grad, x, y, *products, _row_stride(x), _row_stride(y), hidden, BLOCK=_block(hidden)
+            grad, x, y, *products, row_stride(x), row_stride(y), hidden, BLOCK=_block(hidden)
         )
     return products
 
@@ -229,7 +232,7 @@ def _norm_backward_gradients(
         hidden = x.shape[-1]
         _norm_gradients_kernel[_grid(x)](
             grad, x, y, x_rstd, y_rstd, x_square_grad, y_square_grad, *gradients,
-            _row_stride(x), _row_stride(y), hidden, BLOCK=_block(hidden),
+            row_stride(x), row_stride(y), hidden, BLOCK=_block(hidden),
         )  # fmt: skip
     return gradients
 
@@ -239,7 +242,7 @@ def _tanh_gated_mix_forward(a: torch.Tensor, b: torch.Tensor, h: torch.Tensor, m
     out = torch.empty(h.shape, device=h.device, dtype=torch.float32)
     if h.numel():
         _tanh_gated_mix_fwd_kernel[_grid(h)](
-            a, b, h, m, out, _row_stride(a), _row_stride(b), _row_stride(h), _row_stride(m), hidden,
+            a, b, h, m, out, row_stride(a), row_stride(b), row_stride(h), row_stride(m), hidden,
             BLOCK=_block(hidden),
         )  # fmt: skip
     return out
@@ -255,7 +258,7 @@ def _tanh_gated_mix_backward(
     if h.numel():
         _tanh_gated_mix_bwd_kernel[_grid(h)](
             grad, a, b, h, m, da, db, dh, dm,
-            _row_stride(a), _row_stride(b), _row_stride(h), _row_stride(m), hidden,
+            row_stride(a), row_stride(b), row_stride(h), row_stride(m), hidden,
             CONTRACT_TANH_GRAD=TANH_GRAD_FMA, BLOCK=_block(hidden),
         )  # fmt: skip
     return da, db, dh, dm

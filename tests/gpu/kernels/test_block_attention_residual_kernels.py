@@ -2,7 +2,8 @@
 """The block attention residual's kernels on CUDA (``--part checks``, the default): the premises of the Hopper rules
 (cuBLAS rounds a lone query's ``K = 1`` products over two sources or more once and makes every zero +0; the forward's
 written-out norm gives the norm call's bits) and one source left to cuBLAS, each launch against its torch form bit for
-bit, layouts included, no compile after the warm-up, and the predicate on CUDA tensors. ``--part timing`` prints
+bit, layouts included, the forward's sources read in place against the tensors the stacked path hands torch, no
+compile after the warm-up, and the predicate on CUDA tensors. ``--part timing`` prints
 milliseconds per call at Inkling-2-Mini's call sites, kernel path against plain autograd, weighted by their count per
 step, and a tile and warp sweep."""
 
@@ -28,10 +29,14 @@ from halo.hardware import is_hopper_gpu
 from halo.kernels import block_attention_residual as kernels
 from halo.kernels.block_attention_residual import (
     OuterProductFactors,
+    SplitSources,
     norm_gradient_products,
     source_gradients,
+    source_products,
+    split_sources_refusal,
     warm_block_attention_residual_kernels,
 )
+from halo.kernels.unweighted_rms_norm import row_rstd, rstd_of_squares
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
 from halo.models.families import inkling2_block_residual as residual_family
@@ -91,7 +96,8 @@ MINI_LOOP_SPAN, MINI_LOOP_LAYER = (6, 18), 2
 WARM_REPS, TIMED_REPS = 5, 20
 SWEEP_BLOCK_ROWS = (4, 8, 16)
 SWEEP_WARPS = (2, 4, 8)
-_KERNEL_FUNCTIONS = (kernels._norm_products_kernel, kernels._source_gradients_kernel)
+_KERNEL_FUNCTIONS = (kernels._norm_products_kernel, kernels._source_gradients_kernel, kernels._source_rows_kernel)
+IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
 
 
 class MiniCall(NamedTuple):
@@ -142,9 +148,9 @@ def _bit_report(got: torch.Tensor, want: torch.Tensor) -> str:
     )
 
 
-def _scatter_scales(t: torch.Tensor, large: float, generator: torch.Generator) -> torch.Tensor:
-    """``t`` with each element times one of 0, -0, 1e-22, 1e-19, ``large`` or 1."""
-    scales = torch.tensor([0.0, -0.0, 1e-22, 1e-19, large, 1.0], device=DEV)
+def _scatter_scales(t: torch.Tensor, large: float, generator: torch.Generator, *extra: float) -> torch.Tensor:
+    """``t`` with each element times one of 0, -0, 1e-22, 1e-19, ``large``, 1 or an ``extra`` scale."""
+    scales = torch.tensor([0.0, -0.0, 1e-22, 1e-19, large, 1.0, *extra], device=DEV)
     return t * scales[torch.randint(0, len(scales), t.shape, generator=generator, device=DEV)]
 
 
@@ -264,31 +270,42 @@ def test_cublas_rounds_a_lone_querys_outer_products_as_the_kernels_do():
 
 
 def _written_out_norm_misses(module, blocks, partial, label: str) -> list[str]:
-    """Where the forward's written-out norm parts from the module's norm call on one call's sources: the normalized
-    sources against the call's output, and the norm factor against the one autograd's product saves for its
-    backward."""
-    with mock.patch.object(residual_family, "_saves_norm_factor", return_value=True):
-        sources = residual_family._normalized_sources(module, blocks, partial)
-    graph_input = sources.stacked.detach().clone().requires_grad_()
+    """Where the forward's written-out norm parts from the module's norm call on one call's sources, read in place and
+    off their fp32 stack: the normalized sources against the call's output, and the norm factor against the one
+    autograd's product saves for its backward."""
+    graph_input = residual_family._stacked_states(blocks, partial).requires_grad_()
     normed = module.norm(graph_input)
-    return [
-        f"{label}: {name} {report}"
-        for name, got, want in (
-            ("normalized sources", sources.normed, normed.detach()),
-            ("norm factor", sources.rstd, normed.grad_fn._saved_other),
-        )
-        if (report := _bit_report(got, want))
-    ]
+    readable = split_sources_refusal(SplitSources(blocks, partial)) is None
+    misses = []
+    for in_place in ("1", "0"):
+        with (
+            mock.patch.object(residual_family, "_saves_norm_factor", return_value=True),
+            mock.patch.dict(os.environ, {IN_PLACE_KNOB: in_place}),
+        ):
+            sources = residual_family._normalized_sources(module, blocks, partial)
+        read = sources.stacked is None
+        assert read is (in_place == "1" and readable), f"{label}: in place {in_place} read the other way"
+        misses += [
+            f"{label}, in place {in_place}: {name} {report}"
+            for name, got, want in (
+                ("normalized sources", sources.normed, normed.detach()),
+                ("norm factor", sources.rstd, normed.grad_fn._saved_other),
+            )
+            if (report := _bit_report(got, want))
+        ]
+    return misses
 
 
 def test_the_written_out_norm_is_the_norm_calls_bits():
-    """The premise of the saved norm factor: upstream's unweighted RMS norm written out as the forward runs it on
-    Hopper (``row_rstd``, then the product) gives the module call's normalized sources bit for bit, and its factor is
-    the one autograd's product saves, on bf16 finished blocks beside an fp32 or bf16 partial block, at the tiny model's
-    shapes and at Mini's width over one to five sources and ``PREMISE_TOKENS``, on training's values and on rows
-    holding zeros of either sign, tiny and large values. Asserted on Hopper, where the forward hands the factor over;
-    logged elsewhere, where the backward recomputes it. Red there when a torch build reduces the written-out ops apart
-    from the norm's. The control: sources one ulp off move the bits."""
+    """The premise of the saved norm factor and of the sources read in place: upstream's unweighted RMS norm written
+    out as the forward runs it on Hopper (``row_rstd`` and the product on the fp32 stack, or the kernels' squares, their
+    row mean in torch and the kernels' product on the sources read in place) gives the module call's normalized
+    sources bit for bit, and its factor is the one autograd's product saves, on bf16 finished blocks beside an fp32 or
+    bf16 partial block, at the tiny model's shapes and at Mini's width over one to five sources and
+    ``PREMISE_TOKENS``, on training's values and on rows holding zeros of either sign, tiny and large values. Asserted
+    on Hopper, where the forward hands the factor over; logged elsewhere, where the backward recomputes it. Red there
+    when a torch build reduces the written-out ops apart from the norm's, or a kernel rounds a square or a product
+    apart from torch's. The control: sources one ulp off move the bits."""
     module = _residual(1, MINI_WIDTH)
     misses, cases = [], 0
     for index, (tokens, sources, width) in enumerate(PREMISE_SHAPES):
@@ -308,7 +325,7 @@ def test_the_written_out_norm_is_the_norm_calls_bits():
     stacked = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
     nudged = torch.nextafter(stacked, torch.tensor(math.inf, device=DEV))
     control = _bit_report(nudged * residual_family.row_rstd(nudged, module.norm.eps), module.norm(stacked))
-    log(f"  the written-out norm parts from the norm call on {len(misses)} of {2 * cases} comparisons")
+    log(f"  the written-out norm parts from the norm call on {len(misses)} of {4 * cases} comparisons")
     failures = misses if is_hopper_gpu() else []
     if not control:
         failures.append("control: sources one ulp off kept the bits")
@@ -352,6 +369,17 @@ def _cloned(x):
     return OuterProductFactors(*(t.clone() for t in x)) if isinstance(x, OuterProductFactors) else x.clone()
 
 
+def _split(stacked: torch.Tensor, dtypes, adversarial: bool) -> SplitSources | None:
+    """``stacked``'s finished blocks and partial block in the call's dtypes, the blocks sliced from a stack one source
+    wider as the message read's are; ``None`` where the kernels would not read them in place, or where fp16 would
+    overflow or flush the adversarial scales."""
+    if adversarial and torch.float16 in dtypes:
+        return None
+    wider = torch.cat([stacked[..., :1, :], stacked[..., :-1, :]], dim=-2).to(dtypes[0])
+    sources = SplitSources(wider[..., 1:, :], stacked[..., -1, :].to(dtypes[1]))
+    return sources if split_sources_refusal(sources) is None else None
+
+
 def _launch_misses(label: str, inputs, dtypes, needs) -> list[str]:
     """Each launch of the kernels on ``inputs`` against its torch form on copies: the products, the summed gradient a
     materialized call leaves in place, and the sources' gradients with their layouts."""
@@ -384,11 +412,12 @@ def _launch_misses(label: str, inputs, dtypes, needs) -> list[str]:
 def test_each_launch_is_its_torch_form_bit_for_bit():
     """Each kernel launch against its torch form, which the CPU tests prove composes to autograd's backward bit for
     bit: every source count meets every dtype pair, need pattern and both forms of the normalized sources' gradient,
-    on widths, token counts and unit or adversarial values cycling beside them; then one token, where ``.to`` keeps a
-    cast copy in the stack's strides, for every dtype pair, need pattern and form. Red when a kernel rounds a step
-    apart (an FMA, another order, a cast), misreads a stride, a row or the width's tail, writes a cell it should not,
-    or hands a gradient on in another layout. Every case runs before the verdict."""
-    misses, index = [], 0
+    on widths, token counts and unit or adversarial values cycling beside them, off the fp32 stack and, where the
+    kernels take them, off the sources read in place in their dtypes; then one token, where ``.to`` keeps a cast copy
+    in the stack's strides, for every dtype pair, need pattern and form. Red when a kernel rounds a step apart (an FMA,
+    another order, a cast), misreads a stride, a row, a source or the width's tail, writes a cell it should not, or
+    hands a gradient on in another layout. Every case runs before the verdict."""
+    misses, index, in_place = [], 0, 0
     for n_sources in SOURCE_COUNTS:
         for dtypes in DTYPE_PAIRS:
             for needs in NEEDS:
@@ -402,7 +431,13 @@ def test_each_launch_is_its_torch_form_bit_for_bit():
                         f"n={n_sources} {dtypes} needs={needs} outer={outer} H={width} lead={lead} adv={adversarial}"
                     )
                     misses += _launch_misses(label, inputs, dtypes, needs)
+                    split = _split(inputs[0], dtypes, adversarial)
+                    if split is not None:
+                        misses += _launch_misses(f"{label} in place", (split, *inputs[1:]), dtypes, needs)
+                        in_place += 1
                     index += 1
+    log(f"  {in_place} of {index} cases also read their sources in place")
+    assert in_place, "no case read its sources in place"
     for case, (dtypes, needs, outer) in enumerate(itertools.product(DTYPE_PAIRS, NEEDS, (False, True))):
         width = WIDTHS[case % len(WIDTHS)]
         inputs = _launch_inputs(ONE_TOKEN, 3, width, outer=outer, adversarial=False, seed=index + case)
@@ -452,6 +487,90 @@ def test_misaligned_operands_are_copied_and_misaligned_outputs_refused():
     want = source_gradients(stacked, normed_grad, rstd, square_grads, **kwargs)
     got = source_gradients(shifted, misaligned_grad.copy_(normed_grad), rstd, square_grads, **kwargs)
     assert not any(_bit_report(g, w) for g, w in zip(got, want, strict=True)), "a copied operand moved the gradients"
+    split = SplitSources(stacked[..., :-1, :], shifted[..., -1, :])
+    try:
+        source_products(split)
+    except ValueError as error:
+        assert "off 16 bytes" in str(error)
+    else:
+        raise AssertionError("a misaligned source read in place ran")
+
+
+def _layout_class(t: torch.Tensor) -> tuple:
+    """Shape, strides, contiguity and the address's alignment up to the caching allocator's 512 bytes: what picks a
+    torch reduction's or matmul's kernel besides the values."""
+    pointer = t.data_ptr()
+    return tuple(t.shape), t.stride(), t.is_contiguous(), min(512, pointer & -pointer)
+
+
+def _in_place_case(rows, sources: int, width: int, dtypes, *, sliced: bool, adversarial: bool, seed: int):
+    """``(blocks, partial)`` of one call in ``dtypes``: the blocks sliced from a stack one source wider where
+    ``sliced``, as the message read's are; adversarial values, subnormal ones among them, on bf16 and fp32 alone,
+    which hold their scales."""
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    stack_sources = sources if sliced else sources - 1
+    stack = torch.randn(*rows, stack_sources, width, generator=generator, device=DEV)
+    partial = torch.randn(*rows, width, generator=generator, device=DEV)
+    if adversarial:
+        # 2^-130 lands a unit normal value among bf16's and fp32's subnormals, which a flush to zero would lose.
+        stack, partial = (_scatter_scales(t, LAUNCH_LARGE, generator, 2.0**-130) for t in (stack, partial))
+    return stack.to(dtypes[0])[..., stack_sources - (sources - 1) :, :], partial.to(dtypes[1])
+
+
+def _in_place_misses(label: str, blocks: torch.Tensor, partial: torch.Tensor, eps: float) -> list[str]:
+    """The forward read in place against the stacked path: the squares, the factor torch's row mean gives over them
+    and the normalized sources, in values and in layout."""
+    stacked = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
+    want_squares = stacked.square()
+    want_rstd = row_rstd(stacked, eps)
+    want_normed = stacked * want_rstd
+    sources = SplitSources(blocks, partial)
+    squares = source_products(sources)
+    rstd = rstd_of_squares(squares, eps)
+    normed = source_products(sources, rstd)
+    pairs = {"squares": (squares, want_squares), "factor": (rstd, want_rstd), "normed": (normed, want_normed)}
+    misses = [f"{label}: {name} {report}" for name, (got, want) in pairs.items() if (report := _bit_report(got, want))]
+    return misses + [
+        f"{label}: {name} laid out {_layout_class(got)} where torch's are {_layout_class(want)}"
+        for name, (got, want) in pairs.items()
+        if _layout_class(got) != _layout_class(want)
+    ]
+
+
+def test_sources_read_in_place_feed_torch_the_stacked_paths_tensors():
+    """The forward read in place against the stacked path, at each of Mini's call sites over 16 and 16,384 tokens (a
+    message read on its sliced stack) and over every source count and dtype pair at the widths the kernels read in
+    place, on training's and adversarial values: the kernels' squares are ``stacked.square()``'s values in its layout
+    (shape, strides, contiguity and the allocator's alignment), so torch's row mean over them gives ``row_rstd``'s
+    factor bit for bit, and the normalized sources are ``stacked * rstd``'s in its layout. Red when a kernel rounds a
+    square or a product apart from torch's, writes another layout, or reads a source off its cell."""
+    eps = _residual(1, MINI_WIDTH).norm.eps
+    misses, cases = [], 0
+    for index, call in enumerate(MINI_CALLS):
+        for rows in ((1, 16), MINI_ROWS):
+            for adversarial in (False, True):
+                blocks, partial = _in_place_case(
+                    rows, call.sources, MINI_WIDTH, (torch.bfloat16, call.partial_dtype), sliced=call.sliced,
+                    adversarial=adversarial, seed=index,
+                )  # fmt: skip
+                misses += _in_place_misses(
+                    f"{call.site} n={call.sources} rows={rows} adv={adversarial}", blocks, partial, eps
+                )
+                cases += 1
+    for index, (n_sources, dtypes) in enumerate(itertools.product(SOURCE_COUNTS, DTYPE_PAIRS)):
+        width, lead = (64, 128, MINI_WIDTH)[index % 3], LEADS[index % len(LEADS)]
+        if math.prod(lead) * n_sources * width > 2**26:
+            lead = (1, 37)
+        adversarial = index % 2 == 1 and torch.float16 not in dtypes
+        blocks, partial = _in_place_case(
+            lead, n_sources, width, dtypes, sliced=index % 3 == 0, adversarial=adversarial, seed=100 + index
+        )
+        misses += _in_place_misses(
+            f"n={n_sources} {dtypes} H={width} lead={lead} adv={adversarial}", blocks, partial, eps
+        )
+        cases += 1
+    log(f"  the sources read in place part from the stacked path on {len(misses)} of {cases} calls")
+    assert not misses, f"{len(misses)} misses:\n" + "\n".join(misses[:20])
 
 
 def _compiled_binaries() -> int:
@@ -585,22 +704,24 @@ def test_one_source_keeps_its_outer_products_in_cublas():
 
 
 def test_no_compile_after_the_warm_up():
-    """After the warm-up of Mini's width with and without the outer products for its two dtype pairs, calls of one to
-    six sources, one, three and four queries, at token counts 1 to 4,096, with every need pattern, a sliced stack and
-    either form of the outer products compile nothing. Red when a call is specialized on a count, a pointer or a
-    flag the warm-up does not fix."""
+    """After the warm-up of Mini's width with and without the outer products for its two dtype pairs, off the fp32
+    stack and read in place, calls of one to six sources, one, three and four queries, at token counts 1 to 4,096,
+    with every need pattern, a sliced stack, either form of the outer products and the sources stacked or read in
+    place compile nothing. Red when a call is specialized on a count, a stride, a pointer or a flag the warm-up does
+    not fix."""
     _clear_kernel_caches()
-    for outer in (False, True):
-        for block, partial in MINI_DTYPE_PAIRS:
-            warm_block_attention_residual_kernels(torch.device(DEV), MINI_WIDTH, outer, block, partial)
+    for outer, (block, partial), split in itertools.product((False, True), MINI_DTYPE_PAIRS, (False, True)):
+        warm_block_attention_residual_kernels(torch.device(DEV), MINI_WIDTH, outer, block, partial, split)
     warm = _compiled_binaries()
-    assert warm == 2 + 2 * len(MINI_DTYPE_PAIRS), f"the warm-up compiled {warm} binaries"
-    with knob("1"):
-        for outer in (False, True):
+    # Off the stack: the products' two outer-product forms and the gradients' per dtype pair. Read in place, the
+    # sources' dtypes key the products' too, and the forward's two launches per pair.
+    assert warm == 2 + 8 * len(MINI_DTYPE_PAIRS), f"the warm-up compiled {warm} binaries"
+    with knob("1"), mock.patch.object(residual_family, "_saves_norm_factor", return_value=True):
+        for outer, in_place in itertools.product((False, True), ("1", "0")):
             forms = mock.patch.object(
                 residual_family, "_forms_outer_products", lambda queries, sources, o=outer: o and queries == 1
             )
-            with forms:
+            with forms, mock.patch.dict(os.environ, {IN_PLACE_KNOB: in_place}):
                 for queries in (1, 3, "message"):
                     module = _residual(queries, MINI_WIDTH)
                     for sources in range(1, 7):
@@ -722,12 +843,15 @@ def _agrees(call: ResidualCall) -> bool:
 
 def test_mini_call_sites_timed(metrics: dict):
     """Milliseconds per call at each of Mini's call sites over 16,384 tokens, kernel path against plain autograd and,
-    on Hopper, a lone query's outer products left to cuBLAS, and the per-step totals weighted by forwards and count.
-    Its check is that each timed call's gradients are autograd's bit for bit; the timings are metrics, not bounds."""
+    on Hopper, a lone query's outer products left to cuBLAS and the forward's sources stacked in fp32 rather than read
+    in place, and the per-step totals weighted by forwards and count. Its check is that each timed call's gradients
+    are autograd's bit for bit; the timings are metrics, not bounds."""
     variants = {"kernel": ("1", contextlib.nullcontext), "plain": ("0", contextlib.nullcontext)}
     if is_hopper_gpu():
         cublas = functools.partial(mock.patch.object, residual_family, "_forms_outer_products", return_value=False)
         variants["kernel, cuBLAS outer products"] = ("1", cublas)
+        stacked = functools.partial(mock.patch.dict, os.environ, {IN_PLACE_KNOB: "0"})
+        variants["kernel, stacked sources"] = ("1", stacked)
     totals = dict.fromkeys(variants, 0.0)
     log(f"  {'site':<16} n q  partial   " + "   ".join(f"{name} fwd/bwd ms" for name in variants))
     for call in MINI_CALLS:
@@ -799,6 +923,7 @@ def run(ctx) -> dict:
     record_check(checks, "launches_are_torch_forms", test_each_launch_is_its_torch_form_bit_for_bit)
     record_check(checks, "restrided_cast_copy_caught", test_a_cast_copy_in_contiguous_strides_is_caught)
     record_check(checks, "misaligned_operands", test_misaligned_operands_are_copied_and_misaligned_outputs_refused)
+    record_check(checks, "in_place_forward", test_sources_read_in_place_feed_torch_the_stacked_paths_tensors)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up)
     record_check(checks, "removed_warm_up_compiles", test_a_removed_warm_up_is_caught_by_the_count)
     record_check(checks, "finalizing_mini_warms", test_finalizing_mini_leaves_nothing_to_compile_in_a_step)

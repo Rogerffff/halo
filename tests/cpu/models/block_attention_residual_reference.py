@@ -5,7 +5,7 @@ backwards."""
 
 import torch
 
-from halo.kernels.block_attention_residual import OuterProductFactors
+from halo.kernels.block_attention_residual import OuterProductFactors, SplitSources
 
 
 def eager_attention_residual(
@@ -30,9 +30,23 @@ def outer_normed_gradient(factors: OuterProductFactors, shape: torch.Size) -> to
     return (from_output + from_logits).view(shape)
 
 
+def stacked_sources(sources) -> torch.Tensor:
+    """The fp32 stack itself, or the one ``SplitSources`` stand for, as the stacked path builds it."""
+    if isinstance(sources, SplitSources):
+        return torch.cat([sources.blocks, sources.partial.unsqueeze(-2)], dim=-2).float()
+    return sources
+
+
+def torch_source_products(sources, rstd=None):
+    """``source_products`` as torch ops on the stack: its square, or its product with ``rstd``."""
+    stacked = stacked_sources(sources)
+    return stacked.square() if rstd is None else stacked * rstd
+
+
 def torch_norm_gradient_products(stacked, normed_grad, logits_term=None):
     """``norm_gradient_products`` as torch ops, overwriting what it overwrites: the output's term with the sum and the
     logits' term with the products."""
+    stacked = stacked_sources(stacked)
     if isinstance(normed_grad, OuterProductFactors):
         return outer_normed_gradient(normed_grad, stacked.shape) * stacked
     normed_grad = normed_grad.view(stacked.shape).add_(logits_term.view(stacked.shape))
@@ -44,6 +58,7 @@ def torch_source_gradients(
 ):
     """``source_gradients`` as torch ops in autograd's order: the product's gradient plus the square's, the cast of
     the cat's ``.float()`` undone, and cat's backward narrowing, a source of another dtype taking a cast copy."""
+    stacked = stacked_sources(stacked)
     if isinstance(normed_grad, OuterProductFactors):
         normed_grad = outer_normed_gradient(normed_grad, stacked.shape)
     grad = normed_grad.view(stacked.shape) * rstd + square_grads * (stacked * 2.0)
@@ -58,6 +73,7 @@ def torch_source_gradients(
 TORCH_LAUNCH_FORMS = {
     "norm_gradient_products": torch_norm_gradient_products,
     "source_gradients": torch_source_gradients,
+    "source_products": torch_source_products,
 }
 
 
