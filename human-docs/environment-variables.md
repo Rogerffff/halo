@@ -92,6 +92,8 @@ the default.
   - `HALO_SOFTCAPPED_GLU=0`: the softcapped SwiGLU of Inkling-2-Mini.
   - `HALO_ATTENTION_RESIDUAL_KERNELS=0`: the backward of the attention residuals of
     Inkling-2-Mini.
+  - `HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0`: the small matmuls of the attention
+    residuals of Inkling-2-Mini on Hopper, which go back to cuBLAS.
   - `HALO_INKLING2_ATTENTION_KERNEL=0`: the attention kernel of Inkling-2-Mini,
     which goes back to FlexAttention.
   - `HALO_INKLING2_MESSAGE_GATE_KERNELS=0`: the message gates of Inkling-2-Mini.

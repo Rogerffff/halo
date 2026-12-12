@@ -94,9 +94,9 @@ def uses_in_place_sources() -> bool:
 
 
 def uses_small_matmul_kernel() -> bool:
-    """Whether the kernel path's matmuls of a small inner dimension run on ``ordered_matmul`` where the GPU allows: off
-    by default, since they then leave cuBLAS's sums. Read per call."""
-    return env_flag("HALO_ATTENTION_RESIDUAL_SMALL_MATMULS", False)
+    """Whether the kernel path's matmuls of a small inner dimension run on ``ordered_matmul`` where the GPU allows, in
+    place of cuBLAS's sums. Read per call."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_SMALL_MATMULS", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -495,10 +495,10 @@ def _call_dtypes(query_dtype: torch.dtype) -> set[tuple[torch.dtype, torch.dtype
 
 def _small_matmuls_status() -> str:
     if _orders_small_matmuls():
-        return "run in a fixed order on Halo's kernel (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS)"
+        return "run in a fixed order on Halo's kernel"
     if uses_small_matmul_kernel():
         return "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"
-    return "run on cuBLAS"
+    return "run on cuBLAS (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0)"
 
 
 def _log_status(status: str) -> None:

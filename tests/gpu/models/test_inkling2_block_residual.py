@@ -2,7 +2,8 @@
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
 residual, 8,192 tokens, one and three queries: the matmul forward matches upstream's residual and peaks no higher, and
 with the query frozen Small's residual keeps it and plain autograd. At Inkling-2-Mini's width (2304), with the query
-frozen, the kernel path gives plain autograd's outputs and gradients bit for bit, on every call Mini makes and over its
+frozen and the small matmuls on cuBLAS, the kernel path gives plain autograd's outputs and gradients bit for bit, on
+every call Mini makes and over its
 final residual's four finished blocks in no more memory, a lone query's outer products in the kernels on Hopper, a
 later pass's message reads sharing one norm and, on Hopper, the forward handing its norm factor to the backward and
 reading its sources in place. Then
@@ -60,6 +61,7 @@ KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 FACTOR_KNOB = "HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR"
 IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
+SMALL_MATMUL_KNOB = "HALO_ATTENTION_RESIDUAL_SMALL_MATMULS"
 LORA_ROW = REPO_ROOT / "examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"
 _LORA_RANK = 4
 # Two tokens at least, the first target being the second token; decoding runs the one-token rows.
@@ -67,7 +69,9 @@ ROW_SHAPES = ((2, 2), (3, 7), (5, 37), (7, 37))
 
 
 def knob(value: str):
-    return mock.patch.dict(os.environ, {KNOB: value})
+    """The kernels' knob at ``value``, the small matmuls on cuBLAS: their fixed order on Hopper leaves plain
+    autograd's bits, which every check here holds the kernel path to."""
+    return mock.patch.dict(os.environ, {KNOB: value, SMALL_MATMUL_KNOB: "0"})
 
 
 @contextlib.contextmanager

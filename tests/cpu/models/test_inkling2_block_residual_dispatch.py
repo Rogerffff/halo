@@ -64,6 +64,9 @@ class _ShardedQuery(nn.Parameter):
 def _fresh_fallback_log(monkeypatch):
     monkeypatch.setattr(family, "_warned_fallbacks", set())
     monkeypatch.setenv(KNOB, "1")
+    # The kernel path holds plain autograd's bits with the small matmuls on cuBLAS, which their fixed order on Hopper
+    # leaves; the small matmuls' own tests set the switch, or unset it for its default.
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
 
 
 def _block_residual(queries: int, cls: type = Inkling2LoopBlockAttentionResidual) -> nn.Module:
@@ -1170,22 +1173,31 @@ def test_a_model_without_minis_residuals_warms_and_logs_nothing(warmed, name):
     assert warmed == [] and messages == []
 
 
-def test_the_small_matmul_switch_is_read_per_call_and_defaults_off(monkeypatch):
+def _set_small_matmul_switch(monkeypatch, switch: str | None) -> None:
+    """The small-matmul switch at ``switch``, or unset, at its default, for ``None``."""
+    if switch is None:
+        monkeypatch.delenv(SMALL_MATMUL_KNOB, raising=False)
+    else:
+        monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+
+
+def test_the_small_matmul_switch_is_read_per_call_and_defaults_on(monkeypatch):
     monkeypatch.delenv(SMALL_MATMUL_KNOB, raising=False)
-    assert not family.uses_small_matmul_kernel()
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
     assert family.uses_small_matmul_kernel()
     monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
     assert not family.uses_small_matmul_kernel()
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    assert family.uses_small_matmul_kernel()
 
 
 @pytest.mark.parametrize("hopper", [True, False], ids=["Hopper", "other GPU"])
-@pytest.mark.parametrize("switch", ["1", "0"])
+@pytest.mark.parametrize("switch", [None, "1", "0"], ids=["default", "1", "0"])
 def test_only_hopper_with_the_switch_on_orders_the_small_matmuls(monkeypatch, switch, hopper):
-    """Red when another GPU, on which the kernel has not run, or a run with the switch off takes it."""
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    """On Hopper by default or at 1. Red when another GPU, on which the kernel has not run, or a run with the switch
+    at 0 takes it, or the default leaves it."""
+    _set_small_matmul_switch(monkeypatch, switch)
     monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
-    assert family._orders_small_matmuls() is (switch == "1" and hopper)
+    assert family._orders_small_matmuls() is (switch != "0" and hopper)
 
 
 def _ordered_calls(monkeypatch) -> list[tuple]:
@@ -1200,18 +1212,18 @@ def _ordered_calls(monkeypatch) -> list[tuple]:
     return calls
 
 
-@pytest.mark.parametrize("switch", ["1", "0"])
+@pytest.mark.parametrize("switch", [None, "0"], ids=["default", "0"])
 @pytest.mark.parametrize(("module", "sources"), [(1, 1), (1, 2), (3, 5), ("message", 2)])
 def test_the_small_matmuls_take_the_forwards_sum_and_a_backwards_products_over_its_queries(
     torch_launches, monkeypatch, switch, module, sources
 ):
-    """With the switch on, on Hopper, a kernel-path call sums its forward's weights over the sources on
-    ``ordered_matmul``, and its backward's two products over the queries too unless a lone query forms its outer
-    products in the kernels (over two sources or more); the matmul form, the plain path, takes it nowhere, and with
-    the switch off no call does. Red when a site is missed or added, an operand is swapped or reshaped otherwise, or
-    a lone query's outer products leave the kernels."""
+    """By default, on Hopper, a kernel-path call sums its forward's weights over the sources on ``ordered_matmul``,
+    and its backward's two products over the queries too unless a lone query forms its outer products in the kernels
+    (over two sources or more); the matmul form, the plain path, takes it nowhere, and with the switch at 0 no call
+    does. Red when a site is missed or added, an operand is swapped or reshaped otherwise, a lone query's outer
+    products leave the kernels, or the default keeps cuBLAS."""
     monkeypatch.setattr(family, "is_hopper_process", lambda: True)
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    _set_small_matmul_switch(monkeypatch, switch)
     calls = _ordered_calls(monkeypatch)
     module, _, queries = _module_and_queries(module)
     lead, n_queries = (2, 7), queries.shape[0]
@@ -1223,13 +1235,13 @@ def test_the_small_matmuls_take_the_forwards_sum_and_a_backwards_products_over_i
             ((tokens, sources, n_queries), (tokens, n_queries, HIDDEN)),
             ((tokens * sources, n_queries), (n_queries, HIDDEN)),
         ]
-    assert calls == (expected if switch == "1" else []), calls
+    assert calls == (expected if switch is None else []), calls
     assert torch_launches.formed == [n_queries == 1 and sources > 1]
 
 
 def test_the_no_grad_first_pass_sums_its_forward_on_the_ordered_matmul(monkeypatch, torch_launches):
     monkeypatch.setattr(family, "is_hopper_process", lambda: True)
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    monkeypatch.delenv(SMALL_MATMUL_KNOB)
     calls = _ordered_calls(monkeypatch)
     module = _block_residual(3)
     blocks, partial, _ = _call(4, 3, cuda=False)
@@ -1371,10 +1383,10 @@ def _cuda_checks_pass_on_cpu(monkeypatch) -> None:
 
 def _admitted_mini(monkeypatch, *, reentrant: bool) -> tuple[nn.Module, torch.Tensor]:
     """The tiny Inkling-2-Mini with its queries frozen and every residual call admitted to the kernel path, on Hopper
-    with the switch on, and a step's input."""
+    with the switch at its default, and a step's input."""
     monkeypatch.setattr(family, "is_hopper_process", lambda: True)
     monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    monkeypatch.delenv(SMALL_MATMUL_KNOB)
     apply_inkling2_patches()
     model = _tiny("inkling2_loop_text")
     excite_fused_paths(model)
@@ -1388,7 +1400,7 @@ def _admitted_mini(monkeypatch, *, reentrant: bool) -> tuple[nn.Module, torch.Te
 
 @pytest.mark.parametrize("reentrant", [False, True], ids=["no checkpointing", "reentrant checkpointing"])
 def test_the_warm_up_takes_the_binaries_a_minis_step_takes(monkeypatch, torch_launches, warmed, reentrant):
-    """With the switch on, on Hopper, the family's warm-up of the tiny Inkling-2-Mini launches the kernel with exactly
+    """By default, on Hopper, the family's warm-up of the tiny Inkling-2-Mini launches the kernel with exactly
     the keys a step's launches take (a width and an inner dimension each), its no-grad pass, recompute and backward
     included; the step, the kernel stood in for on CPU, holds the bits of the step with the torch form in its place
     and copies no operand. Red when the warm-up misses or adds an inner dimension, a call hands the kernel a count or
@@ -1433,18 +1445,18 @@ def _relative_moves(got, want) -> dict[str, float]:
 
 @pytest.mark.parametrize("reentrant", [False, True], ids=["no checkpointing", "reentrant checkpointing"])
 def test_the_switch_moves_a_minis_step_by_rounding_alone(monkeypatch, torch_launches, reentrant):
-    """With the switch on, the torch form in the kernel's place, a step of the tiny Inkling-2-Mini differs from the
-    step with the switch off only as reordered fp32 sums do: every output within ``REORDERED_STEP_TOLERANCE`` of its
-    norm. A call site handing the kernel its weights untransposed, reshaped or otherwise in the wrong order moves the
-    step by a share of its norm. Red when a site's operands are not the ones cuBLAS's call takes."""
+    """By default, the torch form in the kernel's place, a step of the tiny Inkling-2-Mini differs from the step with
+    the switch at 0 only as reordered fp32 sums do: every output within ``REORDERED_STEP_TOLERANCE`` of its norm. A
+    call site handing the kernel its weights untransposed, reshaped or otherwise in the wrong order moves the step by
+    a share of its norm. Red when a site's operands are not the ones cuBLAS's call takes."""
     model, input_ids = _admitted_mini(monkeypatch, reentrant=reentrant)
     on = _mini_step(model, input_ids)
     monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
     off = _mini_step(model, input_ids)
     moves = _relative_moves(on, off)
     worst = max(moves, key=moves.get)
-    assert moves[worst] <= REORDERED_STEP_TOLERANCE, f"{worst} moved {moves[worst]:.2e} of its norm with the switch on"
-    assert any(moves.values()), "control: the switch on moved nothing, so the comparison is blind"
+    assert moves[worst] <= REORDERED_STEP_TOLERANCE, f"{worst} moved {moves[worst]:.2e} of its norm by default"
+    assert any(moves.values()), "control: the default moved nothing off the switch at 0, so the comparison is blind"
 
 
 def test_the_source_counts_run_from_two_to_one_past_the_block_boundaries():
@@ -1488,23 +1500,24 @@ def test_one_inner_element_multiplies_on_torch_keeping_a_zeros_sign(monkeypatch)
 @pytest.mark.parametrize(
     ("switch", "hopper", "clause"),
     [
-        ("1", True, "run in a fixed order on Halo's kernel (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS)"),
-        ("1", False, "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"),
-        ("0", True, "run on cuBLAS"),
+        (None, True, "run in a fixed order on Halo's kernel"),
+        (None, False, "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"),
+        ("0", True, "run on cuBLAS (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0)"),
     ],
+    ids=["default on Hopper", "default on another GPU", "0 on Hopper"],
 )
 def test_the_warm_up_compiles_the_ordered_matmul_only_where_it_runs(warmed, monkeypatch, switch, hopper, clause):
-    """One ``warm_ordered_matmul`` per width with the switch on, on Hopper, none otherwise, and the rank-0 line says
-    where the small matmuls run. Red when a run off the kernel compiles it at load, as the switch off must not, or a
-    run on it leaves it to its first step."""
-    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    """One ``warm_ordered_matmul`` per width by default on Hopper, none otherwise, and the rank-0 line says where the
+    small matmuls run, naming the switch where it is set off. Red when a run off the kernel compiles it at load, as
+    the switch at 0 must not, or a run on it leaves it to its first step."""
+    _set_small_matmul_switch(monkeypatch, switch)
     monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
     ordered = []
     monkeypatch.setattr(family, "warm_ordered_matmul", lambda *arguments: ordered.append(arguments))
     with logged_messages(family.logger) as messages:
         family.warm_attention_residuals(_tiny("inkling2_loop_text"))
     width = TINY_INKLING2_LOOP_TEXT["hidden_size"]
-    assert ordered == ([(CUDA, width, inner) for inner in (2, 3, 4, 5)] if switch == "1" and hopper else []), ordered
+    assert ordered == ([(CUDA, width, inner) for inner in (2, 3, 4, 5)] if switch is None and hopper else []), ordered
     assert len(messages) == 1 and messages[0].endswith(f"the matmuls over the sources or queries {clause}."), messages
 
 

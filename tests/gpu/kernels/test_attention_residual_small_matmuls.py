@@ -4,13 +4,14 @@ the default): operands built as Inkling-2-Mini's call sites build them at the sc
 the ones the host copies first, give the torch form's bits, shape and strides, the inputs untouched and no call site's
 operand copied; fp32's special values reach every product and every add elementwise; a multiply and an add round
 apart, never as one FMA; after the warm-up no call compiles; a call allocates what cuBLAS's does; and the tiny
-Inkling-2-Mini model with the switch on gives the bits of the model with the torch form in the kernel's place, its
-sources read in place or stacked, and moves off the switch-off step only as reordered fp32 sums do. ``--part
+Inkling-2-Mini model at the switch's default gives the bits of the model with the torch form in the kernel's place,
+its sources read in place or stacked, and moves off the step at 0 only as reordered fp32 sums do. ``--part
 timing``: each call kind's time on the kernel beside cuBLAS's at 1024x1's and 4096x5's shapes, and a step's sum by
 Mini's roster."""
 
 import argparse
 import collections
+import contextlib
 import itertools
 import os
 import statistics
@@ -322,6 +323,16 @@ def check_a_call_allocates_what_cublas_does(metrics: dict) -> None:
     assert worst <= 0, f"a kernel call allocates {worst} bytes more than cuBLAS's"
 
 
+@contextlib.contextmanager
+def _switch(value: str | None):
+    """The small-matmul switch at ``value``, or unset, at its default, for ``None``."""
+    with mock.patch.dict(os.environ):
+        os.environ.pop(SWITCH, None)
+        if value is not None:
+            os.environ[SWITCH] = value
+        yield
+
+
 def _mini_step(model, input_ids: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     model.zero_grad(set_to_none=True)
     logits = model(input_ids=input_ids, use_cache=False).logits
@@ -337,11 +348,12 @@ def _step_misses(got, want) -> list[str]:
 
 
 def check_tiny_mini_on_the_kernel_is_the_torch_form(metrics: dict) -> None:
-    """The tiny Inkling-2-Mini model in bf16 with its queries frozen and reentrant checkpointing, the switch on: its
-    logits and every gradient are the model's with the torch form in the kernel's place, its sources read in place and
-    stacked, and the kernel runs; with the switch off it never does. Red when a call site hands the kernel other
-    operands than the torch form's, or the switch is not read. The control: two runs of the torch form agree, so the
-    step's other kernels are deterministic and a difference is the kernel's."""
+    """The tiny Inkling-2-Mini model in bf16 with its queries frozen and reentrant checkpointing, the switch at its
+    default: its logits and every gradient are the model's with the torch form in the kernel's place, its sources read
+    in place and stacked, and the kernel runs; with the switch at 0 it never does. Red when a call site hands the
+    kernel other operands than the torch form's, the default leaves the kernel, or the switch is not read. The
+    control: two runs of the torch form agree, so the step's other kernels are deterministic and a difference is the
+    kernel's."""
     apply_inkling2_patches()
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(DEV, torch.bfloat16)
@@ -362,7 +374,7 @@ def check_tiny_mini_on_the_kernel_is_the_torch_form(metrics: dict) -> None:
 
     misses, repeats = [], []
     for in_place in ("1", "0"):
-        with mock.patch.dict(os.environ, {SWITCH: "1", IN_PLACE: in_place}):
+        with _switch(None), mock.patch.dict(os.environ, {IN_PLACE: in_place}):
             with mock.patch.object(residual_family, "ordered_matmul", counted):
                 got = _mini_step(model, input_ids)
             with mock.patch.object(residual_family, "ordered_matmul", torch_ordered_matmul):
@@ -370,13 +382,13 @@ def check_tiny_mini_on_the_kernel_is_the_torch_form(metrics: dict) -> None:
                 repeats += _step_misses(_mini_step(model, input_ids), want)
         misses += [f"in place {in_place}: {miss}" for miss in _step_misses(got, want)]
     on = len(launches)
-    with mock.patch.dict(os.environ, {SWITCH: "0"}), mock.patch.object(residual_family, "ordered_matmul", counted):
+    with _switch("0"), mock.patch.object(residual_family, "ordered_matmul", counted):
         _mini_step(model, input_ids)
     metrics["tiny_mini_launches"] = on
     log(f"  the kernel ran {on} times, by site {dict(collections.Counter(launches))}; {len(copies)} operands copied")
     assert not repeats, "control: two runs of the torch form differ: " + "\n".join(repeats[:5])
     assert set(launches) == {"forward", "output", "logits"}, f"a site never ran the kernel: {set(launches)}"
-    assert len(launches) == on, f"the switch off ran the kernel {len(launches) - on} times"
+    assert len(launches) == on, f"the switch at 0 ran the kernel {len(launches) - on} times"
     assert not copies, f"a call site's operand was copied: {sorted(set(copies))}"
     assert not misses, "\n".join(misses[:10])
 
@@ -391,7 +403,7 @@ def _relative_moves(got, want) -> dict[str, float]:
 
 def check_the_switch_moves_tiny_mini_by_rounding_alone(metrics: dict) -> None:
     """The tiny Inkling-2-Mini model in fp32 with its queries frozen and reentrant checkpointing: a step with the
-    switch on differs from the step with it off only as reordered fp32 sums do, every output within
+    switch at its default differs from the step with it at 0 only as reordered fp32 sums do, every output within
     ``REORDERED_STEP_TOLERANCE`` of its norm. Red when a call site hands the kernel other operands than cuBLAS's call
     takes, which moves the step by a share of its norm."""
     apply_inkling2_patches()
@@ -403,9 +415,9 @@ def check_the_switch_moves_tiny_mini_by_rounding_alone(metrics: dict) -> None:
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     model.train()
     input_ids = torch.randint(3, model.config.vocab_size, (2, 37), device=DEV, generator=_generator(6))
-    with mock.patch.dict(os.environ, {SWITCH: "1"}):
+    with _switch(None):
         on = _mini_step(model, input_ids)
-    with mock.patch.dict(os.environ, {SWITCH: "0"}):
+    with _switch("0"):
         off = _mini_step(model, input_ids)
     moves = _relative_moves(on, off)
     worst = max(moves, key=moves.get)
@@ -414,7 +426,7 @@ def check_the_switch_moves_tiny_mini_by_rounding_alone(metrics: dict) -> None:
     log(
         f"  the switch moved {worst} most, {moves[worst]:.2e} of its norm; the five largest: {[(name, f'{moves[name]:.2e}') for name in largest]}"
     )
-    assert any(moves.values()), "control: the switch on moved nothing, so the comparison is blind"
+    assert any(moves.values()), "control: the default moved nothing off the switch at 0, so the comparison is blind"
     assert moves[worst] <= REORDERED_STEP_TOLERANCE, f"{worst} moved {moves[worst]:.2e} of its norm"
 
 
@@ -432,7 +444,7 @@ def _milliseconds(op, *operands) -> float:
 
 
 def report_small_matmul_times(metrics: dict) -> None:
-    """Median milliseconds of one call on cuBLAS (the op the site runs with the switch off) and on the kernel, per
+    """Median milliseconds of one call on cuBLAS (the op the site runs with the switch at 0) and on the kernel, per
     (queries, sources) and site at 1024x1's and 4096x5's shapes, and a step's sum by Mini's roster. Metrics, not
     bounds."""
     library = {"forward": torch.matmul, "output": torch.bmm, "logits": torch.mm}

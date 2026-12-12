@@ -98,6 +98,7 @@ SWEEP_BLOCK_ROWS = (4, 8, 16)
 SWEEP_WARPS = (2, 4, 8)
 _KERNEL_FUNCTIONS = (kernels._norm_products_kernel, kernels._source_gradients_kernel, kernels._source_rows_kernel)
 IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
+SMALL_MATMUL_KNOB = "HALO_ATTENTION_RESIDUAL_SMALL_MATMULS"
 
 
 class MiniCall(NamedTuple):
@@ -126,7 +127,9 @@ SWEEP_CALLS = (MINI_CALLS[3], MINI_CALLS[7])
 
 
 def knob(value: str):
-    return mock.patch.dict(os.environ, {KNOB: value})
+    """The kernels' knob at ``value``, the small matmuls on cuBLAS: their fixed order on Hopper leaves plain
+    autograd's bits, which the checks here hold the kernel path to."""
+    return mock.patch.dict(os.environ, {KNOB: value, SMALL_MATMUL_KNOB: "0"})
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
