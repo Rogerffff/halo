@@ -1,7 +1,7 @@
 """References of the block attention residual: the eager form Inkling 2's patched residual runs, at fp32 (the matmul
-form) or fp64 (the oracle), each launch of ``halo/kernels/block_attention_residual.py`` as torch ops, which the CPU
-tests run in its place and the GPU test holds it to bit for bit, and the count of an Inkling-2-Mini step's residual
-backwards."""
+form) or fp64 (the oracle), each launch of ``halo/kernels/block_attention_residual.py`` as torch ops (its ordered
+matmul among them), which the CPU tests run in its place and the GPU tests hold it to bit for bit, and the count of an
+Inkling-2-Mini step's residual backwards."""
 
 import torch
 
@@ -69,9 +69,20 @@ def torch_source_gradients(
     return dblocks, dpartial
 
 
+def torch_ordered_matmul(a: torch.Tensor, b: torch.Tensor, *, on_copy=None) -> torch.Tensor:
+    """``ordered_matmul``'s values as torch's elementwise ops: the products ``a[..., :, k] * b[..., k, :]`` added one at
+    a time from ``k = 0``, the first taken as it is, each a separate CUDA kernel rounding once, so none fuses into an
+    FMA. It copies no operand, so ``on_copy`` is never called; its output takes the layout torch's ops give it."""
+    total = a[..., :, 0, None] * b[..., None, 0, :]
+    for k in range(1, a.shape[-1]):
+        total = total + a[..., :, k, None] * b[..., None, k, :]
+    return total
+
+
 # Each launch function of ``halo.kernels.block_attention_residual`` the family module calls, and its torch form.
 TORCH_LAUNCH_FORMS = {
     "norm_gradient_products": torch_norm_gradient_products,
+    "ordered_matmul": torch_ordered_matmul,
     "source_gradients": torch_source_gradients,
     "source_products": torch_source_products,
 }

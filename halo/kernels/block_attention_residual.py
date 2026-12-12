@@ -1,13 +1,14 @@
-"""Triton kernels for the elementwise steps of the block attention residual: the forward's squares and normalized
-sources read in place off the finished blocks and the partial block; the backward's products of the normalized
-sources' gradient with the sources, and each source's gradient in the layout autograd's cat backward hands on. Every
-row reduction stays the caller's torch op, and each step rounds once, where and in the order autograd's op rounds; a
-lone query's outer products are formed as a single product plus zero, the rounding of the cuBLAS kernels vouched for."""
+"""Triton kernels for the block attention residual: the forward's squares and normalized sources read in place; the
+backward's products of the normalized sources' gradient with the sources, and each source's gradient in the layout
+autograd's cat backward hands on; and its matmuls of a small inner dimension in one fixed order. Every row reduction
+stays the caller's torch op, each elementwise step rounds once where autograd's op rounds, and a lone query's outer
+products are formed as a single product plus zero, the rounding of the cuBLAS kernels vouched for."""
 
 from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -26,6 +27,8 @@ _WARPS = 4
 # The alignment Triton assumes of a pointer it specializes. Every pointer a kernel takes meets it, a misaligned operand
 # being copied first, so no call compiles a binary the warm-up did not and the loads stay vectorized.
 _POINTER_ALIGNMENT = 16
+# A grid's second and third dimensions take at most this many programs.
+_MAX_GRID_ROWS = 65535
 # The multiple of elements a source read in place keeps between its tokens: the kernels take the stride divided by it,
 # so the loads stay provably aligned while the stride stays out of the binaries' keys.
 _TOKEN_STRIDE_MULTIPLE = 16
@@ -191,6 +194,27 @@ def _source_gradients_kernel(
     else:
         partial_cells = token[:, None] * WIDTH + cols[None, :]
         tl.store(partial_out_ptr + partial_cells, grad.to(partial_out_ptr.dtype.element_ty), mask=to_partial)
+
+
+# The batch and row counts and the small factor's strides change with every call; specialized, each would compile its
+# own binary mid-run. The width, a model's constant, stays specialized, so the rows' loads are provably aligned and
+# vectorize, and so does the inner dimension, a source or query count of the model, two or more: the sum unrolls in
+# its order.
+@triton.jit(do_not_specialize=["n_batch", "m_rows", "a_batch", "a_row", "a_inner", "b_batch_rows"])
+def _ordered_matmul_kernel(
+    a_ptr, b_ptr, out_ptr, n_batch, m_rows, a_batch, a_row, a_inner, b_batch_rows,
+    INNER: tl.constexpr, WIDTH: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_COLUMNS: tl.constexpr,
+):  # fmt: skip
+    batch, cols, in_batch, _, mask = _tile(n_batch, WIDTH, BLOCK_ROWS, BLOCK_COLUMNS)
+    row = tl.program_id(2)
+    a_row_ptr = a_ptr + batch * a_batch + row * a_row
+    b_rows = b_ptr + (batch * b_batch_rows * WIDTH)[:, None] + cols[None, :]
+    # The first product as it is, with no +0 ahead of it, so a -0 keeps its sign.
+    acc = mul_rn(tl.load(a_row_ptr, mask=in_batch, other=0.0)[:, None], tl.load(b_rows, mask=mask, other=0.0))
+    for k in tl.static_range(1, INNER):
+        a_k = tl.load(a_row_ptr + k * a_inner, mask=in_batch, other=0.0)
+        acc = add_rn(acc, mul_rn(a_k[:, None], tl.load(b_rows + k * WIDTH, mask=mask, other=0.0)))
+    tl.store(out_ptr + ((batch * m_rows + row) * WIDTH)[:, None] + cols[None, :], acc, mask=mask)
 
 
 def _launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
@@ -385,6 +409,72 @@ def source_gradients(
     return blocks_out, partial_out
 
 
+def _validate_ordered_operands(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Raises ``ValueError`` unless ``a`` ``[..., M, K]`` and ``b`` ``[..., K, N]`` (or ``[K, N]``) are fp32 tensors on
+    one CUDA device with ``K`` at least 1, the same batch dimensions and, for a batched ``b``, ``M`` within a grid
+    dimension."""
+    if a.dtype != torch.float32 or b.dtype != torch.float32 or not a.is_cuda or a.device != b.device:
+        raise ValueError(
+            f"ordered_matmul takes fp32 operands on one CUDA device, got {a.dtype} on {a.device} and {b.dtype} on "
+            f"{b.device}: cast them, as the attention residual's .float() does"
+        )
+    if a.dim() < 2 or b.dim() < 2 or a.shape[-1] != b.shape[-2] or a.shape[-1] < 1:
+        raise ValueError(f"ordered_matmul takes [..., M, K] by [..., K, N] with K >= 1, got {a.shape} by {b.shape}")
+    if b.dim() > 2 and b.shape[:-2] != a.shape[:-2]:
+        raise ValueError(f"ordered_matmul broadcasts only a [K, N] b over a's batch, got {a.shape} by {b.shape}")
+    if b.dim() > 2 and a.shape[-2] > _MAX_GRID_ROWS:
+        raise ValueError(f"ordered_matmul takes at most {_MAX_GRID_ROWS} rows per batch, got {a.shape[-2]}")
+
+
+def _ordered_operands(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool, list[str]]:
+    """``(a, b, shared, copied)`` as the kernel reads them: ``a`` as ``[batch, rows, K]`` (a ``b`` every batch shares
+    puts every row of ``a`` on the batch axis), ``b`` as contiguous rows of the width, whether ``b`` is shared, and why
+    each operand that could not be read as handed over was copied."""
+    *_, m_rows, inner = a.shape
+    shared = b.dim() == 2
+    copied = []
+    view = a.reshape(-1, 1, inner) if shared else a.reshape(-1, m_rows, inner)
+    if view.untyped_storage().data_ptr() != a.untyped_storage().data_ptr():
+        copied.append("its left operand, whose batch dimensions do not flatten onto one stride")
+    if view.data_ptr() % _POINTER_ALIGNMENT:
+        copied.append(f"its left operand, off {_POINTER_ALIGNMENT} bytes")
+        view = view.clone(memory_format=torch.contiguous_format)
+    rows = (inner if shared else view.shape[0] * inner, b.shape[-1])
+    if not _is_aligned(b):
+        copied.append(f"its right operand, whose rows are not contiguous or which lies off {_POINTER_ALIGNMENT} bytes")
+    return view, _operand(b, rows), shared, copied
+
+
+def ordered_matmul(a: torch.Tensor, b: torch.Tensor, *, on_copy: Callable[[str], None] | None = None) -> torch.Tensor:
+    """``a @ b`` for fp32 CUDA ``a`` ``[..., M, K]`` and ``b`` ``[..., K, N]``, or a ``[K, N]`` ``b`` every batch
+    shares, contiguous at ``[..., M, N]``, each element summed in one fixed order: the products ``a[.., m, k] *
+    b[.., k, n]``, each one fp32 multiply rounded to nearest, added one at a time from ``k = 0``, the first taken as it
+    is, each add rounded to nearest, subnormals kept, so it holds the bits of torch's elementwise ``mul`` and ``add``
+    in that order. One inner element's sum is its one product, a single fp32 multiply rounded to nearest, which
+    torch's ``mul`` gives in the same bits, signed zeros included; so that call multiplies on torch, and the kernel
+    takes two inner elements or more. The kernel reads ``a`` in any strides and ``b`` as contiguous rows; an operand
+    read otherwise is copied first, the reason handed to ``on_copy``. Raises ``ValueError`` as
+    ``_validate_ordered_operands`` does."""
+    _validate_ordered_operands(a, b)
+    *lead, m_rows, inner = a.shape
+    width = b.shape[-1]
+    out = torch.empty((*lead, m_rows, width), device=a.device, dtype=torch.float32)
+    if not out.numel():
+        return out
+    if inner == 1:
+        return torch.mul(a, b, out=out)
+    a, b, shared, copied = _ordered_operands(a, b)
+    if on_copy is not None:
+        for reason in copied:
+            on_copy(reason)
+    n_batch, rows = a.shape[0], a.shape[1]
+    grid, launch = _launch(n_batch, width)
+    _ordered_matmul_kernel[(*grid, rows)](
+        a, b, out, n_batch, rows, *a.stride(), 0 if shared else inner, INNER=inner, **launch
+    )  # fmt: skip
+    return out
+
+
 def warm_block_attention_residual_kernels(
     device: torch.device, width: int, outer: bool, block_dtype: torch.dtype, partial_dtype: torch.dtype, split: bool
 ) -> None:
@@ -412,3 +502,9 @@ def warm_block_attention_residual_kernels(
         stacked, normed_grad, per_row, per_row, block_dtype=block_dtype, partial_dtype=partial_dtype,
         need_blocks=True, need_partial=True,
     )  # fmt: skip
+
+
+def warm_ordered_matmul(device: torch.device, width: int, inner: int) -> None:
+    """Compile ``ordered_matmul``'s binary for rows of ``width`` summed over ``inner`` products, two or more: every
+    count and stride stays out of its key, so no other shape compiles another. Rank-local."""
+    ordered_matmul(torch.zeros(1, 1, inner, device=device), torch.zeros(1, inner, width, device=device))

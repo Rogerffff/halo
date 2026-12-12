@@ -5,6 +5,7 @@ forms in their place, Inkling-2-Small's residual left on the matmul form, and th
 variants it warms. The kernels themselves run in ``tests/gpu/kernels/test_block_attention_residual_kernels.py``."""
 
 import gc
+import inspect
 import weakref
 from types import SimpleNamespace
 from unittest import mock
@@ -19,6 +20,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopUnweightedRMSNorm,
 )
 
+from halo.kernels import block_attention_residual as kernels
 from halo.kernels.block_attention_residual import OuterProductFactors, SplitSources
 from halo.kernels.unweighted_rms_norm import row_rstd
 from halo.model_loading import finalization
@@ -40,6 +42,7 @@ from tests.cpu.models.block_attention_residual_reference import (
     TORCH_LAUNCH_FORMS,
     eager_attention_residual,
     expected_backwards,
+    torch_ordered_matmul,
 )
 from tests.cpu.models.inkling2_excitation import excite_fused_paths
 
@@ -47,6 +50,7 @@ KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 SHARED_KNOB = "HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM"
 FACTOR_KNOB = "HALO_ATTENTION_RESIDUAL_SAVED_NORM_FACTOR"
 IN_PLACE_KNOB = "HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES"
+SMALL_MATMUL_KNOB = "HALO_ATTENTION_RESIDUAL_SMALL_MATMULS"
 HIDDEN = 64
 CUDA = torch.device("cuda", 0)
 LOOP_LAYERS = (2, 6)
@@ -461,6 +465,7 @@ def _use_torch_launches(monkeypatch) -> list[bool]:
         return products(stacked, normed_grad, *logits_term)
 
     monkeypatch.setattr(family, "norm_gradient_products", recorded)
+    monkeypatch.setattr(family, "ordered_matmul", TORCH_LAUNCH_FORMS["ordered_matmul"])
     monkeypatch.setattr(family, "source_gradients", TORCH_LAUNCH_FORMS["source_gradients"])
     monkeypatch.setattr(family, "source_products", TORCH_LAUNCH_FORMS["source_products"])
     monkeypatch.setattr(family, "is_hopper_process", lambda: False)
@@ -1163,6 +1168,344 @@ def test_a_model_without_minis_residuals_warms_and_logs_nothing(warmed, name):
     with logged_messages(family.logger) as messages:
         family.warm_attention_residuals(model)
     assert warmed == [] and messages == []
+
+
+def test_the_small_matmul_switch_is_read_per_call_and_defaults_off(monkeypatch):
+    monkeypatch.delenv(SMALL_MATMUL_KNOB, raising=False)
+    assert not family.uses_small_matmul_kernel()
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    assert family.uses_small_matmul_kernel()
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
+    assert not family.uses_small_matmul_kernel()
+
+
+@pytest.mark.parametrize("hopper", [True, False], ids=["Hopper", "other GPU"])
+@pytest.mark.parametrize("switch", ["1", "0"])
+def test_only_hopper_with_the_switch_on_orders_the_small_matmuls(monkeypatch, switch, hopper):
+    """Red when another GPU, on which the kernel has not run, or a run with the switch off takes it."""
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    assert family._orders_small_matmuls() is (switch == "1" and hopper)
+
+
+def _ordered_calls(monkeypatch) -> list[tuple]:
+    """The shapes of each ``ordered_matmul`` call the family makes, its torch form run in its place."""
+    calls = []
+
+    def recorded(a, b, *, on_copy=None):
+        calls.append((tuple(a.shape), tuple(b.shape)))
+        return torch_ordered_matmul(a, b)
+
+    monkeypatch.setattr(family, "ordered_matmul", recorded)
+    return calls
+
+
+@pytest.mark.parametrize("switch", ["1", "0"])
+@pytest.mark.parametrize(("module", "sources"), [(1, 1), (1, 2), (3, 5), ("message", 2)])
+def test_the_small_matmuls_take_the_forwards_sum_and_a_backwards_products_over_its_queries(
+    torch_launches, monkeypatch, switch, module, sources
+):
+    """With the switch on, on Hopper, a kernel-path call sums its forward's weights over the sources on
+    ``ordered_matmul``, and its backward's two products over the queries too unless a lone query forms its outer
+    products in the kernels (over two sources or more); the matmul form, the plain path, takes it nowhere, and with
+    the switch off no call does. Red when a site is missed or added, an operand is swapped or reshaped otherwise, or
+    a lone query's outer products leave the kernels."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    calls = _ordered_calls(monkeypatch)
+    module, _, queries = _module_and_queries(module)
+    lead, n_queries = (2, 7), queries.shape[0]
+    _plain_and_fused(module, sources, (torch.float32, torch.float32), lead=lead)
+    tokens = lead[0] * lead[1]
+    expected = [((*lead, n_queries, sources), (*lead, sources, HIDDEN))]
+    if not (n_queries == 1 and sources > 1):
+        expected += [
+            ((tokens, sources, n_queries), (tokens, n_queries, HIDDEN)),
+            ((tokens * sources, n_queries), (n_queries, HIDDEN)),
+        ]
+    assert calls == (expected if switch == "1" else []), calls
+    assert torch_launches.formed == [n_queries == 1 and sources > 1]
+
+
+def test_the_no_grad_first_pass_sums_its_forward_on_the_ordered_matmul(monkeypatch, torch_launches):
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    calls = _ordered_calls(monkeypatch)
+    module = _block_residual(3)
+    blocks, partial, _ = _call(4, 3, cuda=False)
+    with torch.no_grad():
+        family.attend_with_kernel_backward(module, blocks, partial)
+    assert calls == [((2, 7, 3, 4), (2, 7, 4, HIDDEN))], calls
+
+
+class _OrderedKernelStandIn:
+    """``_ordered_matmul_kernel`` on CPU: it checks what the kernel assumes of its operands (fp32 at 16-byte-aligned
+    addresses, ``b`` as rows of the width, a fresh contiguous output) and of its grid (one program row per output
+    row), writes the torch form of the operands read by the counts and strides it is handed, and notes each launch's
+    binary key."""
+
+    def __init__(self, monkeypatch):
+        self.keys: list[tuple] = []
+        monkeypatch.setattr(kernels, "_ordered_matmul_kernel", self)
+
+    def __getitem__(self, grid):
+        return lambda *args, **options: self._launch(grid, *args, **options)
+
+    def _launch(self, grid, a, b, out, n_batch, m_rows, a_batch, a_row, a_inner, b_batch_rows, **options):
+        a, b, out = (t.as_subclass(torch.Tensor) for t in (a, b, out))
+        inner, width = options["INNER"], options["WIDTH"]
+        assert all(t.dtype == torch.float32 and not t.data_ptr() % 16 for t in (a, b, out)), "an operand off 16 bytes"
+        assert b.is_contiguous() and b.shape[-1] == width and out.is_contiguous(), (b.stride(), out.stride())
+        assert len(grid) == 3 and grid[2] == m_rows, (grid, m_rows)
+        self.keys.append(tuple(sorted(options.items())))
+        a_view = a.as_strided((n_batch, m_rows, inner), (a_batch, a_row, a_inner))
+        b_view = b.as_strided((n_batch, inner, width), (b_batch_rows * width, width, 1))
+        out.view(n_batch, m_rows, width).copy_(torch_ordered_matmul(a_view, b_view))
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s bit patterns, under which a -0 and a +0 differ."""
+    return t.contiguous().view({2: torch.int16, 4: torch.int32}[t.element_size()])
+
+
+def _ordered_operands(case: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The operands of one of the family's call sites, or of a layout the host copies first."""
+    generator = torch.Generator().manual_seed(len(case))
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=generator)
+
+    if case == "forward sum, one query":
+        return randn(14, 3, 1).transpose(-1, -2), randn(14, 3, HIDDEN)
+    if case == "forward sum, batch of two dimensions":
+        return randn(2, 7, 5, 3).transpose(-1, -2), randn(2, 7, 5, HIDDEN)
+    if case == "backward product of the output":
+        return randn(14, 3, 5).transpose(1, 2), randn(14, 3, HIDDEN)
+    if case == "backward product of the logits":
+        return randn(14, 5, 3).reshape(70, 3), randn(3, HIDDEN)
+    if case == "b rows strided":
+        return randn(14, 4, 3).transpose(-1, -2), randn(14, 4, HIDDEN + 16)[..., :HIDDEN]
+    if case == "a off 16 bytes":
+        return randn(14 * 2 * 4 + 1)[1:].view(14, 2, 4), randn(14, 4, HIDDEN)
+    if case == "one inner":
+        return randn(14, 2, 1), randn(14, 1, HIDDEN)
+    if case == "a batch not flattening":
+        return randn(7, 2, 3, 4).transpose(0, 1), randn(2, 7, 4, HIDDEN)
+    return randn(0, 3, 2), randn(0, 2, HIDDEN)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "forward sum, one query",
+        "forward sum, batch of two dimensions",
+        "backward product of the output",
+        "backward product of the logits",
+        "b rows strided",
+        "a off 16 bytes",
+        "a batch not flattening",
+        "one inner",
+        "no tokens",
+    ],
+)
+def test_ordered_matmul_hands_its_kernel_the_operands_of_its_torch_form(monkeypatch, case):
+    """The host side of ``ordered_matmul`` on CPU, its kernel stood in for by one reading the operands by the counts
+    and strides it is handed: the output is the torch form's in every bit, shape and stride, for the family's call
+    sites (a transposed or reshaped view of the weights, a batch of two dimensions, a ``b`` every batch shares) and for
+    the layouts it copies first, each copy's reason handed on and none for a call site's layout. Red when a count, a
+    stride or the shared ``b``'s batch stride is handed wrong, an operand reaches the kernel off its assumptions, or
+    a copy goes unreported."""
+    stand_in = _OrderedKernelStandIn(monkeypatch)
+    a, b = _ordered_operands(case)
+    copies = []
+    got = kernels.ordered_matmul(a.as_subclass(CudaLike), b.as_subclass(CudaLike), on_copy=copies.append)
+    want = torch_ordered_matmul(a, b).contiguous()
+    got = got.as_subclass(torch.Tensor)
+    assert got.shape == want.shape and got.stride() == want.stride(), (got.shape, got.stride(), want.stride())
+    assert torch.equal(_bits(got), _bits(want))
+    assert len(stand_in.keys) == (0 if case in ("no tokens", "one inner") else 1)
+    expected = {
+        "b rows strided": ["its right operand, whose rows are not contiguous or which lies off 16 bytes"],
+        "a off 16 bytes": ["its left operand, off 16 bytes"],
+        "a batch not flattening": ["its left operand, whose batch dimensions do not flatten onto one stride"],
+    }
+    assert copies == expected.get(case, []), copies
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "message"),
+    [
+        (torch.zeros(2, 3, 4), torch.zeros(2, 4, 8, dtype=torch.float16), "fp32 operands"),
+        (torch.zeros(2, 3, 0), torch.zeros(2, 0, 8), "K >= 1"),
+        (torch.zeros(2, 3, 4), torch.zeros(2, 5, 8), "K >= 1"),
+        (torch.zeros(2, 3, 4), torch.zeros(3, 4, 8), "broadcasts only a"),
+    ],
+    ids=["fp16 b", "no inner", "inner mismatch", "batch mismatch"],
+)
+def test_ordered_matmul_refuses_operands_it_does_not_take(a, b, message):
+    with pytest.raises(ValueError, match=message):
+        kernels.ordered_matmul(a.as_subclass(CudaLike), b.as_subclass(CudaLike))
+    with pytest.raises(ValueError, match="CUDA"):
+        kernels.ordered_matmul(torch.zeros(2, 3, 4), torch.zeros(2, 4, 8))
+
+
+def test_the_ordered_matmul_kernel_keys_no_count_or_stride():
+    """Every integer the kernel takes is a runtime argument, so its key holds the width, the tile and the operands'
+    dtype and alignment alone, which the warm-up fixes. Red when one is specialized: a step's new count or stride
+    would compile a binary mid-run."""
+    jit = kernels._ordered_matmul_kernel
+    parameters = inspect.signature(jit.fn).parameters
+    integers = {
+        name for name, p in parameters.items() if not name.endswith("_ptr") and "constexpr" not in str(p.annotation)
+    }
+    assert integers == set(jit.do_not_specialize), (integers, jit.do_not_specialize)
+
+
+def _cuda_checks_pass_on_cpu(monkeypatch) -> None:
+    """``ordered_matmul``'s operand checks, run on the operands as CUDA-like: the CPU stands in for the device."""
+    validate = kernels._validate_ordered_operands
+    monkeypatch.setattr(
+        kernels, "_validate_ordered_operands", lambda a, b: validate(a.as_subclass(CudaLike), b.as_subclass(CudaLike))
+    )
+
+
+def _admitted_mini(monkeypatch, *, reentrant: bool) -> tuple[nn.Module, torch.Tensor]:
+    """The tiny Inkling-2-Mini with its queries frozen and every residual call admitted to the kernel path, on Hopper
+    with the switch on, and a step's input."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "1")
+    apply_inkling2_patches()
+    model = _tiny("inkling2_loop_text")
+    excite_fused_paths(model)
+    for name, param in model.named_parameters():
+        param.requires_grad_(not name.endswith(".query"))
+    if reentrant:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        model.train()
+    return model, torch.randint(0, model.config.vocab_size, (3, 11), generator=torch.Generator().manual_seed(3))
+
+
+@pytest.mark.parametrize("reentrant", [False, True], ids=["no checkpointing", "reentrant checkpointing"])
+def test_the_warm_up_takes_the_binaries_a_minis_step_takes(monkeypatch, torch_launches, warmed, reentrant):
+    """With the switch on, on Hopper, the family's warm-up of the tiny Inkling-2-Mini launches the kernel with exactly
+    the keys a step's launches take (a width and an inner dimension each), its no-grad pass, recompute and backward
+    included; the step, the kernel stood in for on CPU, holds the bits of the step with the torch form in its place
+    and copies no operand. Red when the warm-up misses or adds an inner dimension, a call hands the kernel a count or
+    stride it reads wrong, a call site's operand is copied, or the step takes no launch."""
+    model, input_ids = _admitted_mini(monkeypatch, reentrant=reentrant)
+    want = _mini_step(model, input_ids)
+    monkeypatch.setattr(family, "ordered_matmul", kernels.ordered_matmul)
+    _cuda_checks_pass_on_cpu(monkeypatch)
+    stand_in = _OrderedKernelStandIn(monkeypatch)
+    monkeypatch.setattr(
+        family, "warm_ordered_matmul", lambda device, *shape: kernels.warm_ordered_matmul(torch.device("cpu"), *shape)
+    )
+    family.warm_attention_residuals(model)
+    warmed_keys = set(stand_in.keys)
+    stand_in.keys.clear()
+    copies = []
+    monkeypatch.setattr(family, "_warn_ordered_copy", copies.append)
+    got = _mini_step(model, input_ids)
+    assert stand_in.keys and set(stand_in.keys) == warmed_keys, (len(stand_in.keys), set(stand_in.keys), warmed_keys)
+    assert {dict(key)["INNER"] for key in warmed_keys} == {2, 3, 4, 5}, warmed_keys
+    assert not copies, f"a call site's operand was copied: {copies}"
+    assert torch.equal(_bits(got[0]), _bits(want[0])), "the logits moved off the torch form's step"
+    differ = [name for name, grad in want[1].items() if not torch.equal(_bits(got[1][name]), _bits(grad))]
+    assert not differ, f"{len(differ)} gradients moved off the torch form's step, first {differ[:3]}"
+
+
+# Reordering a sum of at most five fp32 products moves it by a few units of 2^-24 of its terms' magnitudes; carried
+# through the tiny model a step's logits and gradients move by at most 6.6e-6 of their norm (measured on CPU, a norm
+# scale's gradient the largest), where a call site handing the kernel its weights reshaped, untransposed or transposed
+# moves some output by 1.3 to 3.5 of its norm. The bound sits 150 times over the one and 1,000 times under the other.
+REORDERED_STEP_TOLERANCE = 1e-3
+
+
+def _relative_moves(got, want) -> dict[str, float]:
+    """Each output's norm-relative distance: the logits' and every gradient's."""
+    pairs = {"logits": (got[0], want[0]), **{name: (got[1][name], grad) for name, grad in want[1].items()}}
+    return {
+        name: float((g.double() - w.double()).norm() / w.double().norm().clamp_min(1e-30))
+        for name, (g, w) in pairs.items()
+    }
+
+
+@pytest.mark.parametrize("reentrant", [False, True], ids=["no checkpointing", "reentrant checkpointing"])
+def test_the_switch_moves_a_minis_step_by_rounding_alone(monkeypatch, torch_launches, reentrant):
+    """With the switch on, the torch form in the kernel's place, a step of the tiny Inkling-2-Mini differs from the
+    step with the switch off only as reordered fp32 sums do: every output within ``REORDERED_STEP_TOLERANCE`` of its
+    norm. A call site handing the kernel its weights untransposed, reshaped or otherwise in the wrong order moves the
+    step by a share of its norm. Red when a site's operands are not the ones cuBLAS's call takes."""
+    model, input_ids = _admitted_mini(monkeypatch, reentrant=reentrant)
+    on = _mini_step(model, input_ids)
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, "0")
+    off = _mini_step(model, input_ids)
+    moves = _relative_moves(on, off)
+    worst = max(moves, key=moves.get)
+    assert moves[worst] <= REORDERED_STEP_TOLERANCE, f"{worst} moved {moves[worst]:.2e} of its norm with the switch on"
+    assert any(moves.values()), "control: the switch on moved nothing, so the comparison is blind"
+
+
+def test_the_source_counts_run_from_two_to_one_past_the_block_boundaries():
+    """The tiny Inkling-2-Mini's eight layers, a block every two, meet two to five sources, on any device. Red when the
+    count drifts from upstream's loop: the warm-up would miss an inner dimension or compile one no call meets."""
+    model = _tiny("inkling2_loop_text")
+    assert family.attention_residual_source_counts(model) == range(2, 6)
+    assert family.attention_residual_source_counts(model.to("meta")) == range(2, 6)
+
+
+@pytest.mark.parametrize("tf32", [False, True], ids=["full fp32", "TF32"])
+def test_the_kernel_takes_the_source_counts_and_the_backwards_query_counts_from_two_up(monkeypatch, tf32):
+    """The inner dimensions the warm-up keys: each source count, and each query count whose backward does not form
+    its outer products in the kernels, never 1, whose single product torch multiplies, so the set is the same
+    whatever TF32 is when the warm-up runs (under TF32 a lone query's backward leaves the kernels with its inner 1).
+    Red when the backward's query counts drop out or a 1 reaches the set."""
+    monkeypatch.setattr(family, "is_hopper_process", lambda: True)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
+    monkeypatch.setattr(family, "attention_residual_source_counts", lambda model: range(2, 3))
+    layouts = {(torch.bfloat16, HIDDEN, queries) for queries in (1, 3, 4)}
+    assert family._ordered_inner_dims(nn.Module(), layouts) == {2, 3, 4}
+
+
+def test_one_inner_element_multiplies_on_torch_keeping_a_zeros_sign(monkeypatch):
+    """A call of one inner element is its one product: torch's multiply into the contiguous output, no kernel launch,
+    no copy, and the bits of the torch form, a -0 product's sign among them. Red when the single product takes a +0,
+    reaches the kernel or lands in another layout."""
+    stand_in = _OrderedKernelStandIn(monkeypatch)
+    a = torch.tensor([[1.0, -0.0, -2.0], [0.0, 3.0, -1.0]]).view(2, 3, 1)
+    b = torch.tensor([[2.0, 0.0, -0.0, 5e-45], [-1.0, 4.0, 0.5, 1e-38]]).view(2, 1, 4)
+    copies = []
+    got = kernels.ordered_matmul(a.as_subclass(CudaLike), b.as_subclass(CudaLike), on_copy=copies.append)
+    got = got.as_subclass(torch.Tensor)
+    want = torch_ordered_matmul(a, b).contiguous()
+    assert got.is_contiguous() and got.shape == (2, 3, 4)
+    assert torch.equal(_bits(got), _bits(want)), (got, want)
+    assert (_bits(got) == _bits(torch.tensor(-0.0))).any(), "control: no -0 product, so the sign goes unchecked"
+    assert not stand_in.keys and not copies
+
+
+@pytest.mark.parametrize(
+    ("switch", "hopper", "clause"),
+    [
+        ("1", True, "run in a fixed order on Halo's kernel (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS)"),
+        ("1", False, "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"),
+        ("0", True, "run on cuBLAS"),
+    ],
+)
+def test_the_warm_up_compiles_the_ordered_matmul_only_where_it_runs(warmed, monkeypatch, switch, hopper, clause):
+    """One ``warm_ordered_matmul`` per width with the switch on, on Hopper, none otherwise, and the rank-0 line says
+    where the small matmuls run. Red when a run off the kernel compiles it at load, as the switch off must not, or a
+    run on it leaves it to its first step."""
+    monkeypatch.setenv(SMALL_MATMUL_KNOB, switch)
+    monkeypatch.setattr(family, "is_hopper_process", lambda: hopper)
+    ordered = []
+    monkeypatch.setattr(family, "warm_ordered_matmul", lambda *arguments: ordered.append(arguments))
+    with logged_messages(family.logger) as messages:
+        family.warm_attention_residuals(_tiny("inkling2_loop_text"))
+    width = TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    assert ordered == ([(CUDA, width, inner) for inner in (2, 3, 4, 5)] if switch == "1" and hopper else []), ordered
+    assert len(messages) == 1 and messages[0].endswith(f"the matmuls over the sources or queries {clause}."), messages
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ forward's sources read in place, the backward, the norm a later pass's message r
 
 from __future__ import annotations
 
+import itertools
 import math
 import time
 import weakref
@@ -22,10 +23,12 @@ from halo.kernels.block_attention_residual import (
     OuterProductFactors,
     SplitSources,
     norm_gradient_products,
+    ordered_matmul,
     source_gradients,
     source_products,
     split_sources_refusal,
     warm_block_attention_residual_kernels,
+    warm_ordered_matmul,
 )
 from halo.kernels.unweighted_rms_norm import row_rstd, rstd_of_squares, square_gradient
 from halo.log import info_logger, warn_once
@@ -90,6 +93,12 @@ def uses_in_place_sources() -> bool:
     return env_flag("HALO_ATTENTION_RESIDUAL_IN_PLACE_SOURCES", True)
 
 
+def uses_small_matmul_kernel() -> bool:
+    """Whether the kernel path's matmuls of a small inner dimension run on ``ordered_matmul`` where the GPU allows: off
+    by default, since they then leave cuBLAS's sums. Read per call."""
+    return env_flag("HALO_ATTENTION_RESIDUAL_SMALL_MATMULS", False)
+
+
 def _has_hooks(module: nn.Module) -> bool:
     return bool(
         module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
@@ -145,6 +154,13 @@ def _log_fallback(reason: str) -> None:
         )
 
 
+def _warn_ordered_copy(reason: str) -> None:
+    """Rank 0's one line per reason for a small matmul whose operand ``ordered_matmul`` copies first."""
+    if is_global_main_process():
+        message = "Inkling 2's attention residual copies %s before a small matmul on Halo's kernel; values unchanged."
+        warn_once(logger, _warned_fallbacks, reason, message, reason)
+
+
 def is_attention_residual_fusable(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor
 ) -> bool:
@@ -176,11 +192,15 @@ def _stacked_states(blocks: torch.Tensor, partial: torch.Tensor) -> torch.Tensor
     return torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
 
 
-def _attend(normed: torch.Tensor, queries: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _attend(
+    normed: torch.Tensor, queries: torch.Tensor, *, ordered: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``(weights, attended)``: the ``[q, H]`` ``queries``' softmax weights over the normalized sources ``normed``,
-    ``[..., n, q]``, and the ``[..., q, H]`` sum they weight."""
+    ``[..., n, q]``, and the ``[..., q, H]`` sum they weight, summed over the sources in ``ordered_matmul``'s order
+    where ``ordered``."""
     weights = (normed @ queries.float().T * normed.shape[-1] ** -0.5).softmax(dim=-2)
-    return weights, weights.transpose(-1, -2) @ normed
+    attending = weights.transpose(-1, -2)
+    return weights, ordered_matmul(attending, normed, on_copy=_warn_ordered_copy) if ordered else attending @ normed
 
 
 def attention_residual_matmul_form(
@@ -199,6 +219,13 @@ def _saves_norm_factor() -> bool:
     backward: on Hopper, where the written-out norm is measured to give the module call's bits (H200). Elsewhere the
     forward calls the norm and the backward recomputes the factor by the same ops."""
     return uses_saved_norm_factor() and is_hopper_process()
+
+
+def _orders_small_matmuls() -> bool:
+    """Whether the kernel path's matmuls over the sources or the queries, the forward's weighted sum and a call of
+    several queries' backward products, run on ``ordered_matmul``: with ``uses_small_matmul_kernel`` on Hopper, the
+    GPU the residual's kernels are verified on. A lone query's backward forms its outer products as before."""
+    return uses_small_matmul_kernel() and is_hopper_process()
 
 
 def _in_place_sources_reason() -> str | None:
@@ -281,7 +308,7 @@ def _kernel_path_forward(
     else:
         sources = _message_read_sources(module, blocks, partial, loop_layer_idx)
     queries = attention_residual_queries(module, loop_layer_idx)
-    weights, attended = _attend(sources.normed, queries)
+    weights, attended = _attend(sources.normed, queries, ordered=_orders_small_matmuls())
     return sources, queries, weights, attended
 
 
@@ -340,8 +367,14 @@ def attention_residual_backward(
     else:
         # The output's batched matmul as matmul folds it, weights^T [T, q, n] by the normalized sources [T, n, H].
         attending = weights.transpose(-1, -2).reshape(tokens, n_queries, n_sources)
-        normed_grad = torch.bmm(attending.transpose(1, 2), rows)
-        logits_term = torch.mm(grad_logits.reshape(tokens * n_sources, n_queries), queries)
+        if _orders_small_matmuls():
+            normed_grad = ordered_matmul(attending.transpose(1, 2), rows, on_copy=_warn_ordered_copy)
+            logits_term = ordered_matmul(
+                grad_logits.reshape(tokens * n_sources, n_queries), queries, on_copy=_warn_ordered_copy
+            )
+        else:
+            normed_grad = torch.bmm(attending.transpose(1, 2), rows)
+            logits_term = torch.mm(grad_logits.reshape(tokens * n_sources, n_queries), queries)
         products = norm_gradient_products(stacked, normed_grad, logits_term)
         del logits_term
     square_grads = square_gradient(products, rstd)
@@ -432,6 +465,24 @@ def attention_residual_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
+def attention_residual_source_counts(model: nn.Module) -> range:
+    """The source counts ``model``'s Inkling-2-Mini attention residuals meet: upstream's decoder loop adds a block at
+    each layer whose ``is_block_boundary`` is set (the first layer's is), and every residual reads the finished blocks
+    and the partial one, so a call meets every count from 2 to one past the boundaries, the final input's."""
+    boundaries = sum(bool(getattr(module, "is_block_boundary", False)) for module in model.modules())
+    return range(2, boundaries + 2)
+
+
+def _ordered_inner_dims(model: nn.Module, layouts: set[tuple]) -> set[int]:
+    """The inner dimensions the kernel takes in the small matmuls ``model``'s residuals run: the forward sums over each
+    source count, and the backward's products over each query count a call of it does not form as outer products,
+    two or more each, since ``ordered_matmul`` multiplies a single product on torch."""
+    sources = attention_residual_source_counts(model)
+    queries = {layout[2] for layout in layouts}
+    backward = {q for q in queries for n in sources if not _forms_outer_products(q, n)}
+    return (set(sources) | backward) - {1}
+
+
 def _call_dtypes(query_dtype: torch.dtype) -> set[tuple[torch.dtype, torch.dtype, torch.dtype]]:
     """``(blocks, partial, query)`` dtypes a residual with a ``query_dtype`` query can meet: the blocks in the run
     dtype, the partial block in it or fp32. An fp32 query is a run of fp32 masters, whose activations, and under
@@ -440,6 +491,14 @@ def _call_dtypes(query_dtype: torch.dtype) -> set[tuple[torch.dtype, torch.dtype
     return {
         (block, partial, query) for block in run_dtypes for partial in (block, torch.float32) for query in run_dtypes
     }
+
+
+def _small_matmuls_status() -> str:
+    if _orders_small_matmuls():
+        return "run in a fixed order on Halo's kernel (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS)"
+    if uses_small_matmul_kernel():
+        return "run on cuBLAS: the GPU is not Hopper, the one the kernel is verified on"
+    return "run on cuBLAS"
 
 
 def _log_status(status: str) -> None:
@@ -474,9 +533,14 @@ def warm_attention_residuals(model: nn.Module) -> None:
         for block, partial, _ in _call_dtypes(dtype)
         for split in ((False,) if in_place_reason else (False, True))
     }
+    ordered = _orders_small_matmuls()
     start = time.perf_counter()
     for variant in sorted(variants, key=str):
         warm_block_attention_residual_kernels(device, *variant)
+    if ordered:
+        widths = {width for dtype, width, _ in layouts if dtype in _SUPPORTED_DTYPES}
+        for width, inner in sorted(itertools.product(widths, _ordered_inner_dims(model, layouts))):
+            warm_ordered_matmul(device, width, inner)
     outer = "in the kernels over two sources or more" if any(variant[1] for variant in variants) else "by cuBLAS"
     shared = uses_shared_message_norm()
     reads = "a pass's message reads normalizing once" if shared else "each message read normalizing"
@@ -485,5 +549,6 @@ def warm_attention_residuals(model: nn.Module) -> None:
     _log_status(
         f"run their backward's elementwise steps on Halo's kernels where a call allows (a frozen query, CUDA inputs "
         f"outside autocast), the forward's sources {sources}, the norm factor {factor}, {reads}, a lone query's "
-        f"outer products formed {outer}; {len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s"
+        f"outer products formed {outer}; {len(variants)} warm-up calls took {time.perf_counter() - start:.1f} s; the "
+        f"matmuls over the sources or queries {_small_matmuls_status()}"
     )
