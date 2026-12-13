@@ -51,6 +51,10 @@ _WIDE_KEY_BLOCKS_FLAG = "HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS"
 # On (the default), the kernel's calls scale their output by the sink's share on one launch each way; off, on torch's
 # ops, the same bits.
 _SINK_FLAG = "HALO_INKLING2_SINK_SCALE_KERNEL"
+# On (the default), a global layer's calls on the kernel step the full key blocks wholly past the relative extent first,
+# reading no relative logit, and a call holding such blocks differs in rounding; off, and on sliding layers, the forward
+# reads one for every score as FlexAttention does, in the bits its tiles give without the loop.
+_FAR_BLOCKS_FLAG = "HALO_INKLING2_ATTENTION_FAR_BLOCKS"
 # Tags the kernel's calls' masks in a forward's block-mask cache, apart from FlexAttention's.
 _KERNEL_MASKS = "relative_attention"
 
@@ -103,8 +107,9 @@ _warned_refusals: set[str] = set()
 
 
 class _WarmupCall(NamedTuple):
-    """What the compiled kernel's guards key on, and whether the layer is Inkling-2-Mini's, whose calls can run the
-    relative-attention kernel."""
+    """What the compiled kernel's guards key on, whether the layer is Inkling-2-Mini's, whose calls can run the
+    relative-attention kernel, and the sliding windows of the layers of this signature (None for a global layer), by
+    which a call on the kernel takes the far-block loop's forward or the one without it."""
 
     heads: int
     kv_heads: int
@@ -112,6 +117,7 @@ class _WarmupCall(NamedTuple):
     extent: int
     scaling: float
     mini: bool
+    windows: frozenset[int | None]
 
 
 class BlockMaskCache(dict):
@@ -499,6 +505,14 @@ def uses_sink_scale_kernel() -> bool:
     return env_flag(_SINK_FLAG, True)
 
 
+def uses_far_block_loop(sliding_window: int | None, extent: int) -> bool:
+    """Whether a layer's calls on the relative-attention kernel run the forward's far-block loop: with
+    ``HALO_INKLING2_ATTENTION_FAR_BLOCKS`` on (the default, read per call), on a layer that reaches keys at or past its
+    relative ``extent``, a global layer or a window wider than the extent. A window no wider reaches none, so a sliding
+    layer's calls run the binary without the loop whatever its rows."""
+    return env_flag(_FAR_BLOCKS_FLAG, True) and (sliding_window is None or sliding_window > extent)
+
+
 def _attention_on_kernel(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -517,16 +531,19 @@ def _attention_on_kernel(
     batch, _, length, _ = query.shape
     calls = _kernel_masks(position_ids, attention_mask, sliding_window, batch, length, env_flag(_ONE_CALL_FLAG, True))
     forward_config = _resolve_forward_config()
+    far_loop = uses_far_block_loop(sliding_window, position_bias.shape[-1])
     query, key, value, position_bias = _call_inputs(query, key, value, position_bias, length)
     bias = position_bias.transpose(1, 2)
     with torch.autocast(query.device.type, enabled=False):
         if len(calls) == 1:
-            out, lse = relative_attention(query, key, value, bias, calls[0], scaling, forward_config=forward_config)
+            out, lse = relative_attention(
+                query, key, value, bias, calls[0], scaling, forward_config=forward_config, far_loop=far_loop
+            )
         else:
             rows = calls[0].first.shape[0]
             splits = (t.split(rows) for t in (query, key, value, bias))
             parts = [
-                relative_attention(*inputs, masks, scaling, forward_config=forward_config)
+                relative_attention(*inputs, masks, scaling, forward_config=forward_config, far_loop=far_loop)
                 for masks, inputs in zip(calls, zip(*splits, strict=True), strict=True)
             ]
             out, lse = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
@@ -623,18 +640,19 @@ def register_inkling2_relative_flex() -> str:
 
 
 def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
-    return {
-        _WarmupCall(
-            module.num_heads,
-            module.num_key_value_heads,
-            module.head_dim,
-            module.rel_extent,
-            module.scaling,
-            isinstance(module, _MINI_ATTENTION_CLASSES),
-        )
-        for module in model.modules()
-        if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
-    }
+    windows: dict[tuple, set[int | None]] = {}
+    for module in model.modules():
+        if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX:
+            signature = (
+                module.num_heads,
+                module.num_key_value_heads,
+                module.head_dim,
+                module.rel_extent,
+                module.scaling,
+                isinstance(module, _MINI_ATTENTION_CLASSES),
+            )
+            windows.setdefault(signature, set()).add(module.sliding_window)
+    return {_WarmupCall(*signature, frozenset(found)) for signature, found in windows.items()}
 
 
 def _log_flex_reasons(calls: set[_WarmupCall], dtype: torch.dtype, device: torch.device) -> None:
@@ -678,23 +696,29 @@ def warm_inkling2_relative_flex_kernels(
         on_kernel = call.mini and _uses_relative_attention_kernel(
             dtype, device, call.heads, call.kv_heads, call.head_dim, call.extent
         )
+        # With the far-block loop on, a global layer's calls on the kernel take its binary and a sliding layer's the
+        # one without it, so the warm-up runs a call under each window of the signature's layers: both on Mini, whose
+        # sliding and global layers share a signature, one where a signature serves one kind.
+        windows = sorted(call.windows, key=str) if on_kernel and uses_far_block_loop(None, call.extent) else (None,)
         if on_kernel:
             on_kernel_calls += 1
-            register_warmed_variant(
-                variant_key(
-                    dtype,
-                    position_ids.device,
-                    call.heads,
-                    call.kv_heads,
-                    call.head_dim,
-                    call.extent,
-                    call.scaling,
-                    _resolve_forward_config(),
+            for window in windows:
+                register_warmed_variant(
+                    variant_key(
+                        dtype,
+                        position_ids.device,
+                        call.heads,
+                        call.kv_heads,
+                        call.head_dim,
+                        call.extent,
+                        call.scaling,
+                        _resolve_forward_config(),
+                        uses_far_block_loop(window, call.extent),
+                    )
                 )
-            )
         # Two rows stand for every batch of several: the graph's batch size is symbolic past one.
         batches = (1, 2) if on_kernel and one_call else (1,)
-        for batch, records_grad in itertools.product(batches, (True, False)):
+        for window, batch, records_grad in itertools.product(windows, batches, (True, False)):
 
             def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
                 return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
@@ -705,7 +729,7 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(batch, call.kv_heads, seq, call.head_dim),
                 None,
                 call.scaling,
-                None,
+                window,
                 # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
                 zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
                 zeros(batch, call.heads, seq, 1),

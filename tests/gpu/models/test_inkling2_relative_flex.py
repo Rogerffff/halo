@@ -413,8 +413,9 @@ def _check_the_comparison(gradient: torch.Tensor) -> None:
 
 def _warm(*geometries: tuple[int, int, int, int], mini: bool = True, dtype: torch.dtype = torch.bfloat16) -> None:
     """The load-time warm-up, for ``dtype`` attention calls of these heads, widths and relative extents on
-    Inkling-2-Mini's layers, or with ``mini`` off on Inkling 2's."""
-    calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5, mini) for h, kv, d, e in geometries}
+    Inkling-2-Mini's layers, or with ``mini`` off on Inkling 2's, sliding and global alike."""
+    windows = frozenset({WINDOW, None})
+    calls = {kernel._WarmupCall(h, kv, d, e, d**-0.5, mini, windows) for h, kv, d, e in geometries}
     with mock.patch.object(kernel, "_warmup_calls", lambda model: calls):
         warm_inkling2_relative_flex_kernels(None, dtype=dtype, device=torch.device(DEV))
 

@@ -1953,10 +1953,11 @@ def _padded(step: int) -> dict:
 
 def _relative_attention_on_cpu(note):
     """The relative-attention kernel's CPU stand-in: the attention its masks admit, from the bounds and, at block
-    granularity, the block lists, in dense fp32; ``note`` takes each call's launch arguments first. The forward tiles
-    move only the kernel's rounding, which the stand-in does not model, so it takes them and computes alike."""
+    granularity, the block lists, in dense fp32; ``note`` takes each call's launch arguments first. It takes the forward
+    tiles and the far-block loop's switch and computes alike under each: it holds the attention's values, not the
+    kernel's rounding."""
 
-    def attention(query, key, value, bias, masks, scale, *, forward_config):
+    def attention(query, key, value, bias, masks, scale, *, forward_config, far_loop):
         note(query, key, bias, masks.block_mask, (masks.first, masks.valid), scale)
         rows, heads, length, _ = query.shape
         groups = heads // key.shape[1]

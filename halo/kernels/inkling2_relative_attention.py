@@ -181,7 +181,8 @@ class BackwardConfig(NamedTuple):
 # the delta reduction's 8 rows a program, in the class of block sizes Inductor's first-launch timing takes on every bf16
 # shape measured. The same operations run in the same order, so a call on them gives the values of FlexAttention on
 # these tiles bit for bit, but for a relative-logit gradient entry whose fp32 score gradient is subnormal, which
-# FlexAttention holds as +0; and no launch times itself.
+# FlexAttention holds as +0, and where the forward's far-block loop runs (``_forward_kernel``); and no launch times
+# itself.
 FORWARD_CONFIG = ForwardConfig(64, 64, 4, 2)
 # The wide forward: 128 queries a program over 128-key blocks on 8 warps and 2 stages. Each query's online softmax folds
 # its keys in 128-key steps instead of 64, so its output and normalizer differ from the 64 tiles' in rounding.
@@ -283,7 +284,7 @@ def _reaches(m, n, first_base, valid_base):
 def _forward_block(
     q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, kv_base, stride_kn, stride_vn, stride_bm,
     length, SM_SCALE: tl.constexpr, EXTENT: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
-    IS_FULL_BLOCKS: tl.constexpr,
+    IS_FULL_BLOCKS: tl.constexpr, RELATIVE: tl.constexpr,
 ):  # fmt: skip
     offs_d = tl.arange(0, HEAD_DIM)
     offs_n = kv_base + tl.arange(0, BLOCK_N)
@@ -291,7 +292,9 @@ def _forward_block(
     qk = tl.dot(q, tl.trans(k))
     m = offs_m[:, None] % length
     n = offs_n[None, :] % length
-    scores = _scores(qk, m, n, bias_rows, rows, stride_bm, SM_SCALE, EXTENT)
+    # Off ``RELATIVE`` every score lies at or past the extent, where ``_scores`` contracts its multiply and an exact zero
+    # into one FMA: the same instruction on the same operands.
+    scores = _scores(qk, m, n, bias_rows, rows, stride_bm, SM_SCALE, EXTENT) if RELATIVE else tl.fma(qk, SM_SCALE, 0.0)
     scores = tl.where(offs_n[None, :] < length, scores, float("-inf"))
     if not IS_FULL_BLOCKS:
         reach = _reaches(m, n, first_base, valid_base)
@@ -310,20 +313,51 @@ def _forward_block(
 
 
 @triton.jit
+def _far_blocks(kv_indices, kv_num_blocks, sparse_row, FAR_OFFSET: tl.constexpr):
+    """How many of the ``kv_num_blocks`` key blocks listed, ascending, for the queries of mask row ``sparse_row`` lie
+    ``FAR_OFFSET`` or more blocks before it, each of their scores at or past the extent: the list's leading blocks.
+    When the first is near, none is far, and the list is read no further."""
+    READ: tl.constexpr = 128
+    last_far = sparse_row - FAR_OFFSET
+    searched = tl.where(tl.load(kv_indices) <= last_far, kv_num_blocks, 0)
+    count = 0
+    for start in range(0, searched, READ):
+        offs = start + tl.arange(0, READ)
+        listed = offs < searched
+        blocks = tl.load(kv_indices + offs, mask=listed, other=0)
+        count += tl.sum((listed & (blocks <= last_far)).to(tl.int32), 0)
+    return count
+
+
+@triton.jit
 def _forward_blocks(
-    q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, kv_indices, kv_num_blocks, stride_kn,
-    stride_vn, stride_bm, length, SM_SCALE: tl.constexpr, EXTENT: tl.constexpr, HEAD_DIM: tl.constexpr,
+    q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, kv_indices, kv_num_blocks, far_blocks,
+    stride_kn, stride_vn, stride_bm, length, SM_SCALE: tl.constexpr, EXTENT: tl.constexpr, HEAD_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    IS_FULL_BLOCKS: tl.constexpr,
+    IS_FULL_BLOCKS: tl.constexpr, FAR_OFFSET: tl.constexpr,
 ):  # fmt: skip
     MULTIPLE: tl.constexpr = _SPARSE // BLOCK_N
     kv_start = tl.load(kv_indices) * _SPARSE
     block_n_end = tl.minimum(kv_num_blocks * MULTIPLE, tl.maximum(tl.cdiv(length, BLOCK_N), 1))
     kv_offset = 0
-    for start_n in range(0, block_n_end):
+    near_start = 0
+    if FAR_OFFSET > 0:
+        # The list's first ``far_blocks`` blocks, every score past the extent, step first and read no relative logit;
+        # the rest step on from where they stop, so the tiles run in the list's order either way. The far loop sums
+        # each tile's row in its own reduction layout, another order than the loop below, so the normalizer differs in
+        # rounding.
+        near_start = tl.minimum(far_blocks * MULTIPLE, block_n_end)
+        for start_n in range(0, near_start):
+            acc, l_i, m_i = _forward_block(
+                q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, kv_start + kv_offset,
+                stride_kn, stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM, BLOCK_N, IS_FULL_BLOCKS,
+                RELATIVE=False,
+            )  # fmt: skip
+            kv_offset += _next_block_offset(start_n, kv_indices, kv_num_blocks, MULTIPLE, BLOCK_N)
+    for start_n in range(near_start, block_n_end):
         acc, l_i, m_i = _forward_block(
             q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, kv_start + kv_offset, stride_kn,
-            stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM, BLOCK_N, IS_FULL_BLOCKS,
+            stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM, BLOCK_N, IS_FULL_BLOCKS, RELATIVE=True,
         )  # fmt: skip
         kv_offset += _next_block_offset(start_n, kv_indices, kv_num_blocks, MULTIPLE, BLOCK_N)
     return acc, l_i, m_i
@@ -335,8 +369,11 @@ def _forward_kernel(
     length, stride_qz, stride_qh, stride_qm, stride_kz, stride_kh, stride_kn, stride_vz, stride_vh, stride_vn,
     stride_bz, stride_bm, stride_bh, stride_oz, stride_oh, stride_om, stride_fz, stride_nbz, stride_idxz, stride_idxm,
     HEADS: tl.constexpr, GROUPS: tl.constexpr, HEAD_DIM: tl.constexpr, EXTENT: tl.constexpr, SM_SCALE: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FAR_OFFSET: tl.constexpr,
 ):  # fmt: skip
+    """FlexAttention's forward. With ``FAR_OFFSET`` past 0, the full blocks that many or more mask blocks before the
+    query block step first in a loop of their own that reads no relative logit: a program holding such blocks differs
+    from FlexAttention in rounding in its normalizer, output and lse, every other program gives its bits."""
     q_block = tl.program_id(0)
     off_z = tl.program_id(1).to(tl.int64)
     off_h = tl.program_id(2).to(tl.int64)
@@ -366,13 +403,18 @@ def _forward_kernel(
     idx_offset = off_z * stride_idxz + sparse_row * stride_idxm
     acc, l_i, m_i = _forward_blocks(
         q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, KV_IDX + idx_offset,
-        tl.load(KV_NUM_BLKS + num_offset), stride_kn, stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM,
-        BLOCK_N, IS_FULL_BLOCKS=False,
+        tl.load(KV_NUM_BLKS + num_offset), 0, stride_kn, stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM,
+        BLOCK_N, IS_FULL_BLOCKS=False, FAR_OFFSET=0,
     )  # fmt: skip
+    full_kv_idx = FULL_KV_IDX + idx_offset
+    full_kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + num_offset)
+    far_blocks = 0
+    if FAR_OFFSET > 0:
+        far_blocks = _far_blocks(full_kv_idx, full_kv_num_blocks, sparse_row, FAR_OFFSET)
     acc, l_i, m_i = _forward_blocks(
-        q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, FULL_KV_IDX + idx_offset,
-        tl.load(FULL_KV_NUM_BLKS + num_offset), stride_kn, stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM,
-        BLOCK_N, IS_FULL_BLOCKS=True,
+        q, K, V, bias_rows, rows, first_base, valid_base, acc, l_i, m_i, offs_m, full_kv_idx, full_kv_num_blocks,
+        far_blocks, stride_kn, stride_vn, stride_bm, length, SM_SCALE, EXTENT, HEAD_DIM, BLOCK_N, IS_FULL_BLOCKS=True,
+        FAR_OFFSET=FAR_OFFSET,
     )  # fmt: skip
 
     # A query with no key in reach has l 0 and m -inf: it stores a zero output and lse -inf.
@@ -709,9 +751,10 @@ def variant_key(
     extent: int,
     scale: float,
     forward_config: ForwardConfig,
+    far_loop: bool,
 ) -> tuple:
     """The signature that selects the kernels' binaries: every constexpr and launch option a call sets."""
-    return dtype, device, heads, kv_heads, head_dim, extent, scale, forward_config
+    return dtype, device, heads, kv_heads, head_dim, extent, scale, forward_config, far_loop
 
 
 def register_warmed_variant(variant: tuple) -> None:
@@ -739,9 +782,17 @@ def _kernel_layout(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
-def _forward(query, key, value, bias, first, valid, kv_lists, scale: float, config: ForwardConfig):
+def _far_block_offset(extent: int) -> int:
+    """The fewest mask blocks a key block lies before a query block when every score between them is at or past
+    ``extent``: the nearest query and key of blocks ``offset`` apart are ``offset * SPARSE_BLOCK - (SPARSE_BLOCK - 1)``
+    tokens apart."""
+    return -(-(extent + SPARSE_BLOCK - 1) // SPARSE_BLOCK)
+
+
+def _forward(query, key, value, bias, first, valid, kv_lists, scale: float, config: ForwardConfig, far_loop: bool):
     """``(out, lse2, lse)``: the output in ``query``'s shape and dtype, its base-2 and natural-log normalizers, on the
-    forward tiles ``config``."""
+    forward tiles ``config``; with ``far_loop`` the full key blocks every score of which lies past the relative extent
+    step first, reading no relative logit."""
     rows, heads, length, head_dim = query.shape
     out = torch.empty_like(query, memory_format=torch.contiguous_format)
     lse2 = torch.empty(rows, heads, length, dtype=torch.float32, device=query.device)
@@ -753,6 +804,7 @@ def _forward(query, key, value, bias, first, valid, kv_lists, scale: float, conf
         first.stride(0), kv_num.stride(0), kv_idx.stride(0), kv_idx.stride(2),
         HEADS=heads, GROUPS=heads // key.shape[1], HEAD_DIM=head_dim, EXTENT=bias.shape[-1], SM_SCALE=scale,
         BLOCK_M=config.block_m, BLOCK_N=config.block_n, num_warps=config.warps, num_stages=config.stages,
+        FAR_OFFSET=_far_block_offset(bias.shape[-1]) if far_loop else 0,
     )  # fmt: skip
     return out, lse2, lse
 
@@ -811,8 +863,10 @@ def _backward(
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query, key, value, bias, first, valid, *rest):
-        mask_lists, scale, forward_config = rest[:8], rest[8], rest[9]
-        out, lse2, lse = _forward(query, key, value, bias, first, valid, mask_lists[:4], scale, forward_config)
+        mask_lists, scale, forward_config, far_loop = rest[:8], rest[8], rest[9], rest[10]
+        out, lse2, lse = _forward(
+            query, key, value, bias, first, valid, mask_lists[:4], scale, forward_config, far_loop
+        )
         ctx.save_for_backward(query, key, value, bias, first, valid, out, lse2, *mask_lists)
         ctx.scale = scale
         return out, lse
@@ -824,8 +878,8 @@ class _RelativeAttention(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         delta = _delta(out, grad_out, lse2, grad_lse)
         grads = _backward(query, key, value, bias, first, valid, mask_lists, lse2, delta, grad_out, ctx.scale)
-        # first, valid, the eight block lists, the scale and the forward's tiles take none.
-        return *grads, *([None] * 12)
+        # first, valid, the eight block lists, the scale, the forward's tiles and the far-block switch take none.
+        return *grads, *([None] * 13)
 
 
 def relative_attention(
@@ -837,13 +891,16 @@ def relative_attention(
     scale: float,
     *,
     forward_config: ForwardConfig = FORWARD_CONFIG,
+    far_loop: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(out, lse)``: ``out`` ``[rows, heads, length, head_dim]`` in ``query``'s dtype and ``lse`` its fp32
     natural-log normalizer ``[rows, heads, length]``, for ``query`` ``[rows, heads, length, head_dim]``,
     ``key``/``value`` ``[rows, kv_heads, length, head_dim]`` and ``bias`` the relative logits ``[rows, length, heads,
     rel_extent]`` (last dimension contiguous): a score at distance ``d < rel_extent`` adds ``bias[r, q, h, d]``, one at
     or past it nothing. ``masks`` bounds each query's keys. The forward runs on the tiles ``forward_config``, by
-    default the 64 tiles on which the call follows FlexAttention's bits. Raises ``ValueError`` where
+    default the 64 tiles on which the call follows FlexAttention's bits. With ``far_loop`` it steps the full key blocks
+    wholly past ``rel_extent`` first, reading no relative logit; a call holding such blocks then differs in rounding
+    from the call without the loop, every other call gives its bits. Raises ``ValueError`` where
     :func:`relative_attention_unsupported` or :func:`relative_attention_refusal` gives a reason, or ``masks`` does not
     cover the call."""
     rows, heads, length, head_dim = query.shape
@@ -857,12 +914,14 @@ def relative_attention(
         )
     _validate_masks(masks, rows, length)
     _note_variant(
-        variant_key(query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1], scale, forward_config)
+        variant_key(
+            query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1], scale, forward_config, far_loop
+        )
     )
     query, key, value, bias = (_kernel_layout(t) for t in (query, key, value, bias))
     lists = _mask_tensors(masks.block_mask)
     first, valid = masks.first.contiguous(), masks.valid.contiguous()
-    return _RelativeAttention.apply(query, key, value, bias, first, valid, *lists, scale, forward_config)
+    return _RelativeAttention.apply(query, key, value, bias, first, valid, *lists, scale, forward_config, far_loop)
 
 
 def sink_scale_reference(out: torch.Tensor, share: torch.Tensor, length: int) -> torch.Tensor:
