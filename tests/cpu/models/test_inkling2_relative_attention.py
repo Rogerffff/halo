@@ -1,9 +1,10 @@
 """Halo's relative-attention kernel off CUDA: the torch sources it was derived from still hash as pinned;
 Inkling-2-Mini's calls reach it on Hopper for inputs it takes unless ``HALO_INKLING2_ATTENTION_KERNEL`` is off, and
 FlexAttention otherwise, Inkling 2's never, and inputs its entry refuses with one warning; its calls take the whole
-batch up to the block masks' 32-bit build, the tensors on its binaries' alignment; the warm-up runs it and registers its
-signature where Mini's calls will run it, says why where they do not, and launches exactly the binaries a training
-step of the tiny Mini model launches, its recompute's among them."""
+batch up to the block masks' 32-bit build, the tensors on its binaries' alignment, and the wide forward tiles unless
+``HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS`` is off; the warm-up runs it and registers its signature, the tiles among
+it, where Mini's calls will run it, says why where they do not, and launches exactly the binaries a training step of
+the tiny Mini model launches, its recompute's among them."""
 
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
 ONE_CALL = "HALO_INKLING2_FLEX_BATCH"
 SINK = "HALO_INKLING2_SINK_SCALE_KERNEL"
+WIDE_KEY_BLOCKS = "HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS"
 # Inkling-2-Mini's query and key-value heads, head width and relative extent, and the sliding window.
 HEADS, KV_HEADS, HEAD_DIM, EXTENT = 24, 8, 128, 1024
 WINDOW = 1024
@@ -69,9 +71,11 @@ class _Calls:
         self.kernel_rows: list[int] = []
         self.flex_rows: list[int] = []
         self.mask_rows: list[int] = []
+        self.forward_configs: list = []
 
-    def relative_attention(self, query, key, value, bias, masks, scale):
+    def relative_attention(self, query, key, value, bias, masks, scale, *, forward_config):
         self.kernel_rows.append(query.shape[0])
+        self.forward_configs.append(forward_config)
         assert tuple(bias.shape) == (query.shape[0], query.shape[2], query.shape[1], EXTENT), bias.shape
         assert masks.first.shape == masks.valid.shape == (query.shape[0], query.shape[2])
         return torch.zeros_like(query), torch.zeros(query.shape[:3])
@@ -131,9 +135,13 @@ def test_the_torch_sources_hash_as_the_copy_was_derived_from():
 
 
 def test_every_launch_runs_its_pinned_configuration():
-    """The measured tiles, warps and stages; a change here is a numerics change, measured before it lands."""
+    """The measured tiles, warps and stages; a change here is a numerics change, measured before it lands. Both
+    forward tiles divide the block mask's, whose blocks the forward walks a tile at a time."""
     assert relative_kernel.FORWARD_CONFIG == (64, 64, 4, 2)
+    assert relative_kernel.WIDE_FORWARD_CONFIG == (128, 128, 8, 2)
     assert relative_kernel.BACKWARD_CONFIG == (32, 128, 128, 32, 8, 3, 8, 4)
+    for config in (relative_kernel.FORWARD_CONFIG, relative_kernel.WIDE_FORWARD_CONFIG):
+        assert relative_kernel.SPARSE_BLOCK % config.block_m == relative_kernel.SPARSE_BLOCK % config.block_n == 0
 
 
 @pytest.mark.parametrize("setting", [None, "1", "0"], ids=["unset", "on", "off"])
@@ -218,6 +226,56 @@ def test_the_kernel_masks_and_the_flex_masks_of_one_forward_keep_apart(calls):
     kernel_masks = attention._kernel_masks(position_ids, None, WINDOW, 1, 1500, True)
     assert kernel_masks is not flex_masks and all(isinstance(m, relative_kernel.CallMasks) for m in kernel_masks)
     assert attention._block_masks(position_ids, None, WINDOW, 1, 1500) is flex_masks
+
+
+@pytest.mark.parametrize(("one_call", "count"), [("1", 1), ("0", 2)], ids=["one call", "a call per row"])
+@pytest.mark.parametrize(("setting", "wide"), [(None, True), ("1", True), ("0", False)], ids=["unset", "on", "off"])
+def test_the_wide_key_blocks_switch_sets_every_kernel_calls_forward_tiles(
+    monkeypatch, calls, setting, wide, one_call, count
+):
+    """Every kernel call of a Mini forward, in one call or a call per row, runs the wide forward tiles unless
+    ``HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS`` is off, the 64 tiles with it off. Red when the default flips, one
+    branch of the calls drops the tiles or the switch is not read."""
+    _on_hopper(monkeypatch)
+    monkeypatch.delenv(KERNEL, raising=False)
+    monkeypatch.setenv(ONE_CALL, one_call)
+    if setting is None:
+        monkeypatch.delenv(WIDE_KEY_BLOCKS, raising=False)
+    else:
+        monkeypatch.setenv(WIDE_KEY_BLOCKS, setting)
+    _call(MINI_MODULE, batch=2)
+    expected = relative_kernel.WIDE_FORWARD_CONFIG if wide else relative_kernel.FORWARD_CONFIG
+    assert calls.forward_configs == [expected] * count, calls.forward_configs
+
+
+def test_a_call_on_tiles_the_warmup_did_not_register_warns(monkeypatch, caplog):
+    """The forward's tiles select its binary, so they belong to the signature the warm-up registers: after the wide
+    tiles' signature is registered, a call on them warns of nothing, and a call on the 64 tiles, another binary, warns
+    that it compiles. Red when the signature leaves the tiles out."""
+    rows, length = 1, 300
+    monkeypatch.setattr(relative_kernel, "relative_attention_unsupported", lambda *args: None)
+    monkeypatch.setattr(relative_kernel, "_compiled_variants", set())
+    monkeypatch.setattr(relative_kernel._RelativeAttention, "apply", lambda *args: args[:2])
+    query = torch.zeros(rows, HEADS, length, HEAD_DIM, dtype=torch.bfloat16)
+    key = torch.zeros(rows, KV_HEADS, length, HEAD_DIM, dtype=torch.bfloat16)
+    bias = torch.zeros(rows, length, HEADS, EXTENT, dtype=torch.bfloat16)
+    mask = flex_attention_module.create_block_mask(
+        lambda b, h, q, k: k <= q, B=rows, H=None, Q_LEN=length, KV_LEN=length, device="cpu", _compile=False
+    )
+    masks = relative_kernel.CallMasks(
+        mask, torch.zeros(rows, length, dtype=torch.int32), torch.ones(rows, length, dtype=torch.int32)
+    )
+    signature = (torch.bfloat16, query.device, HEADS, KV_HEADS, HEAD_DIM, EXTENT, 0.1)
+    relative_kernel.register_warmed_variant(
+        relative_kernel.variant_key(*signature, relative_kernel.WIDE_FORWARD_CONFIG)
+    )
+    warned = {}
+    for name, config in (("wide", relative_kernel.WIDE_FORWARD_CONFIG), ("narrow", relative_kernel.FORWARD_CONFIG)):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=relative_kernel.__name__):
+            relative_kernel.relative_attention(query, key, key, bias, masks, 0.1, forward_config=config)
+        warned[name] = [message for message in caplog.messages if "load-time warm-up did not cover" in message]
+    assert warned["wide"] == [] and len(warned["narrow"]) == 1, warned
 
 
 def test_the_mask_build_caps_rows_at_the_32bit_index_range():
@@ -478,6 +536,20 @@ def test_the_warmup_says_how_the_kernels_calls_scale_by_the_sinks(monkeypatch, c
     assert line.endswith(f"by the sinks' share on {says}"), line
 
 
+@pytest.mark.parametrize(("setting", "wide"), [(None, True), ("1", True), ("0", False)], ids=["unset", "on", "off"])
+def test_the_warmup_names_the_forward_tiles_the_calls_run(monkeypatch, caplog, setting, wide):
+    """Rank 0's line for the calls on the kernel names the forward tiles they run, the wide ones by default. Red when
+    the line names fixed tiles or the switch's other side."""
+    if setting is None:
+        monkeypatch.delenv(WIDE_KEY_BLOCKS, raising=False)
+    else:
+        monkeypatch.setenv(WIDE_KEY_BLOCKS, setting)
+    status = _warmup_status(monkeypatch, caplog, hopper=True, flag="1", dtype=torch.bfloat16, main=True)
+    (line,) = [line for line in status if "run the relative-attention kernel" in line]
+    tiles = relative_kernel.WIDE_FORWARD_CONFIG if wide else relative_kernel.FORWARD_CONFIG
+    assert f"kernel, on {tiles} and " in line, line
+
+
 def _warmup_status(monkeypatch, caplog, *, hopper: bool, flag: str, dtype: torch.dtype, main: bool) -> list[str]:
     """The warm-up's log lines over two Mini signatures, every call stubbed."""
     signatures = {
@@ -625,8 +697,15 @@ def test_the_kernel_refuses_what_it_cannot_run():
     assert "CUDA device" in unsupported(torch.bfloat16, torch.device("cpu"), HEADS, KV_HEADS, HEAD_DIM, EXTENT)
 
 
+@pytest.mark.parametrize("wide", [None, "0"], ids=["wide key blocks", "narrow"])
 @pytest.mark.parametrize("on_kernel", [True, False], ids=["kernel", "flex"])
-def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signature(monkeypatch, on_kernel):
+def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signature(monkeypatch, on_kernel, wide):
+    """The warm-up runs each path's calls, and registers the kernel's signature with the forward tiles the switch
+    reads. Red when it registers other tiles than the calls will note."""
+    if wide is None:
+        monkeypatch.delenv(WIDE_KEY_BLOCKS, raising=False)
+    else:
+        monkeypatch.setenv(WIDE_KEY_BLOCKS, wide)
     call = attention._WarmupCall(HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5, True)
     ran: list[tuple[str, int, bool]] = []
     registered: list[tuple] = []
@@ -648,9 +727,10 @@ def test_the_warmup_runs_the_path_mini_calls_take_and_registers_the_kernel_signa
     # The kernel warms a one-row and a several-row call, FlexAttention the one-row call each of its calls is.
     path, batches = ("kernel", (1, 2)) if on_kernel else ("flex", (1,))
     assert sorted(ran) == sorted((path, batch, grad) for batch in batches for grad in (True, False)), ran
+    tiles = relative_kernel.FORWARD_CONFIG if wide == "0" else relative_kernel.WIDE_FORWARD_CONFIG
     expected = [
         relative_kernel.variant_key(
-            torch.bfloat16, torch.device("cpu"), HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5
+            torch.bfloat16, torch.device("cpu"), HEADS, KV_HEADS, HEAD_DIM, EXTENT, HEAD_DIM**-0.5, tiles
         )
     ]
     assert registered == (expected if on_kernel else []), registered
@@ -712,19 +792,23 @@ def _step_rows(vocab: int, rows: int, length: int) -> dict:
     return batch
 
 
-def test_the_warmup_takes_the_binaries_a_mini_step_takes_and_no_other(monkeypatch):
+@pytest.mark.parametrize("wide", [None, "0"], ids=["wide key blocks", "narrow"])
+def test_the_warmup_takes_the_binaries_a_mini_step_takes_and_no_other(monkeypatch, wide):
     """Over two LoRA steps of the tiny Inkling-2-Mini model as the 1-GPU recipe runs it (bf16, reentrant
     checkpointing, padded tails), one on a packed row of 200 tokens and one on two rows of 256, a length off the
     multiples of 16 and one on them (the warm-up's rows are odd), the relative-attention and sink-scaling kernels
-    launch exactly the binaries the load-time warm-up launched, as Triton keys them: the recompute's forward, inside
-    the backward, takes the first pass's binary. Red when the warm-up leaves out a binary a step takes, or launches one
-    no step takes."""
+    launch exactly the binaries the load-time warm-up launched, as Triton keys them, on either side of the wide-key-
+    blocks switch: the recompute's forward, inside the backward, takes the first pass's binary, and every forward runs
+    the tiles the switch reads. Red when the warm-up leaves out a binary a step takes, launches one no step takes, or a
+    forward runs other tiles."""
     _on_hopper(monkeypatch)
     monkeypatch.setattr(relative_kernel, "relative_attention_unsupported", lambda *args: None)
     # The CPU stands in for CUDA, which takes the launches.
     monkeypatch.setattr(attention, "sink_scale", relative_kernel._SinkScale.apply)
-    for name in (KERNEL, ONE_CALL, SINK):
+    for name in (KERNEL, ONE_CALL, SINK, WIDE_KEY_BLOCKS):
         monkeypatch.delenv(name, raising=False)
+    if wide is not None:
+        monkeypatch.setenv(WIDE_KEY_BLOCKS, wide)
     launches = _Launches(monkeypatch)
     apply_inkling2_patches()
     register_inkling2_relative_flex()
@@ -743,6 +827,10 @@ def test_the_warmup_takes_the_binaries_a_mini_step_takes_and_no_other(monkeypatc
     assert launches.in_backward["_forward_kernel"], "no forward ran in the backward: the steps recomputed nothing"
     step, warmed = launches.binaries["step"], launches.binaries["warm-up"]
     assert {binary[0] for binary in step} == set(WARMED_KERNELS), sorted({binary[0] for binary in step})
+    tiles = relative_kernel.FORWARD_CONFIG if wide == "0" else relative_kernel.WIDE_FORWARD_CONFIG
+    launch = {"BLOCK_M": tiles.block_m, "BLOCK_N": tiles.block_n, "num_warps": tiles.warps, "num_stages": tiles.stages}
+    forwards = [dict(binary[2]) for binary in step if binary[0] == "_forward_kernel"]
+    assert all(options.items() >= launch.items() for options in forwards), (launch, forwards)
     assert step == warmed, (
         f"binaries the step took and the warm-up did not: {sorted(step - warmed)}; binaries the warm-up took and the "
         f"step did not: {sorted(warmed - step)}"

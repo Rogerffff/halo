@@ -1,16 +1,19 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's relative-attention kernel on Hopper (``--part checks``, the default): Mini's 16-bit calls run it,
 one call over the batch, and with ``HALO_INKLING2_ATTENTION_KERNEL`` off FlexAttention, in a direct call and in every
-attention call of the tiny Inkling-2-Mini model; its output and input gradients equal FlexAttention's in every bit
-over short, padded, packed, windowed, global, frozen and several-row calls, and over a call of special values but for
-relative-logit gradient entries FlexAttention holds as +0 where the kernel holds an fp32 subnormal rounded to bf16, and
-so do the tiny model's logits and gradients; the relative-logit gradient is zero wherever no score reaches it; a batch
-in one call gives each row
-alone, and a repeat the same bits; the sink scaling on its two launches is torch's chain's in every bit and stride;
-after the load-time warm-up no call compiles or warns, nor do the training steps of the tiny Mini model in the 1-GPU
-LoRA recipe's form, warmed as a load warms it. ``--part timing``: on Mini's call shapes, a layer call no
-slower than on FlexAttention and peaking no higher, each stage's time beside FlexAttention's, the kernels of a
-profiled layer call on each path, and the sink scaling's time on its launches and on torch's ops."""
+attention call of the tiny Inkling-2-Mini model; on the 64 forward tiles (the wide-key-blocks switch off) its output
+and input gradients equal FlexAttention's in every bit over short, padded, packed, windowed, global, frozen and
+several-row calls, and over a call of special values but for relative-logit gradient entries FlexAttention holds as +0
+where the kernel holds an fp32 subnormal rounded to bf16, and so do the tiny model's logits and gradients; on the wide
+tiles, the default, the calls' errors against fp64 and the tiny model's against its fp32 eager run stay within a
+ratio of FlexAttention's, and the sink scaling's launches change no bit of the tiny model; the relative-logit gradient
+is zero wherever no score reaches it; a batch in one call gives each row alone, and a repeat the same bits; the sink
+scaling on its two launches is torch's chain's in every bit and stride; after the load-time warm-up no call compiles
+or warns, nor do the training steps of the tiny Mini model in the 1-GPU LoRA recipe's form, warmed as a load warms
+it. ``--part timing``: on Mini's call shapes, a layer call no slower than on FlexAttention and peaking no higher than
+there or on the 64 tiles, its forward on the wide tiles no slower than on the 64 tiles, each stage's time on both
+forward tiles beside FlexAttention's, the kernels of a profiled layer call on each path, and the sink scaling's time on
+its launches and on torch's ops."""
 
 import argparse
 import collections
@@ -52,6 +55,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 DEV = "cuda"
 KERNEL = "HALO_INKLING2_ATTENTION_KERNEL"
 SINK = "HALO_INKLING2_SINK_SCALE_KERNEL"
+WIDE = "HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS"
 # Query and KV heads, head width and relative extent of Inkling-2-Mini's attention, and of the tiny Mini model's.
 MINI = (24, 8, 128, 1024)
 TINY = (4, 2, 32, 16)
@@ -66,6 +70,8 @@ RMS_FLOOR = {torch.bfloat16: 1e-3, torch.float16: 1.5e-4}
 MAX_FLOOR = {torch.bfloat16: 4e-3, torch.float16: 5e-4}
 # The kernel's layer call, forward and backward, on Mini's call shapes, over FlexAttention's.
 TIME_RATIO = 1.10
+# The kernel's forward on the wide tiles over its forward on the 64 tiles, on the same call shapes: no slower.
+WIDE_FORWARD_RATIO = 1.0
 # Timed launches: untimed ones first, past compilation and the allocator's first requests, then the median of these.
 WARMUP_LAUNCHES = 3
 TIMED_LAUNCHES = 10
@@ -159,6 +165,9 @@ _STEP_SHAPES = {
     "warmed": {"heads": 6, "kv_heads": 3, "window": 32, "extent": 64},
     "control": {"heads": 8, "kv_heads": 2, "window": 64, "extent": 128},
 }
+# The tiny Mini model's row lengths: 48 tokens pad to the shortest call, its padding tokens reaching themselves alone;
+# 200 run past two 64-key blocks, where the wide tiles fold the softmax at other points than the 64 tiles.
+TINY_LENGTHS = (48, 200)
 # The 1-GPU LoRA recipe's targets, on the tiny Mini model's text tower.
 LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 # Step 1 runs both graph tiers eager, step 2 captures them and step 3 replays them.
@@ -411,8 +420,8 @@ def _rms_error(got: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 def _direct(case: _Case, seed: int, rows: slice | None = None) -> dict[str, torch.Tensor]:
-    """The kernel called directly on ``rows`` of ``case``, ``[batch, length]`` bounds of its own: output, normalizer and
-    input gradients."""
+    """The kernel called directly on ``rows`` of ``case``, ``[batch, length]`` bounds of its own, on the forward tiles
+    a layer's call takes: output, normalizer and input gradients."""
     rows = slice(None) if rows is None else rows
     leaves = {
         name: t[rows].detach().clone().requires_grad_(t.requires_grad) for name, t in _leaves(case, seed).items()
@@ -424,7 +433,10 @@ def _direct(case: _Case, seed: int, rows: slice | None = None) -> dict[str, torc
     batch = leaves["query"].shape[0]
     (masks,) = attention._kernel_masks(position_ids, attention_mask, case.window, batch, case.length, True)
     query, key, value = (leaves[name].transpose(1, 2).contiguous() for name in ("query", "key", "value"))
-    out, lse = kernel.relative_attention(query, key, value, leaves["relative"], masks, case.heads[2] ** -0.5)
+    tiles = attention._resolve_forward_config()
+    out, lse = kernel.relative_attention(
+        query, key, value, leaves["relative"], masks, case.heads[2] ** -0.5, forward_config=tiles
+    )
     weights = _weights(case, seed)[rows].transpose(1, 2)
     ((out.float() * weights).sum() + torch.where(torch.isfinite(lse), lse, 0.0).sum()).backward()
     grads = {name: t.grad for name, t in leaves.items() if t.grad is not None}
@@ -488,9 +500,10 @@ def _flushed_by_flex(got: torch.Tensor, flex: torch.Tensor) -> torch.Tensor:
 
 
 def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
-    """Each case runs the kernel (a premise counted at the entry points), and its output and input gradients on it
-    equal FlexAttention's in every bit, zero signs included, FlexAttention run on the kernel's tiles over its calls and
-    reading the relative logits in its layout (``_flex_reference``):
+    """On the 64 forward tiles (the wide-key-blocks switch off), each case runs the kernel (a premise counted at the
+    entry points), and its output and input gradients on it equal FlexAttention's in every bit, zero signs included,
+    FlexAttention run on the kernel's tiles over its calls and reading the relative logits in its layout
+    (``_flex_reference``):
     the same template on the same tiles, warps, stages and argument specialization runs the same floating-point
     operations in the same order, the backward's ``delta`` reduction included. On the special values, whose fp32 score
     gradients reach the subnormal range, a relative-logit gradient entry may be FlexAttention's +0 where the kernel
@@ -512,7 +525,7 @@ def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
     flushed: dict[str, int] = {}
     for index, case in enumerate(_CASES):
         reference = _reference(case, seed=index)
-        with _counted_paths() as paths:
+        with _counted_paths() as paths, flag(WIDE, "0"):
             on = _run(case, True, seed=index)
         if not paths["kernel_call"] or paths["flex_call"]:
             failures.append(f"{case.label()}: premise, the kernel's run took the paths {dict(paths)}")
@@ -557,6 +570,47 @@ def check_kernel_matches_flex_bit_for_bit(metrics: dict) -> None:
         f"  {len(_CASES)} cases: worst kernel/FlexAttention error ratio rms {worst['rms']:.3f} max {worst['max']:.3f}, "
         f"largest gap {worst['gap']:.2e}"
     )
+    for failure in failures:
+        log(f"    {failure}")
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
+
+
+def check_wide_key_blocks_within_flex_error(metrics: dict) -> None:
+    """On the wide forward tiles, each case runs the kernel, and its output and input gradients sit within
+    ``RMS_RATIO`` of the root-mean-square error against fp64 of FlexAttention on the 64 tiles (``_flex_reference``,
+    whose bits the kernel gives with the switch off) and within ``MAX_RATIO`` of its largest, or under the dtype's
+    floors. How far they move from that reference's bits goes to ``metrics``, per tensor: the largest distance in units
+    in the last place and the largest share of elements that differ."""
+    failures, worst = [], {"rms": 0.0, "max": 0.0}
+    moved: dict[str, tuple[float, float]] = {}
+    for index, case in enumerate(_CASES):
+        reference = _reference(case, seed=index)
+        with _counted_paths() as paths, flag(WIDE, "1"):
+            wide = _run(case, True, seed=index)
+        if not paths["kernel_call"] or paths["flex_call"]:
+            failures.append(f"{case.label()}: premise, the wide run took the paths {dict(paths)}")
+        flex = _flex_reference(case, seed=index)
+        for name, expected in reference.items():
+            distance, share = _ulp_distance(wide[name], flex[name])
+            seen = moved.get(name, (0.0, 0.0))
+            moved[name] = (max(seen[0], distance), max(seen[1], share))
+            rms, largest = _rms_error(wide[name], expected), _gap(wide[name], expected)
+            flex_rms, flex_largest = _rms_error(flex[name], expected), _gap(flex[name], expected)
+            worst["rms"] = max(worst["rms"], rms / max(flex_rms, 1e-12))
+            worst["max"] = max(worst["max"], largest / max(flex_largest, 1e-12))
+            if rms > max(RMS_RATIO * flex_rms, RMS_FLOOR[case.dtype]) or largest > max(
+                MAX_RATIO * flex_largest, MAX_FLOOR[case.dtype]
+            ):
+                failures.append(
+                    f"{case.label()} {name}: wide rms {rms:.2e} max {largest:.2e}, FlexAttention rms {flex_rms:.2e} "
+                    f"max {flex_largest:.2e}"
+                )
+        torch.cuda.empty_cache()
+    metrics["wide_over_flex_rms_error"], metrics["wide_over_flex_max_error"] = worst["rms"], worst["max"]
+    for name, (distance, share) in moved.items():
+        metrics[f"wide_from_flex_units_{name}"] = distance
+        metrics[f"wide_from_flex_differing_share_{name}"] = share
+    log(f"  wide tiles: worst error ratio rms {worst['rms']:.3f} max {worst['max']:.3f}; from FlexAttention {moved}")
     for failure in failures:
         log(f"    {failure}")
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
@@ -814,24 +868,27 @@ def check_the_warm_up_compiles_what_a_step_takes(metrics: dict) -> None:
 
 
 def check_binaries_carry_the_pinned_configuration(metrics: dict) -> None:
-    """Every binary the checks before compiled runs the pinned warps and stages: no launch picked its own."""
+    """Every binary the checks before compiled runs one of its kernel's pinned warps and stages (``None``: any stages),
+    the forward each of its two tiles', which the checks before both ran: no launch picked its own."""
     device = torch.cuda.current_device()
-    forward, backward = kernel.FORWARD_CONFIG, kernel.BACKWARD_CONFIG
-    expected = {
-        kernel._forward_kernel: (forward.warps, forward.stages),
-        kernel._delta_kernel: (backward.delta_warps, None),
-        kernel._backward_kernel: (backward.warps, backward.stages),
-        kernel._sink_scale_kernel: (backward.delta_warps, None),
-        kernel._sink_scale_backward_kernel: (backward.delta_warps, None),
+    backward = kernel.BACKWARD_CONFIG
+    forwards = {(config.warps, config.stages) for config in (kernel.FORWARD_CONFIG, kernel.WIDE_FORWARD_CONFIG)}
+    allowed = {
+        kernel._forward_kernel: forwards,
+        kernel._delta_kernel: {(backward.delta_warps, None)},
+        kernel._backward_kernel: {(backward.warps, backward.stages)},
+        kernel._sink_scale_kernel: {(backward.delta_warps, None)},
+        kernel._sink_scale_backward_kernel: {(backward.delta_warps, None)},
     }
     found = {}
-    for fn, (warps, stages) in expected.items():
+    for fn, launches in allowed.items():
         binaries = list(fn.device_caches[device][0].values())
         found[fn.fn.__name__] = sorted({(b.metadata.num_warps, b.metadata.num_stages) for b in binaries})
         assert binaries, f"premise: {fn.fn.__name__} compiled no binary"
         for binary in binaries:
-            assert binary.metadata.num_warps == warps, (fn.fn.__name__, binary.metadata.num_warps)
-            assert stages is None or binary.metadata.num_stages == stages, (fn.fn.__name__, binary.metadata.num_stages)
+            launch = (binary.metadata.num_warps, binary.metadata.num_stages)
+            assert launch in launches or (launch[0], None) in launches, (fn.fn.__name__, launch)
+    assert set(found["_forward_kernel"]) == forwards, f"premise: the forward ran {found['_forward_kernel']}"
     log(f"  warps and stages of the compiled binaries: {found}")
     metrics["binary_configurations"] = sum(len(pairs) for pairs in found.values())
 
@@ -949,28 +1006,37 @@ def _milliseconds(fn) -> float:
 
 
 def check_no_slower_and_no_higher_than_flex(metrics: dict) -> None:
-    """On job 33's six call shapes the kernel's layer call, forward and backward, takes at most ``TIME_RATIO`` of
-    FlexAttention's time and peaks no higher."""
+    """On job 33's six call shapes the kernel's layer call, forward and backward, on its default forward tiles takes at
+    most ``TIME_RATIO`` of FlexAttention's time and peaks no higher than FlexAttention's or than its own on
+    FlexAttention's forward tiles; the time over the latter's is recorded."""
     failures = []
+    # (arm, on the kernel, the wide-key-blocks switch).
+    arms = (("kernel", True, "1"), ("narrow", True, "0"), ("flex", False, "1"))
     for case in _TIMED_CASES:
         times, peaks = {}, {}
-        for on_kernel in (True, False):
-            times[on_kernel] = _layer_milliseconds(case, on_kernel)
-            torch.cuda.reset_peak_memory_stats()
-            base = torch.cuda.memory_allocated()
-            _run(case, on_kernel)
-            peaks[on_kernel] = torch.cuda.max_memory_allocated() - base
+        for arm, on_kernel, wide in arms:
+            with flag(WIDE, wide):
+                times[arm] = _layer_milliseconds(case, on_kernel)
+                torch.cuda.reset_peak_memory_stats()
+                base = torch.cuda.memory_allocated()
+                _run(case, on_kernel)
+                peaks[arm] = torch.cuda.max_memory_allocated() - base
             torch.cuda.empty_cache()
-        ratio = times[True] / times[False]
+        ratio = times["kernel"] / times["flex"]
         metrics[f"time_ratio_{_shape(case)}"] = ratio
+        metrics[f"time_ratio_wide_over_narrow_{_shape(case)}"] = times["kernel"] / times["narrow"]
         log(
-            f"  {case.label()}: {times[True]:.2f} / {times[False]:.2f} ms ({ratio:.3f}), peak "
-            f"{peaks[True] / 2**20:.0f} / {peaks[False] / 2**20:.0f} MiB"
+            f"  {case.label()}: kernel / narrow tiles / FlexAttention {times['kernel']:.2f} / {times['narrow']:.2f} / "
+            f"{times['flex']:.2f} ms ({ratio:.3f}), peak "
+            + " / ".join(f"{peaks[arm] / 2**20:.0f}" for arm, _, _ in arms)
+            + " MiB"
         )
         if ratio > TIME_RATIO:
             failures.append(f"{case.label()}: {ratio:.3f} of FlexAttention's time")
-        if peaks[True] > peaks[False]:
-            failures.append(f"{case.label()}: peaks {(peaks[True] - peaks[False]) / 2**20:.0f} MiB higher")
+        for other in ("flex", "narrow"):
+            excess = peaks["kernel"] - peaks[other]
+            if excess > 0:
+                failures.append(f"{case.label()}: peaks {excess / 2**20:.1f} MiB over {other}")
     assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
@@ -1027,8 +1093,9 @@ def _flex_milliseconds(inputs: dict, scale: float) -> tuple[float, float]:
     return forward_ms, total_ms - forward_ms
 
 
-def _kernel_stage_milliseconds(inputs: dict, scale: float) -> dict:
-    """The kernel's forward, delta and backward milliseconds over the call's rows, as Mini's calls run it."""
+def _kernel_stage_milliseconds(inputs: dict, scale: float, config) -> dict:
+    """The kernel's forward, delta and backward milliseconds over the call's rows, as Mini's calls run it, the forward
+    on the tiles ``config``."""
     calls = inputs["kernel_masks"]
     rows = calls[0].first.shape[0]
     pieces = list(
@@ -1040,7 +1107,9 @@ def _kernel_stage_milliseconds(inputs: dict, scale: float) -> dict:
     def forward():
         saved.clear()
         for masks, mask_lists, (query, key, value, bias, _) in zip(calls, lists, pieces, strict=True):
-            out, lse2, _ = kernel._forward(query, key, value, bias, masks.first, masks.valid, mask_lists[:4], scale)
+            out, lse2, _ = kernel._forward(
+                query, key, value, bias, masks.first, masks.valid, mask_lists[:4], scale, config
+            )
             saved.append((out, lse2))
 
     forward()
@@ -1070,20 +1139,22 @@ def _kernel_stage_milliseconds(inputs: dict, scale: float) -> dict:
 _STAGE_KERNELS = (kernel._forward_kernel, kernel._delta_kernel, kernel._backward_kernel)
 
 
-def _binary_resources() -> dict[str, tuple[int, int]]:
-    """Each stage kernel's one binary compiled since the caches were cleared: its registers per thread and spills."""
+def _binary_resources() -> dict[str, tuple[int, int, int]]:
+    """Each stage kernel's one binary compiled since the caches were cleared: its registers per thread, spills and
+    shared memory in bytes."""
     device = torch.cuda.current_device()
     resources = {}
     for stage, fn in zip(("forward", "delta", "backward"), _STAGE_KERNELS, strict=True):
         (binary,) = fn.device_caches[device][0].values()
-        resources[stage] = (binary.n_regs, binary.n_spills)
+        resources[stage] = (binary.n_regs, binary.n_spills, binary.metadata.shared)
     return resources
 
 
 def report_stage_times(metrics: dict) -> None:
     """On job 33's six call shapes: FlexAttention's forward and backward, and the kernel's forward, delta and
-    backward, its total over FlexAttention's and its binaries' registers and spills. Recorded alone, asserting
-    nothing."""
+    backward on each forward tiles (``kernel`` the 64 tiles, ``wide_key_blocks`` the default), each total over
+    FlexAttention's and its binaries' registers, spills and shared memory. Recorded alone, asserting nothing;
+    :func:`check_wide_forward_no_slower_than_narrow` reads the forwards."""
     for case in _TIMED_CASES:
         inputs = _stage_inputs(case)
         scale = case.heads[2] ** -0.5
@@ -1092,20 +1163,38 @@ def report_stage_times(metrics: dict) -> None:
         metrics[f"stage_flex_{shape}_forward_ms"] = flex_forward
         metrics[f"stage_flex_{shape}_backward_ms"] = flex_backward
         line = [f"flex {flex_forward:.2f} + {flex_backward:.2f}"]
-        times, resources = _kernel_stage_milliseconds(inputs, scale)
-        for stage, ms in times.items():
-            metrics[f"stage_kernel_{shape}_{stage}_ms"] = ms
-            metrics[f"stage_kernel_{stage}_registers"], metrics[f"stage_kernel_{stage}_spills"] = resources[stage]
-        ratio = sum(times.values()) / (flex_forward + flex_backward)
-        metrics[f"stage_ratio_kernel_{shape}"] = ratio
-        metrics[f"stage_forward_ratio_kernel_{shape}"] = times["forward"] / flex_forward
-        metrics[f"stage_backward_ratio_kernel_{shape}"] = (times["delta"] + times["backward"]) / flex_backward
-        line.append(
-            f"kernel {times['forward']:.2f} + {times['delta']:.2f} + {times['backward']:.2f} ({ratio:.3f}; "
-            f"registers and spills {resources})"
-        )
+        for arm, config in (("kernel", kernel.FORWARD_CONFIG), ("wide_key_blocks", kernel.WIDE_FORWARD_CONFIG)):
+            times, resources = _kernel_stage_milliseconds(inputs, scale, config)
+            for stage, ms in times.items():
+                metrics[f"stage_{arm}_{shape}_{stage}_ms"] = ms
+                registers, spills, shared = resources[stage]
+                metrics[f"stage_{arm}_{stage}_registers"], metrics[f"stage_{arm}_{stage}_spills"] = registers, spills
+                metrics[f"stage_{arm}_{stage}_shared_bytes"] = shared
+            ratio = sum(times.values()) / (flex_forward + flex_backward)
+            metrics[f"stage_ratio_{arm}_{shape}"] = ratio
+            metrics[f"stage_forward_ratio_{arm}_{shape}"] = times["forward"] / flex_forward
+            metrics[f"stage_backward_ratio_{arm}_{shape}"] = (times["delta"] + times["backward"]) / flex_backward
+            line.append(
+                f"{arm} {times['forward']:.2f} + {times['delta']:.2f} + {times['backward']:.2f} ({ratio:.3f}; "
+                f"registers, spills and shared bytes {resources})"
+            )
         log(f"  {case.label()} ms (forward + delta + backward): " + "; ".join(line))
         torch.cuda.empty_cache()
+
+
+def check_wide_forward_no_slower_than_narrow(metrics: dict) -> None:
+    """On each of job 33's six call shapes, the kernel's forward on the wide tiles takes at most ``WIDE_FORWARD_RATIO``
+    of its time on the 64 tiles, as :func:`report_stage_times` timed them (the median of ``TIMED_LAUNCHES``)."""
+    failures = []
+    for case in _TIMED_CASES:
+        shape = _shape(case)
+        wide = metrics[f"stage_wide_key_blocks_{shape}_forward_ms"]
+        narrow = metrics[f"stage_kernel_{shape}_forward_ms"]
+        metrics[f"stage_forward_wide_over_narrow_{shape}"] = wide / narrow
+        log(f"  {case.label()} forward ms, wide / 64 tiles: {wide:.3f} / {narrow:.3f} ({wide / narrow:.3f})")
+        if wide > WIDE_FORWARD_RATIO * narrow:
+            failures.append(f"{case.label()}: the wide forward takes {wide / narrow:.3f} of the 64 tiles' time")
+    assert not failures, f"{len(failures)} failure(s), the first: {failures[0]}"
 
 
 def report_sink_scaling_times(metrics: dict) -> None:
@@ -1171,17 +1260,19 @@ def _model_run(model, input_ids, attention_mask) -> tuple[torch.Tensor, dict[str
 
 
 @functools.cache
-def _tiny_mini_runs() -> dict:
-    """The tiny Inkling-2-Mini model, whose looped layers run three times, forward and backward with a left-padded
-    row: its fp32 eager run, and in bf16 its run with the kernel's flag on (``"1"``) and off (``"0"``), each with
-    the logits, every parameter gradient and the counts of its Mini attention modules' calls (``layer``, by a
-    forward pre-hook) and of each path's entry points (:data:`_COUNTED_PATHS`)."""
+def _tiny_mini_runs(length: int) -> dict:
+    """The tiny Inkling-2-Mini model, whose looped layers run three times, forward and backward on two rows of
+    ``length`` tokens, the second left-padded: its fp32 eager run, and in bf16 its run on the kernel's 64 tiles
+    (``"1"``), on its wide ones (``"wide"``), on its wide ones scaling by the sinks on torch's ops
+    (``"wide_torch_sinks"``) and on FlexAttention (``"0"``), each with the logits, every parameter gradient and the
+    counts of its Mini attention modules' calls (``layer``, by a forward pre-hook) and of each path's entry points
+    (:data:`_COUNTED_PATHS`)."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES[MINI_FAMILY])
     excite_messages(model)
     model = model.to(DEV)
     generator = torch.Generator(device=DEV).manual_seed(1)
-    input_ids = torch.randint(3, model.config.vocab_size, (2, 48), device=DEV, generator=generator)
+    input_ids = torch.randint(3, model.config.vocab_size, (2, length), device=DEV, generator=generator)
     attention_mask = torch.ones_like(input_ids)
     attention_mask[1, :7] = 0
     real = attention_mask.bool()
@@ -1190,8 +1281,14 @@ def _tiny_mini_runs() -> dict:
     bf16 = copy.deepcopy(model).to(torch.bfloat16)
     bf16.config._attn_implementation = INKLING2_RELATIVE_FLEX
     runs = {"eager": (reference_logits, reference_grads, None), "real": real}
-    for setting in ("1", "0"):
-        with _counted_paths() as counts, flag(KERNEL, setting):
+    # (run, the kernel's switch, the wide tiles', the sink launches').
+    for setting, on_kernel, wide, sink in (
+        ("1", "1", "0", "1"),
+        ("wide", "1", "1", "1"),
+        ("wide_torch_sinks", "1", "1", "0"),
+        ("0", "0", "0", "1"),
+    ):
+        with _counted_paths() as counts, flag(KERNEL, on_kernel), flag(WIDE, wide), flag(SINK, sink):
             hooks = [
                 module.register_forward_pre_hook(lambda *_: counts.update(["layer"]))
                 for module in bf16.modules()
@@ -1208,23 +1305,26 @@ def check_model_layers_take_the_kernel_by_the_flag(metrics: dict) -> None:
     """Every attention call of the tiny Inkling-2-Mini model, forward and backward, runs the kernel with the flag on,
     one kernel call each, and none runs FlexAttention; with the flag off every call runs FlexAttention and none the
     kernel. The calls are counted at the layers' attention modules and at each path's entry points, so a call that
-    falls back without a word shows as a count on the other path."""
-    runs = _tiny_mini_runs()
-    on, off = runs["1"][2], runs["0"][2]
-    log(f"  calls by path, flag on {on}, off {off}")
-    metrics["tiny_layer_calls"], metrics["tiny_kernel_calls"] = on.get("layer", 0), on.get("kernel_call", 0)
-    layers = on.get("layer", 0)
-    assert layers and on.get("kernel_layer") == layers and on.get("kernel_call") == layers, on
-    assert not on.get("flex_layer") and not on.get("flex_call"), on
-    assert off.get("layer") == layers and off.get("flex_layer") == layers and off.get("flex_call", 0) >= layers, off
-    assert not off.get("kernel_layer") and not off.get("kernel_call"), off
+    falls back without a word shows as a count on the other path. Both row lengths of ``TINY_LENGTHS``."""
+    for length in TINY_LENGTHS:
+        runs = _tiny_mini_runs(length)
+        on, off = runs["1"][2], runs["0"][2]
+        log(f"  {length} tokens: calls by path, flag on {on}, off {off}")
+        metrics[f"tiny_{length}_layer_calls"] = on.get("layer", 0)
+        metrics[f"tiny_{length}_kernel_calls"] = on.get("kernel_call", 0)
+        layers = on.get("layer", 0)
+        assert layers and on.get("kernel_layer") == layers and on.get("kernel_call") == layers, on
+        assert not on.get("flex_layer") and not on.get("flex_call"), on
+        assert off.get("layer") == layers and off.get("flex_layer") == layers, off
+        assert off.get("flex_call", 0) >= layers and not off.get("kernel_layer") and not off.get("kernel_call"), off
 
 
 def check_tiny_mini_on_the_kernel_matches_flex(metrics: dict) -> None:
-    """The tiny Inkling-2-Mini model's bf16 logits and every parameter gradient on the kernel equal FlexAttention's
-    in every bit; where one differs, its root-mean-square distance from the fp32 eager run within ``RMS_RATIO`` of
-    FlexAttention's, or under the floor, is rounding, and past it a fault, reported apart."""
-    runs = _tiny_mini_runs()
+    """On rows of 48 tokens, whose padding reaches the shortest call's padded tail, the tiny Inkling-2-Mini model's
+    bf16 logits and every parameter gradient on the kernel's 64 tiles equal FlexAttention's in every bit; where one
+    differs, its root-mean-square distance from the fp32 eager run within ``RMS_RATIO`` of FlexAttention's, or under
+    the floor, is rounding, and past it a fault, reported apart."""
+    runs = _tiny_mini_runs(TINY_LENGTHS[0])
     (reference_logits, reference_grads, _), real = runs["eager"], runs["real"]
     errors, outputs = {}, {}
     for setting in ("1", "0"):
@@ -1255,6 +1355,68 @@ def check_tiny_mini_on_the_kernel_matches_flex(metrics: dict) -> None:
     assert not differing, f"{len(differing)} tensor(s) differ from FlexAttention's, the first {differing[0]}"
 
 
+def check_tiny_mini_on_wide_key_blocks_within_flex_error(metrics: dict) -> None:
+    """On the wide forward tiles and at both row lengths of ``TINY_LENGTHS``, the tiny Inkling-2-Mini model's every
+    attention call runs the kernel, and its bf16 logits and every parameter gradient sit within ``MAX_RATIO`` of
+    FlexAttention's root-mean-square distance from its fp32 eager run, or under the floor: the rounding the tiles move
+    carries through every later call, so the bound is looser than one call's ``RMS_RATIO``, which a broken gradient
+    still passes far beyond."""
+    failures = []
+    for length in TINY_LENGTHS:
+        runs = _tiny_mini_runs(length)
+        (reference_logits, reference_grads, _), real = runs["eager"], runs["real"]
+        counts = runs["wide"][2]
+        assert counts.get("layer") and counts.get("kernel_call") == counts["layer"], (length, counts)
+        assert not counts.get("flex_call"), (length, counts)
+        errors = {}
+        for setting in ("wide", "0"):
+            logits, grads, _ = runs[setting]
+            errors[setting] = {"logits": _rms_error(logits[real], reference_logits[real])}
+            errors[setting].update({name: _rms_error(grads[name], reference_grads[name]) for name in reference_grads})
+        ratios = {name: errors["wide"][name] / max(errors["0"][name], 1e-12) for name in errors["wide"]}
+        worst = max(ratios, key=ratios.get)
+        metrics[f"tiny_{length}_logits_wide_over_flex"] = ratios["logits"]
+        metrics[f"tiny_{length}_worst_wide_over_flex"] = ratios[worst]
+        log(
+            f"  {length} tokens, wide tiles: logits over FlexAttention {ratios['logits']:.3f}; worst ratio "
+            f"{ratios[worst]:.3f} ({worst})"
+        )
+        failures += [
+            f"{length} tokens {name}"
+            for name in errors["wide"]
+            if errors["wide"][name] > max(MAX_RATIO * errors["0"][name], RMS_FLOOR[torch.bfloat16])
+        ]
+    assert not failures, f"{len(failures)} tensor(s) past the bound, the first {failures[0]}"
+
+
+def check_wide_key_blocks_and_the_sink_launches_compose(metrics: dict) -> None:
+    """On the wide forward tiles and at both row lengths of ``TINY_LENGTHS``, the tiny Inkling-2-Mini model's logits
+    and every parameter gradient are the same bits with the sink scaling on its launches and on torch's ops: the
+    launches are torch's chain on whatever output the forward hands them. The premise, on the 200-token rows: the wide
+    tiles move some tensor off the 64 tiles' bits, so the comparison is not the 64 tiles' over again."""
+    differing, moved = [], {}
+    for length in TINY_LENGTHS:
+        runs = _tiny_mini_runs(length)
+        outputs = {
+            setting: {"logits": runs[setting][0], **runs[setting][1]} for setting in ("wide", "wide_torch_sinks", "1")
+        }
+        differing += [
+            f"{length} tokens {name}"
+            for name in outputs["wide"]
+            if not torch.equal(_bits(outputs["wide"][name]), _bits(outputs["wide_torch_sinks"][name]))
+        ]
+        moved[length] = sum(
+            not torch.equal(_bits(outputs["wide"][name]), _bits(outputs["1"][name])) for name in outputs["wide"]
+        )
+        metrics[f"tiny_{length}_wide_moved_tensors"] = moved[length]
+    metrics["tiny_wide_sink_launch_differing_tensors"] = len(differing)
+    log(
+        f"  wide tiles: tensors off the 64 tiles' bits by length {moved}; sink launches against torch's ops {differing}"
+    )
+    assert moved[TINY_LENGTHS[-1]], f"premise: the wide tiles left every tensor of {TINY_LENGTHS[-1]} tokens unmoved"
+    assert not differing, f"{len(differing)} tensor(s) differ with the sink launches, the first {differing[0]}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_attention", partial_state=False)
 def run(ctx) -> dict:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1270,6 +1432,9 @@ def run(ctx) -> dict:
     metrics: dict[str, float] = {}
     if part == "timing":
         record_check(checks, "stage_times_reported", lambda: report_stage_times(metrics))
+        record_check(
+            checks, "wide_forward_no_slower_than_narrow", lambda: check_wide_forward_no_slower_than_narrow(metrics)
+        )
         record_check(checks, "layer_call_profiles_reported", lambda: report_layer_call_profiles(metrics))
         record_check(checks, "sink_scaling_times_reported", lambda: report_sink_scaling_times(metrics))
         record_check(
@@ -1290,6 +1455,7 @@ def run(ctx) -> dict:
         checks, "mini_calls_take_the_kernel_by_the_flag", lambda: check_mini_calls_take_the_kernel_by_the_flag(metrics)
     )
     record_check(checks, "kernel_matches_flex_bit_for_bit", lambda: check_kernel_matches_flex_bit_for_bit(metrics))
+    record_check(checks, "wide_key_blocks_within_flex_error", lambda: check_wide_key_blocks_within_flex_error(metrics))
     record_check(
         checks,
         "relative_gradient_zero_where_no_score_reaches",
@@ -1314,6 +1480,16 @@ def run(ctx) -> dict:
         checks,
         "tiny_mini_on_the_kernel_matches_flex",
         lambda: check_tiny_mini_on_the_kernel_matches_flex(metrics),
+    )
+    record_check(
+        checks,
+        "tiny_mini_on_wide_key_blocks_within_flex_error",
+        lambda: check_tiny_mini_on_wide_key_blocks_within_flex_error(metrics),
+    )
+    record_check(
+        checks,
+        "wide_key_blocks_and_the_sink_launches_compose",
+        lambda: check_wide_key_blocks_and_the_sink_launches_compose(metrics),
     )
     return {"checks": checks, "metrics": metrics}
 

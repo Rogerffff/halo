@@ -176,13 +176,16 @@ class BackwardConfig(NamedTuple):
     delta_warps: int
 
 
-# The only launches, the ones FlexAttention's template runs on Hopper when handed these tiles: the forward's 64 queries
-# a program on 4 warps and 2 stages over 64-key blocks, the backward's (32, 128, 128, 32) on the template's sm90 warps
-# and stages, and the delta reduction's 8 rows a program, in the class of block sizes Inductor's first-launch timing
-# takes on every bf16 shape measured. The same operations run in the same order, so a call's values are those of
-# FlexAttention on these tiles bit for bit, but for a relative-logit gradient entry whose fp32 score gradient is
-# subnormal, which FlexAttention holds as +0; and no launch times itself.
+# The launches FlexAttention's template runs on Hopper when handed these tiles: the forward's 64 queries a program on 4
+# warps and 2 stages over 64-key blocks, the backward's (32, 128, 128, 32) on the template's sm90 warps and stages, and
+# the delta reduction's 8 rows a program, in the class of block sizes Inductor's first-launch timing takes on every bf16
+# shape measured. The same operations run in the same order, so a call on them gives the values of FlexAttention on
+# these tiles bit for bit, but for a relative-logit gradient entry whose fp32 score gradient is subnormal, which
+# FlexAttention holds as +0; and no launch times itself.
 FORWARD_CONFIG = ForwardConfig(64, 64, 4, 2)
+# The wide forward: 128 queries a program over 128-key blocks on 8 warps and 2 stages. Each query's online softmax folds
+# its keys in 128-key steps instead of 64, so its output and normalizer differ from the 64 tiles' in rounding.
+WIDE_FORWARD_CONFIG = ForwardConfig(128, 128, 8, 2)
 BACKWARD_CONFIG = BackwardConfig(32, 128, 128, 32, 8, 3, 8, 4)
 
 
@@ -705,9 +708,10 @@ def variant_key(
     head_dim: int,
     extent: int,
     scale: float,
+    forward_config: ForwardConfig,
 ) -> tuple:
-    """The signature that selects the kernels' binaries: every constexpr a call sets."""
-    return dtype, device, heads, kv_heads, head_dim, extent, scale
+    """The signature that selects the kernels' binaries: every constexpr and launch option a call sets."""
+    return dtype, device, heads, kv_heads, head_dim, extent, scale, forward_config
 
 
 def register_warmed_variant(variant: tuple) -> None:
@@ -735,14 +739,14 @@ def _kernel_layout(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
-def _forward(query, key, value, bias, first, valid, kv_lists, scale: float):
-    """``(out, lse2, lse)``: the output in ``query``'s shape and dtype, its base-2 and natural-log normalizers."""
+def _forward(query, key, value, bias, first, valid, kv_lists, scale: float, config: ForwardConfig):
+    """``(out, lse2, lse)``: the output in ``query``'s shape and dtype, its base-2 and natural-log normalizers, on the
+    forward tiles ``config``."""
     rows, heads, length, head_dim = query.shape
     out = torch.empty_like(query, memory_format=torch.contiguous_format)
     lse2 = torch.empty(rows, heads, length, dtype=torch.float32, device=query.device)
     lse = torch.empty_like(lse2)
     kv_num, kv_idx, full_kv_num, full_kv_idx = kv_lists
-    config = FORWARD_CONFIG
     _forward_kernel[(triton.cdiv(length, config.block_m), rows, heads)](
         query, key, value, bias, first, valid, kv_num, kv_idx, full_kv_num, full_kv_idx, out, lse2, lse, length,
         *query.stride()[:3], *key.stride()[:3], *value.stride()[:3], *bias.stride()[:3], *out.stride()[:3],
@@ -806,9 +810,9 @@ def _backward(
 
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, key, value, bias, first, valid, *lists_and_scale):
-        mask_lists, scale = lists_and_scale[:8], lists_and_scale[8]
-        out, lse2, lse = _forward(query, key, value, bias, first, valid, mask_lists[:4], scale)
+    def forward(ctx, query, key, value, bias, first, valid, *rest):
+        mask_lists, scale, forward_config = rest[:8], rest[8], rest[9]
+        out, lse2, lse = _forward(query, key, value, bias, first, valid, mask_lists[:4], scale, forward_config)
         ctx.save_for_backward(query, key, value, bias, first, valid, out, lse2, *mask_lists)
         ctx.scale = scale
         return out, lse
@@ -820,8 +824,8 @@ class _RelativeAttention(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         delta = _delta(out, grad_out, lse2, grad_lse)
         grads = _backward(query, key, value, bias, first, valid, mask_lists, lse2, delta, grad_out, ctx.scale)
-        # first, valid, the eight block lists and the scale take none.
-        return *grads, *([None] * 11)
+        # first, valid, the eight block lists, the scale and the forward's tiles take none.
+        return *grads, *([None] * 12)
 
 
 def relative_attention(
@@ -831,12 +835,15 @@ def relative_attention(
     bias: torch.Tensor,
     masks: CallMasks,
     scale: float,
+    *,
+    forward_config: ForwardConfig = FORWARD_CONFIG,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(out, lse)``: ``out`` ``[rows, heads, length, head_dim]`` in ``query``'s dtype and ``lse`` its fp32
     natural-log normalizer ``[rows, heads, length]``, for ``query`` ``[rows, heads, length, head_dim]``,
     ``key``/``value`` ``[rows, kv_heads, length, head_dim]`` and ``bias`` the relative logits ``[rows, length, heads,
     rel_extent]`` (last dimension contiguous): a score at distance ``d < rel_extent`` adds ``bias[r, q, h, d]``, one at
-    or past it nothing. ``masks`` bounds each query's keys. Raises ``ValueError`` where
+    or past it nothing. ``masks`` bounds each query's keys. The forward runs on the tiles ``forward_config``, by
+    default the 64 tiles on which the call follows FlexAttention's bits. Raises ``ValueError`` where
     :func:`relative_attention_unsupported` or :func:`relative_attention_refusal` gives a reason, or ``masks`` does not
     cover the call."""
     rows, heads, length, head_dim = query.shape
@@ -849,11 +856,13 @@ def relative_attention(
             f"{tuple(bias.shape)} with strides {bias.stride()}"
         )
     _validate_masks(masks, rows, length)
-    _note_variant(variant_key(query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1], scale))
+    _note_variant(
+        variant_key(query.dtype, query.device, heads, key.shape[1], head_dim, bias.shape[-1], scale, forward_config)
+    )
     query, key, value, bias = (_kernel_layout(t) for t in (query, key, value, bias))
     lists = _mask_tensors(masks.block_mask)
     first, valid = masks.first.contiguous(), masks.valid.contiguous()
-    return _RelativeAttention.apply(query, key, value, bias, first, valid, *lists, scale)
+    return _RelativeAttention.apply(query, key, value, bias, first, valid, *lists, scale, forward_config)
 
 
 def sink_scale_reference(out: torch.Tensor, share: torch.Tensor, length: int) -> torch.Tensor:

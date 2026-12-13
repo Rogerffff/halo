@@ -24,7 +24,9 @@ from halo.hardware import is_hopper_process
 from halo.kernels.inkling2_relative_attention import (
     BACKWARD_CONFIG,
     FORWARD_CONFIG,
+    WIDE_FORWARD_CONFIG,
     CallMasks,
+    ForwardConfig,
     register_warmed_variant,
     relative_attention,
     relative_attention_refusal,
@@ -43,6 +45,9 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # On (the default), Inkling-2-Mini's 16-bit calls on Hopper run Halo's relative-attention kernel; off, FlexAttention as
 # every other GPU and dtype does.
 _KERNEL_FLAG = "HALO_INKLING2_ATTENTION_KERNEL"
+# On (the default), the kernel's forward steps 128 queries a program over 128-key blocks on 8 warps; off, 64 over 64 on
+# 4, as FlexAttention's Hopper forward does. The values differ in rounding.
+_WIDE_KEY_BLOCKS_FLAG = "HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS"
 # On (the default), the kernel's calls scale their output by the sink's share on one launch each way; off, on torch's
 # ops, the same bits.
 _SINK_FLAG = "HALO_INKLING2_SINK_SCALE_KERNEL"
@@ -482,6 +487,12 @@ def _uses_relative_attention_kernel(
     return _kernel_inactive_reason(dtype, device, heads, kv_heads, head_dim, extent) is None
 
 
+def _resolve_forward_config() -> ForwardConfig:
+    """The relative-attention kernel's forward tiles, read per call: the wide ones unless
+    ``HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS`` is off, then FlexAttention's."""
+    return WIDE_FORWARD_CONFIG if env_flag(_WIDE_KEY_BLOCKS_FLAG, True) else FORWARD_CONFIG
+
+
 def uses_sink_scale_kernel() -> bool:
     """Whether the relative-attention kernel's calls scale their output by the sinks on one launch each way
     (``HALO_INKLING2_SINK_SCALE_KERNEL``, on by default), read per call."""
@@ -502,19 +513,20 @@ def _attention_on_kernel(
     """The attention output ``[B, Q, H, D]`` of an Inkling-2-Mini full-sequence forward on the relative-attention
     kernel: the batch in one call where the block masks' 32-bit build allows (a call per row with
     ``HALO_INKLING2_FLEX_BATCH`` off), the relative logits read in the ``[B, Q, H, rel_extent]`` layout the
-    relative-logits patch computes them in."""
+    relative-logits patch computes them in, every call's forward on the tiles :func:`_resolve_forward_config` reads."""
     batch, _, length, _ = query.shape
     calls = _kernel_masks(position_ids, attention_mask, sliding_window, batch, length, env_flag(_ONE_CALL_FLAG, True))
+    forward_config = _resolve_forward_config()
     query, key, value, position_bias = _call_inputs(query, key, value, position_bias, length)
     bias = position_bias.transpose(1, 2)
     with torch.autocast(query.device.type, enabled=False):
         if len(calls) == 1:
-            out, lse = relative_attention(query, key, value, bias, calls[0], scaling)
+            out, lse = relative_attention(query, key, value, bias, calls[0], scaling, forward_config=forward_config)
         else:
             rows = calls[0].first.shape[0]
             splits = (t.split(rows) for t in (query, key, value, bias))
             parts = [
-                relative_attention(*inputs, masks, scaling)
+                relative_attention(*inputs, masks, scaling, forward_config=forward_config)
                 for masks, inputs in zip(calls, zip(*splits, strict=True), strict=True)
             ]
             out, lse = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
@@ -670,7 +682,14 @@ def warm_inkling2_relative_flex_kernels(
             on_kernel_calls += 1
             register_warmed_variant(
                 variant_key(
-                    dtype, position_ids.device, call.heads, call.kv_heads, call.head_dim, call.extent, call.scaling
+                    dtype,
+                    position_ids.device,
+                    call.heads,
+                    call.kv_heads,
+                    call.head_dim,
+                    call.extent,
+                    call.scaling,
+                    _resolve_forward_config(),
                 )
             )
         # Two rows stand for every batch of several: the graph's batch size is symbolic past one.
@@ -706,7 +725,7 @@ def warm_inkling2_relative_flex_kernels(
         if on_kernel_calls:
             sinks = "one launch each way" if uses_sink_scale_kernel() else f"torch's ops ({_SINK_FLAG}=0)"
             logger.info(
-                f"{on_kernel_calls} of them run the relative-attention kernel, on {FORWARD_CONFIG} and "
+                f"{on_kernel_calls} of them run the relative-attention kernel, on {_resolve_forward_config()} and "
                 f"{BACKWARD_CONFIG}, and scale its output by the sinks' share on {sinks}"
             )
     _log_flex_reasons(calls, dtype, device)
