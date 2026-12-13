@@ -1,8 +1,8 @@
 """Inkling 2's block attention residuals and Inkling-2-Mini's message read: the matmul form every release runs, and on
-Mini's alone, on Hopper, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, the same values saving what autograd saves,
-with a backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py`` and whose gradients are
-autograd's bit for bit: which calls take it (``is_attention_residual_fusable``; any other keeps plain autograd), the
-forward's sources read in place, the backward, the norm a later pass's message reads share, and the warm-up."""
+Mini's alone, on Hopper, unless ``HALO_ATTENTION_RESIDUAL_KERNELS`` is off, its values saving what autograd saves, with
+a backward whose elementwise steps run on ``halo/kernels/block_attention_residual.py``, both autograd's bit for bit with
+``HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0``: which calls take it (``is_attention_residual_fusable``; any other keeps
+plain autograd), the forward's sources read in place, the norm a later pass's message reads share, and the warm-up."""
 
 from __future__ import annotations
 
@@ -305,9 +305,10 @@ def _message_read_sources(
 def _kernel_path_forward(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None
 ) -> tuple[_NormalizedSources, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(sources, queries, weights, attended)``: ``attention_residual_matmul_form``'s values op for op, with the
-    normalized sources, the ``[q, H]`` queries' view of the parameter and the softmax weights its backward reads. Run
-    with no graph recorded: the query is frozen, so the order the ops record in is moot."""
+    """``(sources, queries, weights, attended)``: ``attention_residual_matmul_form``'s values op for op, the weighted
+    sum on ``ordered_matmul`` where ``_orders_small_matmuls``, with the normalized sources, the ``[q, H]`` queries' view
+    of the parameter and the softmax weights its backward reads. Run with no graph recorded: the query is frozen, so the
+    order the ops record in is moot."""
     if loop_layer_idx is None:
         sources = _normalized_sources(module, blocks, partial)
     else:
@@ -353,9 +354,10 @@ def attention_residual_backward(
     """``(dblocks, dpartial)``, each ``None`` unless needed: autograd's backward of ``attention_residual_matmul_form``
     for frozen ``queries``, from the tensors its graph saves (the fp32 sources ``stacked``, or the ``SplitSources``
     they stack, their norm factor ``rstd`` and norm ``normed``, and the softmax ``weights``), bit for bit, the views it
-    hands back included. Each matmul, softmax backward and row sum is autograd's op on operands of autograd's shapes,
-    strides and alignment, and the elementwise steps between them run on the kernels, each rounded once in autograd's
-    order. ``unbound``: the caller unbinds the output, whose backward stacks the gradient."""
+    hands back included, but for the two products over the queries ``_orders_small_matmuls`` puts on ``ordered_matmul``.
+    Every other matmul, softmax backward and row sum is autograd's op on operands of autograd's shapes, strides and
+    alignment, and the elementwise steps between them run on the kernels, each rounded once in autograd's order.
+    ``unbound``: the caller unbinds the output, whose backward stacks the gradient."""
     lead, (n_sources, width) = stacked.shape[:-2], stacked.shape[-2:]
     n_queries, tokens = queries.shape[0], math.prod(lead)
     queries = queries.float()
@@ -442,11 +444,11 @@ class _KernelBackwardResidual(torch.autograd.Function):
 def attend_with_kernel_backward(
     module: nn.Module, blocks: torch.Tensor, partial: torch.Tensor, loop_layer_idx: int | None = None
 ) -> torch.Tensor:
-    """``attention_residual_matmul_form`` bit for bit, saving what its graph saves, its backward autograd's bit for
-    bit with the elementwise steps on the kernels. A decoder residual's caller unbinds the output (``loop_layer_idx``
-    ``None``). Gradients reach ``blocks`` and ``partial`` only, so a module whose query takes one raises. Under
-    no-grad, a reentrant checkpoint's first pass among others, the same values come without the Function, which would
-    save nothing."""
+    """``attention_residual_matmul_form``, saving what its graph saves, its backward autograd's with the elementwise
+    steps on the kernels, both bit for bit with ``HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0``. A decoder residual's caller
+    unbinds the output (``loop_layer_idx`` ``None``). Gradients reach ``blocks`` and ``partial`` only, so a module whose
+    query takes one raises. Under no-grad, a reentrant checkpoint's first pass among others, the same values come
+    without the Function, which would save nothing."""
     if not torch.is_grad_enabled():
         return _kernel_path_forward(module, blocks, partial, loop_layer_idx)[-1]
     if module.query.requires_grad:
