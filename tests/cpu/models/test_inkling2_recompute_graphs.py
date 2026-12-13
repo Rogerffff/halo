@@ -1918,6 +1918,53 @@ def test_a_plan_that_fails_to_bind_leaves_its_structure_eager(monkeypatch, refer
     assert all(f["replays"] == 0 for f in _every_forward(state))
 
 
+def _noisy_mlps(model, monkeypatch) -> None:
+    for layer in model.base_model.model.model.layers:
+        layer.mlp = _Noisy(layer.mlp)
+
+
+def _failing_bindings(model, monkeypatch) -> None:
+    def broken(*args):
+        raise ValueError("not enough values to unpack (expected 3, got 2)")
+
+    monkeypatch.setattr(rcg, "stage_block_masks", broken)
+
+
+# How a test brings a refusal about: the model's change, the stand-in backend's failing captures, and the start of the
+# one reason every refused structure takes (None: the failure turns the graphs off and refuses nothing).
+REFUSALS = {
+    "draws": (_noisy_mlps, {}, rcg._DRAWS),
+    "a failed capture": (None, {"failing_captures": {0}}, "capture of F failed: RuntimeError"),
+    "a failed binding": (_failing_bindings, {}, "binding its statics failed: ValueError"),
+    "a capture out of memory": (None, {"oom_captures": {0}}, None),
+}
+
+
+@pytest.mark.parametrize("name", REFUSALS)
+def test_a_refused_call_structure_warns_its_reason_once(monkeypatch, caplog, name):
+    """Structures refused at their eager recompute, their capture or their binding over four steps, one or many for one
+    reason: rank 0 warns once, at WARNING, naming the reason; a capture out of memory turns the graphs off, whose own
+    warning names it, and warns no refusal. Red if a refusal says nothing, logs below WARNING or warns per structure."""
+    monkeypatch.setattr(rcg, "_warned", set())
+    caplog.set_level("INFO", logger=rcg.__name__)
+    change, failure, reason = REFUSALS[name]
+    model = _model()
+    if change is not None:
+        change(model, monkeypatch)
+    _, state = _states(model, backend=FakeGraphBackend(**failure))
+    _train(model, 4)
+    lines = [(record.levelname, record.getMessage()) for record in caplog.records]
+    refusals = [(level, message) for level, message in lines if "recompute refuses a call structure" in message]
+    if reason is None:
+        stops = [message for _, message in lines if "recompute stops replaying graphs: a capture ran out" in message]
+        assert not state.refused and not refusals and len(stops) == 1, (state.refused, refusals, stops)
+        return
+    reasons = set(state.refused.values())
+    assert len(reasons) == 1 and next(iter(reasons)).startswith(reason), state.refused
+    message = f"Inkling-2-Mini's recompute refuses a call structure: {next(iter(reasons))}."
+    assert refusals == [("WARNING", message)], refusals
+
+
 def test_a_forward_whose_check_ran_before_its_last_checkpointed_call_is_counted_at_its_head(monkeypatch):
     """Every other layer checkpointed in the first step, every layer from the second, the first pass eager: the second
     forward captures the first's structures at its start and checks at the first forward's count of calls, half its

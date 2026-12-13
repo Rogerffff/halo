@@ -1459,6 +1459,87 @@ def test_a_failed_capture_stays_held_by_its_pool(reference):
     assert len(state.pools[0].held) == 2 and backend.uses[state.pools[0].handle] == 2
 
 
+def _drawing(model):
+    _NOISE["on"] = True
+    return _noisy(model)
+
+
+def _writing_an_input(model):
+    layer = _layers(model)[7]
+    layer.attention_input = _HalvesItsInput(layer.attention_input)
+    return model
+
+
+def _rebinding_an_attribute(model):
+    module = _layers(model)[3].post_mlp_convolution
+    forward = type(module).forward
+
+    def rebinding(self, *args, **kwargs):
+        self.last_input = torch.zeros(1)
+        return forward(self, *args, **kwargs)
+
+    module.__class__ = type("Rebinding", (type(module),), {"forward": rebinding})
+    return model
+
+
+# Each reason an eager sight refuses a call for: the model's change, the reason, and the structures it refuses (every
+# call's, the last layer's, the fourth layer's three passes').
+EAGER_REFUSALS = {
+    "draws": (_drawing, fpg._DRAWS, CALLS),
+    "writes an input": (_writing_an_input, fpg._WRITES_INPUTS, 1),
+    "rebinds an attribute": (_rebinding_an_attribute, "its forward rebinds a module's tensor attribute", 3),
+}
+
+
+def _refusal_warnings(caplog) -> list[tuple[str, str]]:
+    """The first pass's refusal lines, each record's level and message."""
+    lines = [(record.levelname, record.getMessage()) for record in caplog.records]
+    return [(level, message) for level, message in lines if "first pass refuses a call structure" in message]
+
+
+@pytest.mark.parametrize("name", EAGER_REFUSALS)
+def test_a_refused_call_structure_warns_its_reason_once(monkeypatch, caplog, name):
+    """Calls refused at their eager sight over four steps, one or several structures for one reason: rank 0 warns once,
+    at WARNING, naming the reason. Red if a refusal says nothing, logs below WARNING or warns per structure."""
+    monkeypatch.setattr(fpg, "_warned", set())
+    caplog.set_level("INFO", logger=fpg.__name__)
+    change, reason, structures = EAGER_REFUSALS[name]
+    model = change(_model())
+    state = _state(model)
+    _train(model, 4)
+    assert state.counts()["refused"] == {reason: structures}, state.counts()["refused"]
+    warned = _refusal_warnings(caplog)
+    assert len(warned) == 1 and warned[0][0] == "WARNING" and warned[0][1].endswith(f": {reason}."), warned
+
+
+@pytest.mark.parametrize(
+    ("failure", "reasons"),
+    [
+        (
+            {"failing_captures": {1}},
+            ["capture failed: RuntimeError: operation not permitted when stream is capturing"],
+        ),
+        ({"oom_captures": {0}}, []),
+    ],
+)
+def test_a_failed_capture_warns_its_refusal_unless_the_graphs_stop(monkeypatch, caplog, failure, reasons):
+    """A capture whose body raises refuses its structure, and rank 0 warns once with the error; one that runs out of
+    memory turns the graphs off, whose own warning names it, with no refusal warning beside it. Red if the first refusal
+    says nothing, or the second is warned twice."""
+    monkeypatch.setattr(fpg, "_warned", set())
+    caplog.set_level("INFO", logger=fpg.__name__)
+    model = _model()
+    state = _state(model, FakeGraphBackend(**failure))
+    _train(model, 4)
+    assert len(state.planner.refused) == 1, state.planner.refused
+    warned = _refusal_warnings(caplog)
+    assert len(warned) == len(reasons), warned
+    for (level, message), reason in zip(warned, reasons, strict=True):
+        assert level == "WARNING" and message.endswith(f": {reason}."), warned
+    stops = [r.getMessage() for r in caplog.records if "first pass stops replaying graphs" in r.getMessage()]
+    assert len(stops) == (0 if reasons else 1) and all("out of memory" in stop for stop in stops), stops
+
+
 def _counts_of(state, backend) -> tuple:
     forwards = _forwards(state)
     return (

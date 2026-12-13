@@ -186,6 +186,26 @@ def _whole_replays():
         logging.getLogger(fpg.__name__).removeHandler(handler)
 
 
+@contextlib.contextmanager
+def _refusal_warnings():
+    """The first pass's refusal lines written inside the block, as (level, message), its warn-once table empty there."""
+    warned, kept = [], fpg._warned
+    handler = logging.Handler()
+
+    def emit(record: logging.LogRecord) -> None:
+        if "first pass refuses a call structure" in record.getMessage():
+            warned.append((record.levelname, record.getMessage()))
+
+    handler.emit = emit
+    fpg._warned = set()
+    logging.getLogger(fpg.__name__).addHandler(handler)
+    try:
+        yield warned
+    finally:
+        logging.getLogger(fpg.__name__).removeHandler(handler)
+        fpg._warned = kept
+
+
 def check_steps_replay_every_call_from_the_third_forward(attention: str) -> None:
     """Every call replayed from the third forward, in the knob-off bits; the status line goes out once, at the fourth
     forward's start, with sixteen calls of sixteen replayed and the graphs held, and the run's tally reads six forwards,
@@ -219,18 +239,20 @@ def check_draws_around_replays_follow_the_knob_off_stream() -> None:
 
 def check_a_call_that_draws_is_never_captured() -> None:
     """A module the gates do not know (it adds CUDA noise to each layer's MLP output) makes every call draw from the
-    first step: each is refused at its first sight and runs eager, in the knob-off bits, draws included."""
+    first step: each is refused at its first sight and runs eager, in the knob-off bits, draws included, and rank 0
+    warns once, at WARNING, that the draw refuses them."""
     _NOISE["on"] = True
     with _knob("0"):
         model, _, _ = _noisy_model()
         want = _train(model, 4, draw=True)
-    with _knob("1"):
+    with _knob("1"), _refusal_warnings() as warned:
         model, state, _ = _noisy_model()
         got = _train(model, 4, draw=True)
     _assert_same_bits(got, want)
     forwards = state.counts()["forwards"]
     assert all(not f["captures"] and not f["replays"] for f in forwards), forwards
     assert state.counts()["refused"] == {fpg._DRAWS: CALLS}, state.counts()["refused"]
+    assert len(warned) == 1 and warned[0][0] == "WARNING" and warned[0][1].endswith(f": {fpg._DRAWS}."), warned
 
 
 def check_a_call_that_starts_drawing_at_its_capture_turns_the_graphs_off() -> None:

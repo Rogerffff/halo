@@ -1244,11 +1244,14 @@ class FirstPassGraphs:
             return self._eager(layer, upstream, inputs, None, "every live pool ran in this forward")
         graph, failure = self._capture(layer, upstream, inputs, key, pool)
         if graph is None:
-            self.planner.refuse(key, failure["reason"])
             if failure.get("disable"):
+                # The stop's own warning names the failure, so the refusal warns nothing more.
+                self.planner.refuse(key, failure["reason"])
                 # Here, once the capture's frames are cleared: a pool none of whose tensors lives goes back before this
                 # forward's eager calls and its head; this forward's own waits for its backward.
                 self.disable(failure["disable"])
+            else:
+                self._refuse(key, failure["reason"])
             return self._eager(layer, upstream, inputs, None, failure["reason"])
         self.planner.graphs[key] = graph
         self.current["captures"] += 1
@@ -1281,12 +1284,25 @@ class FirstPassGraphs:
         before, position, versions = tensor_attributes(layer), self.backend.random_position(), input_versions(inputs)
         out = inputs.call(upstream, layer)
         if tensor_attributes(layer) != before:
-            self.planner.refuse(key, "its forward rebinds a module's tensor attribute")
+            self._refuse(key, "its forward rebinds a module's tensor attribute")
         elif self.backend.random_position() != position:
-            self.planner.refuse(key, _DRAWS)
+            self._refuse(key, _DRAWS)
         elif input_versions(inputs) != versions:
-            self.planner.refuse(key, _WRITES_INPUTS)
+            self._refuse(key, _WRITES_INPUTS)
         return out
+
+    def _refuse(self, key: tuple, reason: str) -> None:
+        """``key`` refused for the run; rank 0 warns once per reason."""
+        self.planner.refuse(key, reason)
+        if is_global_main_process():
+            warn_once(
+                logger,
+                _warned,
+                f"refused: {reason}",
+                "Inkling-2-Mini's first pass refuses a call structure for the run, so each forward runs upstream's "
+                "path from that call on: %s.",
+                reason,
+            )
 
     def _replay(self, graph: _Graph, key: tuple, inputs: CallInputs):
         self._withdraw_masks(graph)

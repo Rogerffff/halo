@@ -878,8 +878,6 @@ class RecomputeGraphs:
             failure = {"reason": f"binding its statics failed: {type(error).__name__}: {str(error)[:200]}"}
             if is_out_of_memory(error):
                 failure["disable"] = "binding a plan ran out of memory; every later recompute runs upstream's path"
-            else:
-                self._warn(f"refuses a call structure: {failure['reason']}")
             traceback.clear_frames(error.__traceback__)
             return failure
         if self.pool is None:
@@ -952,11 +950,13 @@ class RecomputeGraphs:
             self.first_pass.disable(reason)
 
     def _refuse(self, key, reason: str) -> None:
+        """``key`` refused for the run, its plan let go; rank 0 warns once per reason."""
         self.refused[key] = reason
         plan = self.plans.pop(key, None)
         if plan is not None:
             self._count_recapture()
             self._let_go([plan.fwd, plan.bwd])
+        self._warn(f"refuses a call structure: {reason}")
 
     def _let_go(self, graphs: list) -> None:
         """``graphs`` leave the plans' pool. Where no plan keeps the pool in use any more, it goes with them to the first

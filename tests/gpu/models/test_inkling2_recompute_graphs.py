@@ -167,6 +167,26 @@ def _whole_replays():
         logging.getLogger(rcg.__name__).removeHandler(handler)
 
 
+@contextlib.contextmanager
+def _refusal_warnings():
+    """The recompute's refusal lines written inside the block, as (level, message), its warn-once table empty there."""
+    warned, kept = [], rcg._warned
+    handler = logging.Handler()
+
+    def emit(record: logging.LogRecord) -> None:
+        if "recompute refuses a call structure" in record.getMessage():
+            warned.append((record.levelname, record.getMessage()))
+
+    handler.emit = emit
+    rcg._warned = set()
+    logging.getLogger(rcg.__name__).addHandler(handler)
+    try:
+        yield warned
+    finally:
+        logging.getLogger(rcg.__name__).removeHandler(handler)
+        rcg._warned = kept
+
+
 def check_steps_replay_every_recompute(attention: str, kernel: str) -> None:
     """Every recompute replayed from the second step, in the knob-off bits, the padding moving each step, the status
     line told once with sixteen of sixteen replayed and the plans held, and the run's tally five backwards, three whole
@@ -229,7 +249,7 @@ class _Noisy(torch.nn.Module):
 
 def check_a_recompute_that_draws_is_never_captured() -> None:
     """Each MLP draws on the GPU: every structure refused at its first recompute, the bits and the draws the knob-off
-    run's."""
+    run's, and rank 0 warns once, at WARNING, that the draw refuses them."""
 
     def train(model):
         for layer in model.base_model.model.model.layers:
@@ -237,9 +257,11 @@ def check_a_recompute_that_draws_is_never_captured() -> None:
         torch.manual_seed(1)
         return _train(model, 3, draw=True)
 
-    got, want, state = _compare(train)
+    with _refusal_warnings() as warned:
+        got, want, state = _compare(train)
     _assert_same_bits(got, want)
-    assert not state.plans and all(reason == rcg._DRAWS for reason in state.refused.values())
+    assert state.refused and not state.plans and all(reason == rcg._DRAWS for reason in state.refused.values())
+    assert warned == [("WARNING", f"Inkling-2-Mini's recompute refuses a call structure: {rcg._DRAWS}.")], warned
 
 
 def check_the_memory_check_turns_both_tiers_off_where_the_step_cannot_fit() -> None:
