@@ -31,10 +31,32 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Triton kernels and replayed checkpoint graphs speed up Inkling-2-Mini's one-GPU LoRA on Hopper"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  On one GPU, Inkling-2-Mini's LoRA row trains under reentrant gradient checkpointing, so each of its 48 decoder-layer
+  calls runs twice per step. Much of a step goes to chains of small eager fp32 ops and to the host launching them.
+  On Hopper, Halo runs the model's softcapped SwiGLU, head-vector norms, message gates, output gate, logit softcap,
+  residual sums, static short convolutions and attention-residual backward as Triton kernels (halo/kernels/,
+  halo/models/families/inkling2_*.py). Each rounds where upstream's eager ops round, in the same order, so its outputs
+  and gradients are upstream's bits. Mini's relative attention runs on a Triton kernel derived from PyTorch 2.11's
+  FlexAttention templates (halo/kernels/inkling2_relative_attention.py). By default its forward runs 128 queries over
+  128-key blocks, and on a global layer it steps the key blocks that lie wholly past the relative-logit extent in a
+  loop that reads no logit. AdamWBF16 steps many bf16 parameters per launch (halo/optimizers/adamw_bf16.py), the
+  attention residuals read their sources in place, the message gates share one row factor, and the sinks scale the
+  attention output in one launch each way. On fixed-shape rows that each hold one unpacked document, each
+  checkpointed layer's no-grad first pass and its recompute replay as CUDA graphs, captured at the second forward of
+  a call structure (inkling2_first_pass_graphs.py, inkling2_recompute_graphs.py), and each layer is checked at its
+  own first call. The attention residuals' matmuls with an inner dimension of 2 to 5 sum in one fixed order on a Halo
+  kernel instead of cuBLAS. Values leave the base's bits in four places. Three are defaults with a switch each: those
+  small matmuls (HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0 turns them off), the 128-key blocks
+  (HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS=0) and the far-block loop (HALO_INKLING2_ATTENTION_FAR_BLOCKS=0). The
+  fourth is the attention kernel's relative-logit gradient where an fp32 score gradient is subnormal, which has no
+  switch of its own. A default run therefore does not reproduce the base bit for bit; at 38 shapes from 1,024 to
+  20,480 tokens a step, its 25-step losses stay inside the three loss bounds the reference kit checks. Most other
+  parts have a HALO_ variable, on by default, that turns them off. On any other GPU, Mini runs the base path, and
+  Inkling-2-Small's layers keep it everywhere.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +76,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 6        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +90,77 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2427.7
+  value: 5328.6
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 2.1949 (+119.49%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
+    head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 53.6/52.3; seq 1k, largest batch that fits (16) 119.2/97.0; seq 2k, batch 1 58.0/55.3;
+    seq 2k, largest batch that fits (8) 119.2/97.0; seq 4k, batch 1 66.7/61.3; seq 4k, largest batch that fits (5) 136.6/108.9;
+    seq 8k, batch 1 84.2/73.2; seq 8k, largest batch that fits (2) 119.2/97.0; seq 16k, batch 1 119.2/97.0; seq 16k, largest
+    batch that fits (1) 119.2/97.0; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 45.7/46.6; seq 1k, largest batch that fits (16) 51.7/47.9; seq 2k, batch
+    1 45.5/46.3; seq 2k, largest batch that fits (8) 50.5/48.1; seq 4k, batch 1 46.3/46.8; seq 4k, largest batch that fits
+    (5) 52.2/48.5; seq 8k, batch 1 48.3/47.3; seq 8k, largest batch that fits (2) 50.8/48.2; seq 16k, batch 1 51.0/48.2; seq
+    16k, largest batch that fits (1) 51.0/48.2; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds
+    from launch to the start of the measured window, base/head: seq 1k, batch 1 49.3/48.9; seq 1k, largest batch that fits
+    (16) 76.1/58.5; seq 2k, batch 1 49.2/49.3; seq 2k, largest batch that fits (8) 73.5/59.3; seq 4k, batch 1 52.5/51.0; seq
+    4k, largest batch that fits (5) 81.3/62.5; seq 8k, batch 1 60.3/53.9; seq 8k, largest batch that fits (2) 74.2/60.1; seq
+    16k, batch 1 76.2/60.9; seq 16k, largest batch that fits (1) 76.2/60.9; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 1k,
+    batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4;
+    seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch
+    that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (2) 0.2 (0.2
+    to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 32k,
+    batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the
+    fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
+    steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq 1k, largest batch that
+    fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch
+    that fits (8) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch
+    that fits (5) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch
+    that fits (2) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat; seq 16k, largest
+    batch that fits (1) 240/240, as the first base repeat.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1134.2
+    value: 3269.1
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2693.5
+    value: 6643.4
+  - label: seq 2k, batch 1
+    baseline: 2195.9
+    value: 4251.1
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2857.4
+    value: 6361.7
+  - label: seq 4k, batch 1
+    baseline: 2664.7
+    value: 5201.5
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2889.9
+    value: 6199.4
+  - label: seq 8k, batch 1
+    baseline: 2723.3
+    value: 5597.5
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2801.6
+    value: 5910.0
+  - label: seq 16k, batch 1
+    baseline: 2601.0
+    value: 5527.8
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2601.0
+    value: 5527.8
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,9 +173,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -149,16 +230,215 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:       # anyone else's published work you reused. You only get credit for what you add on top.
+  - "PyTorch 2.11.0, FlexAttention's Triton templates (torch/_inductor/kernel/flex/templates/common.py.jinja, flex_attention.py.jinja, flex_backwards.py.jinja and utilities.py.jinja) and the delta and captured-gradient steps of its backward lowering (torch/_inductor/kernel/flex/flex_attention.py), BSD-3-Clause, https://github.com/pytorch/pytorch/tree/v2.11.0/torch/_inductor/kernel/flex: halo/kernels/inkling2_relative_attention.py is derived from them, specialized to Inkling 2's relative-logit score modification and block mask, and its header carries PyTorch's license"
+  - "Hugging Face transformers 5.24.1, src/transformers/models/inkling2_loop/modeling_inkling2_loop.py, Apache-2.0: six forwards are copied from it. In halo/models/families/inkling2_residual_add.py, _sliding_layer_forward, _sliding_loop_layer_forward, _full_layer_forward and _full_loop_layer_forward copy the forwards of Inkling2LoopSlidingDecoderLayer, Inkling2LoopSlidingLoopDecoderLayer, Inkling2LoopFullDecoderLayer and Inkling2LoopFullLoopDecoderLayer; they leave out the type annotations, the deprecate_kwarg decorator and the docstrings, move the fp32 upcast after the post-attention convolution into the block-boundary branch, and call Halo's residual_sum and residual_output for the two residual sums. In halo/models/families/inkling2_logit_softcap.py, _causal_lm_forward and _conditional_generation_forward copy the forwards of Inkling2LoopForCausalLM and Inkling2LoopForConditionalGeneration; they leave out the type annotations, the auto_docstring decorator and the docstrings, and run the head's projection and softcap in Halo's softcapped_logits. Each file's header names the copied functions, says what changed and carries the Apache-2.0 notice"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:        # paths with logs, traces or profiles
+  - "competition/results/inkling2-mini-sft-lora-1gpu/result.json"
+  - "competition/results/inkling2-mini-sft-lora-1gpu/report.txt"
+agents:           # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Claude Code", model: "Claude Fable 5.2"}
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+notes: >-
+  Every speedup is measured on the inkling2-mini-sft-lora-1gpu reference row against base_commit, on H200s in the
+  hopper-1.3.0 image, the image of the release base_commit is on. No other GPU type ran this tree, so the result
+  holds for H200 alone.
+  The result block. compare.py run measured base_commit and commit 27eeefdf, a clean clone of the public fork's
+  branch, in one job on one H200; competition/results/inkling2-mini-sft-lora-1gpu/ holds its result.json and the
+  report compare.py printed. The base's largest fitting batches were 16, 8, 5, 2 and 1 at 1k to 16k, and 32k fit on
+  neither side at batch 1.
+  run.command and run.minutes. The command measures seq 1k, batch 1: of the row's points it is the fastest and the
+  farthest from the card's memory, not the one with the largest gain by choice; the result block holds every point.
+  minutes counts one run of the command from an empty scratch root and an empty Hugging Face cache, rounded up from
+  three parts. Measured on the job's H200 host: building the data for one length, about 1.1 minutes, and one launch
+  with a cold kernel cache, 1.5 minutes with the change and 1.4 on the base (a second launch takes 1.0 and 1.2).
+  Measured only on that host's network: downloading the model, 19.6 GB, took 17 seconds there. On another network
+  the download is an estimate: 2.6 minutes at 1 Gbit/s, 13 minutes at 200 Mbit/s. Two runs a side then take about
+  10 minutes plus one download a side.
+  Values. The default run on Hopper does not reproduce the base's losses bit for bit (limitations, "Values"). With
+  HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0, 25 steps gave the base's losses bit for bit at the eleven shapes measured
+  on the tree of f4d01779. With the attention kernel and the small matmuls both off, the tree of ee2072f5 gave the
+  base's losses at 1024x1 and 4096x5. With HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS=0, the tree of fbf8cae4 gave the
+  losses of the tree of ee2072f5 at those two shapes. At 1024x1 and 1024x16, which hold no far block, the losses are
+  the same bits with the far-block loop on and off. On the submitted tree, with those three switches all set to 0, the 25 losses at
+  4096x1 are the base's bit for bit.
+  Full grid. With every default on, 25 steps ran at 38 shapes from 1,024 to 20,480 tokens a step, every point of the
+  row that fits among them, on the tree of bcc4f38a. Each shape's losses stayed inside the three loss bounds against
+  the base's, and at each shape neither the allocated nor the reserved peak rose above the base's, the base arm
+  having run on another H200 in the same image. The nearest to each bound were the first loss at 1024x5, at 33.6% of
+  its bound; one step at 1024x1, at 44.0%; and the mean at 4096x1, at 37.9%. In every launch each tier logged its
+  first whole replay and its exit summary once, with all 48 layer calls replayed, and the log held none of Halo's
+  fallback or mid-run compile warnings.
+  On the submitted tree the nine points of the reference row that fit ran once more, each with the same losses bit
+  for bit as on that tree, and 32768x1 ran out of memory in each of three launches, as it does on the base.
+  Each part can be switched off on its own with a HALO_ variable; agent-docs/reference/configuration-reference.md
+  lists them, and agent-docs/models/inkling2.md describes each kernel, what it gates on and the GPU tests that hold
+  it to upstream's bits or bound its rounding. Halo's new kernels compile at model load, in a single process too
+  (limitations, "Start-up"). Step 1 still loads the MoE routing and permutation kernels, Liger's cross-entropy, TRL's entropy kernel and
+  AdamWBF16's step, whose multi-tensor variant compiles there in place of the one-tensor variant.
+  Tests. The image's Inkling 2 CPU tests, 1,512 of them, and its conventions suite, 777 with 4 skipped, pass on a
+  tree that differs from dfedfa5c's in the model page, one GPU test's timing bar and two files' comment headers. On
+  H200 the relative-attention kernel's GPU checks and its timing part pass on the tree of dfedfa5c, and three GPU
+  model tests pass on a tree that differs from it in that timing bar and the model page's readings. On the submitted tree
+  ruff passes, the two CUDA-graph tiers' GPU model tests pass, the image's CPU tests of the two tiers, the loop model
+  and the attention-residual dispatch pass (621), and the conventions suite passes (777, 4 skipped). What the tests leave open is under limitations,
+  "Tests".
+  Per-part readings, not the result block: tokens per second over steps 6 to 25 on H200, each comparison on one
+  machine. Reading the attention-residual sources in place and sharing the message gates' row factor gave 2.4% to
+  3.4% at 1024x1, 4.7% to 4.8% at 4096x5 and 5.1% to 5.3% at 1024x16. The sink-scale kernel on top gave 1.1% to
+  1.5%, 2.0% to 2.1% and 2.3% to 2.4%, and the three together 4.2%, 6.9% and 7.7%. Each of those arms ran twice,
+  every launch with the base's losses. Checking each layer at its own first call gave 4.1% at 1024x1, two launches
+  of the change against four of the tree before it, with the base's losses. The small-matmul kernel gave 2.4% at
+  1024x1 and 3.8% at 4096x5, two launches an arm, and 2.2% to 4.5% at the other nine shapes, one launch an arm (two
+  with it on at 2048x1). The 128-key blocks, switch off against on, gave 3.3% at 1024x1, 4.9% at 2048x1, 6.6% at
+  4096x1, 8.1% at 8192x1, 10.3% at 16384x1, 3.5% at 1024x16, 5.4% at 2048x8, 6.8% at 4096x5 and 8.2% at 8192x2,
+  both arms of a point on one machine. The far-block loop on top changed tokens per second by -0.4% at 1024x1,
+  +0.2% at 2048x1, +0.3% at 4096x1, +1.3% at 8192x1, +2.6% at 16384x1, -0.1% at 1024x16, +0.3% at 2048x8, +0.6% at
+  4096x5 and +1.2% at 8192x2, a geometric mean of +0.7%. Those nine ran on one machine, two launches an arm at
+  1024x1, 2048x1 and 1024x16 and one at the other points. Running the five remaining kernels on Hopper alone leaves
+  the default path on Hopper as it was, by the code, and at 1024x1 on H200 the step time showed no change beyond a
+  fresh machine's drift; those trees were not run in turns.
+  The static short-convolution kernel follows the summation order and rounding of causal-conv1d's fast-math CUDA
+  kernel. The other kernels follow how PyTorch's CUDA ops round: sigmoid as 1 / (1 + exp(-x)), and tanh's backward
+  as one fused multiply-add. No code of either project was copied, so builds_on does not list them.
+  Commit 87adc0b9 adds a garbage-collection freeze callback and 6ab08ce5 removes it; the submitted tree carries none
+  of it.
+  Five pushed commit messages, those of aa275d97, 4b99ea48, 5a899331, c820e41c and ba247300, still hold "<GPU: ...>"
+  marks. Each stood for a GPU reading that had not come back when the message was written, and we committed
+  without filling it in. The readings exist. The GPU checks that aa275d97 asked for passed in the 12-08 GPU test
+  job that 57bf3276 cites, and its ruff and convention tests in the CPU job that followed. The recompute-graph GPU
+  checks of c820e41c and ba247300 passed on the tree of ba247300. The shape-change, injected-drop and
+  gradient-layout runs that 4b99ea48 and 5a899331 asked for ran beside base arms on an earlier tree, and again on
+  the tree of ba247300, and every run kept the base's loss hashes. We left the messages as they are rather than
+  rewrite pushed history.
+limitations: >-
+  Scope. Every reading is from H200s, each comparison on one machine unless said otherwise, on rows that each hold
+  one document, so the result holds for H200 alone. Inkling-2-Small is not covered. Nor are full fine-tunes: a
+  trained attention-residual query, norm scale or convolution weight takes upstream's path. Runs of more than one
+  process get no CUDA graphs, and rows of 64k and 128k tokens were not measured.
+  Values. Four places leave the base's bits on Hopper, so a default run's losses are not the base's bits. First, the
+  attention residuals' matmuls with an inner dimension of 2 to 5 (the forward's weighted sum over the sources and,
+  for several queries, the backward's two products) sum each output element one product at a time in a fixed order
+  on a Halo kernel, where the base uses cuBLAS; HALO_ATTENTION_RESIDUAL_SMALL_MATMULS=0 returns the sums to cuBLAS
+  and the kernel never compiles. Second, the relative-attention kernel's forward runs 128 queries over 128-key
+  blocks, so each query's online softmax rescales its running maximum and sum at other points than on 64-key
+  blocks; the output, its normalizer and every gradient differ in rounding. HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS=0
+  runs 64 queries over 64-key blocks. Third, on a global layer's call that holds far key blocks (on a row of one
+  document, from 1,280 tokens), the far-block loop adds each softmax row sum in another order. That moves in rounding
+  the rows of queries whose block holds far blocks, in output, normalizer, query and relative-logit gradients, and
+  the key and value gradients, which sum over every row; HALO_INKLING2_ATTENTION_FAR_BLOCKS=0 removes the loop.
+  Fourth, where a relative-logit gradient entry's fp32 score gradient is subnormal, the attention kernel's entry
+  differs from FlexAttention's, which the base runs (next paragraph). No switch of its own turns this off; only
+  HALO_INKLING2_ATTENTION_KERNEL=0, which returns Mini's attention to FlexAttention one row per call as the base runs
+  it, removes it. Against the base's losses on H200, 25 steps with every default on stay inside the reference kit's
+  three loss bounds at their floors (first loss within 1%, each later step within 5%, the mean of steps 2 to 25
+  within 0.5%) at nine points: 1024x1, 2048x1, 4096x1, 8192x1, 16384x1, 1024x16, 2048x8, 4096x5 and 8192x2. The
+  nearest to each bound are the first loss at 1024x1, 0.2866%; step 4 at 1024x1, 2.2012%, a step the 128-key blocks
+  move by 2.2% without the loop too; and the mean at 4096x1, 0.1893%. The full grid of 38 shapes (notes, "Full
+  grid") stays inside the same bounds, at most 33.6%, 44.0% and 37.9% of them, and at none of its shapes did a peak
+  rise above the base's. The small matmuls alone, at eleven shapes, came closest on the first loss at 2048x1, at
+  0.44 of its bound. We measured no other shapes and no other data, and the deviation differs from shape to shape,
+  so these figures do not bound it elsewhere.
+  Attention kernel against FlexAttention. With HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS=0 and
+  HALO_INKLING2_ATTENTION_FAR_BLOCKS=0, the relative-attention kernel's output and gradients match those of
+  FlexAttention run on the kernel's own Hopper tiles bit for bit, except where a relative-logit gradient entry's
+  fp32 score gradient is subnormal. There FlexAttention's entry is +0 and the kernel's is that gradient rounded to
+  bf16: a subnormal, fp32's smallest normal of either sign, or -0. On one H200 the kernel's GPU test found 28,863
+  such entries on its one special-valued call (a global call of 4,096 tokens with subnormal inputs and keys 64 times
+  larger), 2.86e-4 of that call's relative-logit gradient; no other tensor of that call and no bit of its other 19
+  calls differed. We report the relation as observed and have not established why FlexAttention gives +0 there. On
+  the tree of ee2072f5, which runs 64-key blocks with no far-block loop, the full model's 25 losses at 1024x1 are the
+  same with the kernel on and off. With either attention switch on, the kernel's GPU test bounds each call's output
+  and input gradients instead: within 1.25 times the root-mean-square error against fp64 of FlexAttention on 64-key
+  blocks, and within 2.0 times its largest error; a call with far blocks stays within two bf16 units of output, 1e-4
+  of lse and 1e-3 of a gradient's root mean square, with no gradient element past 1e-2, on its rows of queries that
+  hold them.
+  Hopper and Mini only. Every kernel of this entry and both CUDA-graph tiers run only on compute capability 9.x and
+  serve Inkling-2-Mini alone; Inkling-2-Small's layers take the base path on every GPU. The one part outside Mini is
+  AdamWBF16's multi-tensor launch on sm_90, which applies to every model that uses AdamWBF16 on Hopper. On any other
+  GPU each Mini call takes the forward the base runs and logs nothing, and the warm-ups compile nothing and say once
+  on rank 0 that the GPU is not Hopper. A CPU test checks that on a faked SM100 device; no GPU other than H200 ran
+  this tree, and nothing on this branch after 339aeb15 ran on B200, B300 or an RTX 6000 PRO. On Hopper, a bf16 Mini
+  call the attention kernel refuses runs FlexAttention one row per call, as the base does, and rank 0 warns once; by
+  our reading of the refusal checks a default run meets none. The gate reads the major version, so an H100 takes
+  these parts too. The bit-for-bit evidence is from H200 alone, and the graphs' memory account was never checked on
+  an 80 GB card.
+  Where the CUDA graphs apply. Both tiers replay only fixed-shape input whose rows each hold one unpacked document,
+  the shape of the reference row. Halo's own Mini recipe, examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml, sets
+  packing: true, so neither tier applies to it. On a row that holds more than one document, or whose positions
+  restart, both tiers run the whole forward on upstream's path, and rank 0 warns once with the reason. A row shape
+  that changes from step to step recaptures each time, and a tier turns off once its count of recaptures reaches its
+  limit. On packed rows the static short convolutions also keep upstream's document-aware path, the sliding layers'
+  keys and values reach the head-vector norms channel-major and take upstream's norm, logged once, and the residual
+  sums take upstream's ops with no log line. No packed run was timed.
+  CUDA graphs. A forward runs upstream's path from its start under any of these: rows holding more than one document
+  or restarting, a global module hook, autocast, fp32, torch.compile or more than one process. It runs upstream's
+  path from a layer's first call on under any of these, found at that layer: a hook on one of its modules, dropout,
+  MoE bias balancing, a merged or disabled adapter, a trained parameter outside the adapters or a gradient hook on a
+  parameter. A capture that runs out of memory, that the allocator will not begin or that CUDA invalidates turns
+  the graphs off for the process. Rank 0 then warns
+  "Inkling-2-Mini's first pass stops replaying graphs: <reason>." or "Inkling-2-Mini's recompute stops replaying
+  graphs: <reason>.", and every later call runs eager with the same bits. A call structure either tier refuses for the run (a call
+  that draws random numbers, rebinds a module's tensor attribute or writes one of its inputs in place, among others)
+  runs eager from then on, in the first pass from that call to the end of each forward, and rank 0 warns once for
+  each reason. The recompute tier also stops when its captures leave memory allocated in its pool. An in-process
+  debugger, or a stack sampler that keeps the main thread's frames, causes that; we saw it once, under our own
+  in-process sampler. By our reading of the code, out-of-process py-spy and Halo's torch profiler callback keep no
+  frames; neither was run. transformers installs a hook on each decoder layer the first time a forward asks for
+  hidden states or attentions, and from then on every recompute runs eager.
+  Fallbacks without a warning. Two fallbacks of the CUDA-graph tiers log no WARNING. A layer call with an input of a
+  type the tiers do not handle runs eager, in the first pass and in the recompute, and a recompute whose forward's
+  block mask is missing or shaped otherwise at a replay runs that call eager. Either shows in the warning a tier
+  logs once per shape, "Inkling-2-Mini's first-pass graphs no longer replay a whole forward of a shape they replayed
+  whole" or its recompute counterpart, if a whole replay of that shape came first; otherwise it shows only as eager
+  calls in the INFO summary each tier logs at exit. Neither occurs on fixed-shape rows of one unpacked document:
+  every launch of the full grid replayed all 48 layer calls in both tiers.
+  Large steps. On a step large enough that the device, not the host, bounds the recompute, the recompute graphs save
+  no launch time, and copying inputs and gradients into and out of their static buffers is work the eager recompute
+  does not do. On an earlier tree of this branch (commit 6ce88acf), with the first-pass graphs on, the recompute
+  graphs made the steady step 0.69% longer at 4096x5 and 0.85% longer at 1024x16, against 1.94 times shorter at
+  1024x1 and 1.31 times shorter at 2048x1. That cost was not measured again on the submitted tree, where the
+  recompute graphs are on at every point.
+  Memory. The graphs' private pools fit because the head's softcap kernel and the attention residuals' shared
+  message norm free more memory than the pools take. With HALO_INKLING2_LOGIT_SOFTCAP_KERNELS,
+  HALO_ATTENTION_RESIDUAL_KERNELS or HALO_ATTENTION_RESIDUAL_SHARED_MESSAGE_NORM off, the graphs stay on and a step
+  may peak above the base; the load warns. No check guards a step of a few hundred tokens or a HALO_ setting
+  switched mid-run. The recompute's memory check can underestimate a step.
+  Start-up. Halo's new kernels compile at model load, before step 1, so a cold kernel cache lengthens start-up. We
+  did not measure the added time as a whole on this tree. Of its parts, the forward binary the far-block loop adds
+  compiles and loads in 2.4 s on one H200 from an empty cache; the other kernels' compile times at load were not
+  read on this tree.
+  Short rows. The far-block loop costs time where a row holds no far block: a step at 1024x1 runs 0.4% slower with
+  it and one at 1024x16 0.1% slower, about 1.3 ms a step at both. The kernel's own calls account for 0.05 ms of that;
+  we did not find the rest. A global call with no far block pays the loop's count, 0.156 ms against 0.153 ms at
+  1 x 1,024 tokens on the 128-key blocks.
+  Kernel tuning. The output-gate and softcapped-SwiGLU kernels run 8 rows of 128 columns a program, and the
+  message-gate kernels one row of up to 512 columns. All three launch with Triton's default warp count and do not
+  specialize on their input pointers' alignment, so that a view's offset compiles no new binary mid-run. Their block
+  shapes were not tuned, and how close they come to the card's memory bandwidth was not measured.
+  Switches. No log line names HALO_INKLING2_ATTENTION_WIDE_KEY_BLOCKS or HALO_INKLING2_ATTENTION_FAR_BLOCKS when
+  either is set to 0.
+  Tests. Two mutations of the far-block loop pass every test and are not covered: the kernel's variant key without
+  the loop, and the per-row calls always passing the loop on. The image's whole CPU suite has not finished on any
+  tree of this branch. A run on 14 workers reached about half of it, some 14,000 results, before it filled its disk;
+  it named 130 failing or erroring tests, none in a file this branch changes. Run again one by one on the tree of
+  d1959d3a and on base_commit, 125 of them fail or error on both, 3 pass on both and 2 did not run. The suite was
+  then split by file into eight shards. Shard 0, on the tree of d1959d3a, gave 3,652 results: 3,365 passed, 47
+  failed and 240 were skipped, and each of the 47, run again alone, gave the same result on that tree and on
+  base_commit. None of the other seven shards ran to its end. We know the causes of these failures only in part.
+  Behaviour of the base that we left alone. By our reading, the base computes the entropy and
+  mean_token_accuracy it logs on this row after Liger's cross-entropy has written its gradient into the logits in
+  place, so both logged values are off. This branch does not touch that code. TRL's
+  entropy kernel, which the SFT trainer runs every step, can compile again mid-run when row lengths vary. On
+  other GPUs, or with HALO_INKLING2_ATTENTION_KERNEL=0, Mini's attention runs FlexAttention one row per call on the
+  narrower tiles, as the base does. There one process that meets several row shapes can reach Dynamo's default
+  limit of 8 FlexAttention graphs; by our reading of the code, a ninth would run FlexAttention unfused. No training
+  run has shown it.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
