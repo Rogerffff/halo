@@ -189,7 +189,7 @@ _COUNT_CASES = (
     _Case(MINI, 1, 16384),
     _Case(TINY, 2, 700, None),
 )
-# Job 33's six shapes: Mini's calls at 1,024 tokens (one row and five; sliding and global alike), and one row of 4,096
+# The six timed shapes: Mini's calls at 1,024 tokens (one row and five; sliding and global alike), and one row of 4,096
 # and of 16,384 on a sliding and on a global layer.
 _TIMED_CASES = (
     _Case(MINI, 1, 1024),
@@ -1283,7 +1283,7 @@ def _milliseconds(fn) -> float:
 
 
 def check_no_slower_and_no_higher_than_flex(metrics: dict) -> None:
-    """On job 33's six call shapes the kernel's layer call, forward and backward, on its default forward tiles takes at
+    """On the six timed shapes the kernel's layer call, forward and backward, on its default forward tiles takes at
     most ``TIME_RATIO`` of FlexAttention's time and peaks no higher than FlexAttention's or than its own on
     FlexAttention's forward tiles; the time over the latter's is recorded."""
     failures = []
@@ -1439,7 +1439,7 @@ def _binary_resources() -> dict[str, tuple[int, int, int]]:
 
 
 def report_stage_times(metrics: dict) -> None:
-    """On job 33's six call shapes: FlexAttention's forward and backward, and the kernel's forward, delta and
+    """On the six timed shapes: FlexAttention's forward and backward, and the kernel's forward, delta and
     backward on each forward tiles (``kernel`` the 64 tiles, ``wide_key_blocks`` the default), each with the far-block
     loop as the layer's call takes it, each total over FlexAttention's and its binaries' registers, spills and shared
     memory. Recorded alone, asserting nothing; :func:`check_wide_forward_no_slower_than_narrow` reads the forwards."""
@@ -1472,7 +1472,7 @@ def report_stage_times(metrics: dict) -> None:
 
 
 def check_wide_forward_no_slower_than_narrow(metrics: dict) -> None:
-    """On each of job 33's six call shapes, the kernel's forward on the wide tiles takes at most ``WIDE_FORWARD_RATIO``
+    """On each of the six timed shapes, the kernel's forward on the wide tiles takes at most ``WIDE_FORWARD_RATIO``
     of its time on the 64 tiles, both with the far-block loop as the layer's call takes it, as
     :func:`report_stage_times` timed them (the median of ``TIMED_LAUNCHES``)."""
     failures = []
@@ -1496,7 +1496,7 @@ def _layer_variants(case: _Case, setting: str) -> set:
 
 
 def check_far_block_loop_pays(metrics: dict) -> None:
-    """On job 33's sliding shapes, a layer call takes the same kernel variant with the far-block switch on and off,
+    """On the timed sliding shapes, a layer call takes the same kernel variant with the far-block switch on and off,
     the binary without the loop. On global rows (1,024 tokens, one and five; 4,096; 8,192, one and two; 16,384), both
     arms on the default forward tiles (:func:`_resolve_forward_config`): the kernel's stages with the forward's
     far-block loop and without it, the forward binaries' registers, spills and shared memory, then the forward alone
