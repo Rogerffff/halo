@@ -598,8 +598,8 @@ def _is_generator_capturing(device: int) -> bool:
 
 
 class CudaGraphBackend:
-    """Captures on a side stream of its own into a given private pool, ``thread_local`` so another thread's
-    allocations (a loader's pinning) stay out of the capture, and replays on the current stream. Not through
+    """Captures on a side stream of its own into a given private pool, ``thread_local`` so another thread's calls that
+    are unsafe during a capture (a loader's pinning) do not fail, and replays on the current stream. Not through
     ``torch.cuda.graph``, whose entry synchronizes and empties the allocator's cache. Built at load, when its stream's
     cuBLAS and cuBLASLt workspaces are made, so none is allocated inside a capture."""
 
