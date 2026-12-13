@@ -1,3 +1,24 @@
+# _sliding_layer_forward, _sliding_loop_layer_forward, _full_layer_forward and _full_loop_layer_forward are copied from
+# the forwards of Inkling2LoopSlidingDecoderLayer, Inkling2LoopSlidingLoopDecoderLayer, Inkling2LoopFullDecoderLayer
+# and Inkling2LoopFullLoopDecoderLayer in transformers 5.24.1
+# (src/transformers/models/inkling2_loop/modeling_inkling2_loop.py). Changed from upstream: the type annotations, the
+# deprecate_kwarg decorator and upstream's docstrings are left out, the fp32 upcast after the post-attention
+# convolution moves into the block-boundary branch, and the two residual sums call residual_sum and residual_output.
+# The license of the file they come from, which these portions stay under:
+#
+# Copyright 2026 the HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Inkling-2-Mini's decoder-layer residual adds, the two fp32 sums around each layer's MLP sublayer, on the kernel of
 ``halo/kernels/upcast_add.py`` behind ``HALO_INKLING2_RESIDUAL_ADD_KERNELS``: which sums the kernel serves
 (``is_residual_add_fusable``; any other runs upstream's ops), and copies of upstream's four decoder-layer forwards that
