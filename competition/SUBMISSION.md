@@ -15,22 +15,28 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Inkling-2-Mini's one-GPU LoRA row trains under reentrant gradient checkpointing, so each of its 48 decoder-layer
-calls runs twice per step. Much of the step goes to chains of small eager fp32 ops and to the host launching them.
-On Hopper, Halo runs those chains as Triton kernels: the softcapped SwiGLU, the head-vector norms, the message and
-output gates, the logit softcap, the residual sums, the static short convolutions and the attention residuals'
-backward. Each rounds where upstream's eager ops round, in the same order, so its outputs and gradients are
-upstream's bits.
+Inkling-2-Mini's one-GPU LoRA reference row trains under reentrant gradient checkpointing, so each of its 48
+decoder-layer calls runs twice per step. On small steps much of the time goes to the host launching operations; on
+large steps it goes to chains of small eager fp32 operations. Five changes, all on Hopper, the first four for Mini
+only. The figures are from H200s, each change measured against its own switch or the commit before it.
 
-Mini's attention runs on a Triton kernel derived from PyTorch's FlexAttention templates. Its forward runs 128 queries
-over 128-key blocks. On a global layer it first steps the key blocks too far away to take a relative logit, in a
-loop that reads none. AdamWBF16 steps many parameters per launch.
-
-On fixed-shape rows that each hold one unpacked document, each checkpointed layer's first pass and recompute replay
-as CUDA graphs. Each layer is checked at its own first call, while the GPU runs the layers before it. Smaller
-changes read the attention residuals' sources in place, share the message gates' row factor and scale by the sinks
-in one launch each way. The attention residuals' matmuls with an inner dimension of 2 to 5 sum in one fixed order
-instead of on cuBLAS.
+1. One Triton kernel per chain of small operations. Before, the softcapped SwiGLU, the norms, the gates, the
+   logit softcap, the residual sums and the static short convolutions each ran as separate eager operations. Now
+   each chain is one to a few launches that round as upstream does, in the base's bits. Large steps spend less GPU
+   time and memory.
+2. Both checkpointed passes replayed as CUDA graphs. Before, the host launched every operation of the 48 layer
+   calls twice per step. Now each layer's first pass and its recompute replay as graphs, on fixed-shape sequences
+   of one unpacked document, so on small steps the GPU waits less for the host.
+3. A relative-attention kernel. Before, PyTorch's FlexAttention ran one sequence per call and read a relative logit
+   for every score. Now a kernel derived from its templates takes the batch in one call, runs 128-key blocks, and
+   on a global layer steps the far key blocks without reading a logit. The 128-key blocks alone add 3.3% to 10.3%
+   tokens per second.
+4. Less copying around the attention residuals. Before, the sources were stacked into a copy, each message gate
+   computed the same row factor, and the small matmuls ran on cuBLAS. Now the sources are read in place, the gates
+   share one row factor, the sinks scale in one launch each way, and matmuls with an inner dimension of 2 to 5 sum
+   in one fixed order.
+5. AdamWBF16 steps many tensors per launch. Before, on Hopper each launch took one parameter tensor; now one launch
+   takes up to 256, for every model that uses it. This one was not measured on its own.
 
 Values leave the base's bits in four places. Three are defaults with a `HALO_` switch each: the small matmuls, the
 128-key blocks and the far-block loop. The fourth is the attention kernel's relative-logit gradient where an fp32
